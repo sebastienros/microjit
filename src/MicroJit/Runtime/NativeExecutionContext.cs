@@ -67,7 +67,7 @@ public readonly struct ExecutionOptions
 
     /// <summary>
     /// Gets or sets the maximum number of fuel units that may be consumed by <see cref="IrFunctionBuilder.CheckFuel"/>
-    /// and <see cref="IrFunctionBuilder.While"/> iterations before trapping with <see cref="TrapKind.FuelExhausted"/>.
+    /// and <see cref="IrFunctionBuilder.While(Func{ValI32}, Action, int, string, int)"/> iterations before trapping with <see cref="TrapKind.FuelExhausted"/>.
     /// </summary>
     public long Fuel { get; init; }
 

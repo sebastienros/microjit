@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Runtime.CompilerServices;
 
 namespace MicroJit.Ir;
 
@@ -191,7 +192,7 @@ public sealed class IrModuleBuilder
 /// Uses distinct strongly-typed value handles (<see cref="ValI32"/>, <see cref="ValI64"/>, <see cref="ValF64"/>,
 /// <see cref="ValWindow"/>) and local handles (<see cref="LocalI32"/>, <see cref="LocalI64"/>, <see cref="LocalF64"/>)
 /// so type mismatches are caught at C# compile time. Prefer structured control-flow helpers (<see cref="If"/>,
-/// <see cref="IfElse"/>, <see cref="While"/>, <see cref="Switch"/>) over raw labels whenever possible.
+/// <see cref="IfElse(ValI32, Action, Action, string, int)"/>, <see cref="While(Func{ValI32}, Action, int, string, int)"/>, <see cref="Switch"/>) over raw labels whenever possible.
 /// </remarks>
 /// <example>
 /// <code language="csharp">
@@ -216,6 +217,9 @@ public sealed class IrFunctionBuilder
     private readonly List<IrType> _valueTypes = new();
     private readonly List<IrSwitchTable> _switchTables = new();
     private readonly List<IrCallArgs> _callArgs = new();
+    private readonly List<IrSourceLocation> _labelLocations = new();
+    private List<IrSourceMark>? _sourceMarks;
+    private IrSourceLocation _pendingLocation;
     private int _labelCount;
 
     /// <summary>Gets the zero-based integer index of this function within its <see cref="IrModuleBuilder"/>.</summary>
@@ -238,6 +242,41 @@ public sealed class IrFunctionBuilder
         Signature = signature;
     }
 
+    private void AddInstr(IrInstruction instruction)
+    {
+        if (_pendingLocation.Line > 0)
+        {
+            (_sourceMarks ??= new()).Add(new IrSourceMark(_instructions.Count, _pendingLocation));
+            _pendingLocation = default;
+        }
+        _instructions.Add(instruction);
+    }
+
+    /// <summary>Records the caller's source position for the next emitted instruction (used by verifier diagnostics).</summary>
+    private void Mark(string callerFile, int callerLine)
+    {
+        if (callerLine > 0)
+            _pendingLocation = new IrSourceLocation(callerFile, callerLine);
+    }
+
+    /// <summary>Emits a value-producing instruction of an explicit type and returns its value id (typed layer entry point).</summary>
+    internal int EmitValue(IrOp op, IrType type, int src0 = -1, int src1 = -1, int src2 = -1, int aux = 0, long imm = 0)
+    {
+        int dest = AllocValue(type);
+        AddInstr(new IrInstruction { Op = op, ResultType = type, Dest = dest, Src0 = src0, Src1 = src1, Src2 = src2, Aux = aux, Imm = imm });
+        return dest;
+    }
+
+    /// <summary>Declares a local of an explicit type and returns its slot index (typed layer entry point).</summary>
+    internal int DeclareLocal(IrType type)
+    {
+        int idx = _locals.Count;
+        _locals.Add(type);
+        return idx;
+    }
+
+    internal IrModuleBuilder Module => _module;
+
     private int AllocValue(IrType type)
     {
         int id = _valueTypes.Count;
@@ -254,27 +293,27 @@ public sealed class IrFunctionBuilder
     private ValI32 EmitI32(IrOp op, int src0 = -1, int src1 = -1, int src2 = -1, int aux = 0, long imm = 0)
     {
         int dest = AllocValue(IrType.I32);
-        _instructions.Add(new IrInstruction { Op = op, ResultType = IrType.I32, Dest = dest, Src0 = src0, Src1 = src1, Src2 = src2, Aux = aux, Imm = imm });
+        AddInstr(new IrInstruction { Op = op, ResultType = IrType.I32, Dest = dest, Src0 = src0, Src1 = src1, Src2 = src2, Aux = aux, Imm = imm });
         return new ValI32(dest, Id);
     }
 
     private ValI64 EmitI64(IrOp op, int src0 = -1, int src1 = -1, int src2 = -1, int aux = 0, long imm = 0)
     {
         int dest = AllocValue(IrType.I64);
-        _instructions.Add(new IrInstruction { Op = op, ResultType = IrType.I64, Dest = dest, Src0 = src0, Src1 = src1, Src2 = src2, Aux = aux, Imm = imm });
+        AddInstr(new IrInstruction { Op = op, ResultType = IrType.I64, Dest = dest, Src0 = src0, Src1 = src1, Src2 = src2, Aux = aux, Imm = imm });
         return new ValI64(dest, Id);
     }
 
     private ValF64 EmitF64(IrOp op, int src0 = -1, int src1 = -1, int src2 = -1, int aux = 0, long imm = 0)
     {
         int dest = AllocValue(IrType.F64);
-        _instructions.Add(new IrInstruction { Op = op, ResultType = IrType.F64, Dest = dest, Src0 = src0, Src1 = src1, Src2 = src2, Aux = aux, Imm = imm });
+        AddInstr(new IrInstruction { Op = op, ResultType = IrType.F64, Dest = dest, Src0 = src0, Src1 = src1, Src2 = src2, Aux = aux, Imm = imm });
         return new ValF64(dest, Id);
     }
 
     private void EmitVoid(IrOp op, int src0 = -1, int src1 = -1, int src2 = -1, int aux = 0, long imm = 0)
     {
-        _instructions.Add(new IrInstruction { Op = op, ResultType = IrType.Void, Dest = -1, Src0 = src0, Src1 = src1, Src2 = src2, Aux = aux, Imm = imm });
+        AddInstr(new IrInstruction { Op = op, ResultType = IrType.Void, Dest = -1, Src0 = src0, Src1 = src1, Src2 = src2, Aux = aux, Imm = imm });
     }
 
     // --- Arguments & Constants ---
@@ -362,17 +401,23 @@ public sealed class IrFunctionBuilder
     /// <summary>Stores <paramref name="value"/> into an <see cref="IrType.I32"/> local variable.</summary>
     /// <param name="local">Target local variable.</param>
     /// <param name="value">Value to store.</param>
-    public void StoreLocal(LocalI32 local, ValI32 value) { CheckFn(local.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.StoreLocal, src0: local.Index, src1: value.Id); }
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    public void StoreLocal(LocalI32 local, ValI32 value, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0) { Mark(callerFile, callerLine); CheckFn(local.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.StoreLocal, src0: local.Index, src1: value.Id); }
 
     /// <summary>Stores <paramref name="value"/> into an <see cref="IrType.I64"/> local variable.</summary>
     /// <param name="local">Target local variable.</param>
     /// <param name="value">Value to store.</param>
-    public void StoreLocal(LocalI64 local, ValI64 value) { CheckFn(local.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.StoreLocal, src0: local.Index, src1: value.Id); }
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    public void StoreLocal(LocalI64 local, ValI64 value, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0) { Mark(callerFile, callerLine); CheckFn(local.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.StoreLocal, src0: local.Index, src1: value.Id); }
 
     /// <summary>Stores <paramref name="value"/> into an <see cref="IrType.F64"/> local variable.</summary>
     /// <param name="local">Target local variable.</param>
     /// <param name="value">Value to store.</param>
-    public void StoreLocal(LocalF64 local, ValF64 value) { CheckFn(local.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.StoreLocal, src0: local.Index, src1: value.Id); }
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    public void StoreLocal(LocalF64 local, ValF64 value, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0) { Mark(callerFile, callerLine); CheckFn(local.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.StoreLocal, src0: local.Index, src1: value.Id); }
 
     // --- I32 Arithmetic & Bitwise ---
 
@@ -793,31 +838,41 @@ public sealed class IrFunctionBuilder
     /// <param name="buf">Writable target buffer slot.</param>
     /// <param name="byteOffset">Zero-based byte offset.</param>
     /// <param name="value">Byte value to write.</param>
-    public void BufStoreU8(BufferId buf, ValI32 byteOffset, ValI32 value) { CheckFn(byteOffset.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.BufStoreU8, byteOffset.Id, value.Id, aux: buf.Index); }
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    public void BufStoreU8(BufferId buf, ValI32 byteOffset, ValI32 value, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0) { Mark(callerFile, callerLine); CheckFn(byteOffset.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.BufStoreU8, byteOffset.Id, value.Id, aux: buf.Index); }
 
     /// <summary>Bounds- and writability-checked store of the low 16 bits of <paramref name="value"/> to <paramref name="buf"/> at <paramref name="byteOffset"/>.</summary>
     /// <param name="buf">Writable target buffer slot.</param>
     /// <param name="byteOffset">Zero-based byte offset.</param>
     /// <param name="value">16-bit value (e.g. UTF-16 char) to write.</param>
-    public void BufStoreU16(BufferId buf, ValI32 byteOffset, ValI32 value) { CheckFn(byteOffset.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.BufStoreU16, byteOffset.Id, value.Id, aux: buf.Index); }
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    public void BufStoreU16(BufferId buf, ValI32 byteOffset, ValI32 value, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0) { Mark(callerFile, callerLine); CheckFn(byteOffset.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.BufStoreU16, byteOffset.Id, value.Id, aux: buf.Index); }
 
     /// <summary>Bounds- and writability-checked store of a 32-bit integer to <paramref name="buf"/> at <paramref name="byteOffset"/>.</summary>
     /// <param name="buf">Writable target buffer slot.</param>
     /// <param name="byteOffset">Zero-based byte offset.</param>
     /// <param name="value">32-bit integer to write.</param>
-    public void BufStoreI32(BufferId buf, ValI32 byteOffset, ValI32 value) { CheckFn(byteOffset.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.BufStoreI32, byteOffset.Id, value.Id, aux: buf.Index); }
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    public void BufStoreI32(BufferId buf, ValI32 byteOffset, ValI32 value, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0) { Mark(callerFile, callerLine); CheckFn(byteOffset.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.BufStoreI32, byteOffset.Id, value.Id, aux: buf.Index); }
 
     /// <summary>Bounds- and writability-checked store of a 64-bit integer to <paramref name="buf"/> at <paramref name="byteOffset"/>.</summary>
     /// <param name="buf">Writable target buffer slot.</param>
     /// <param name="byteOffset">Zero-based byte offset.</param>
     /// <param name="value">64-bit integer to write.</param>
-    public void BufStoreI64(BufferId buf, ValI32 byteOffset, ValI64 value) { CheckFn(byteOffset.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.BufStoreI64, byteOffset.Id, value.Id, aux: buf.Index); }
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    public void BufStoreI64(BufferId buf, ValI32 byteOffset, ValI64 value, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0) { Mark(callerFile, callerLine); CheckFn(byteOffset.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.BufStoreI64, byteOffset.Id, value.Id, aux: buf.Index); }
 
     /// <summary>Bounds- and writability-checked store of an IEEE-754 double to <paramref name="buf"/> at <paramref name="byteOffset"/>.</summary>
     /// <param name="buf">Writable target buffer slot.</param>
     /// <param name="byteOffset">Zero-based byte offset.</param>
     /// <param name="value">Double value to write.</param>
-    public void BufStoreF64(BufferId buf, ValI32 byteOffset, ValF64 value) { CheckFn(byteOffset.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.BufStoreF64, byteOffset.Id, value.Id, aux: buf.Index); }
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    public void BufStoreF64(BufferId buf, ValI32 byteOffset, ValF64 value, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0) { Mark(callerFile, callerLine); CheckFn(byteOffset.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.BufStoreF64, byteOffset.Id, value.Id, aux: buf.Index); }
 
     // --- Hoisted Bounds-Checked Buffer Windows ---
 
@@ -842,13 +897,16 @@ public sealed class IrFunctionBuilder
     /// var dash = fn.WindowLoadU16(win, 8);
     /// </code>
     /// </example>
-    public ValWindow CheckBufWindow(BufferId buf, ValI32 byteOffset, int constByteLen, bool writable = false)
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    public ValWindow CheckBufWindow(BufferId buf, ValI32 byteOffset, int constByteLen, bool writable = false, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0)
     {
         CheckFn(byteOffset.FunctionId);
         if (constByteLen <= 0)
             throw new ArgumentOutOfRangeException(nameof(constByteLen), "Window byte length must be > 0.");
+        Mark(callerFile, callerLine);
         int dest = AllocValue(IrType.Ptr);
-        _instructions.Add(new IrInstruction
+        AddInstr(new IrInstruction
         {
             Op = IrOp.CheckBufWindow,
             ResultType = IrType.Ptr,
@@ -866,61 +924,81 @@ public sealed class IrFunctionBuilder
     /// <param name="window">Dominating <see cref="ValWindow"/> created by <see cref="CheckBufWindow"/>.</param>
     /// <param name="constByteOffset">Compile-time constant byte offset within the window.</param>
     /// <returns>The zero-extended byte as <see cref="IrType.I32"/>.</returns>
-    public ValI32 WindowLoadU8(ValWindow window, int constByteOffset) { CheckFn(window.FunctionId); return EmitI32(IrOp.WindowLoadU8, window.Id, imm: constByteOffset); }
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    public ValI32 WindowLoadU8(ValWindow window, int constByteOffset, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0) { Mark(callerFile, callerLine); CheckFn(window.FunctionId); return EmitI32(IrOp.WindowLoadU8, window.Id, imm: constByteOffset); }
 
     /// <summary>Zero-bounds-check load of an unsigned 16-bit value (UTF-16 char) from verified <paramref name="window"/> at constant <paramref name="constByteOffset"/>.</summary>
     /// <param name="window">Dominating <see cref="ValWindow"/> created by <see cref="CheckBufWindow"/>.</param>
     /// <param name="constByteOffset">Compile-time constant byte offset within the window.</param>
     /// <returns>The zero-extended 16-bit value as <see cref="IrType.I32"/>.</returns>
-    public ValI32 WindowLoadU16(ValWindow window, int constByteOffset) { CheckFn(window.FunctionId); return EmitI32(IrOp.WindowLoadU16, window.Id, imm: constByteOffset); }
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    public ValI32 WindowLoadU16(ValWindow window, int constByteOffset, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0) { Mark(callerFile, callerLine); CheckFn(window.FunctionId); return EmitI32(IrOp.WindowLoadU16, window.Id, imm: constByteOffset); }
 
     /// <summary>Zero-bounds-check load of a 32-bit integer from verified <paramref name="window"/> at constant <paramref name="constByteOffset"/>.</summary>
     /// <param name="window">Dominating <see cref="ValWindow"/> created by <see cref="CheckBufWindow"/>.</param>
     /// <param name="constByteOffset">Compile-time constant byte offset within the window.</param>
     /// <returns>The loaded 32-bit integer.</returns>
-    public ValI32 WindowLoadI32(ValWindow window, int constByteOffset) { CheckFn(window.FunctionId); return EmitI32(IrOp.WindowLoadI32, window.Id, imm: constByteOffset); }
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    public ValI32 WindowLoadI32(ValWindow window, int constByteOffset, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0) { Mark(callerFile, callerLine); CheckFn(window.FunctionId); return EmitI32(IrOp.WindowLoadI32, window.Id, imm: constByteOffset); }
 
     /// <summary>Zero-bounds-check load of a 64-bit integer from verified <paramref name="window"/> at constant <paramref name="constByteOffset"/>.</summary>
     /// <param name="window">Dominating <see cref="ValWindow"/> created by <see cref="CheckBufWindow"/>.</param>
     /// <param name="constByteOffset">Compile-time constant byte offset within the window.</param>
     /// <returns>The loaded 64-bit integer.</returns>
-    public ValI64 WindowLoadI64(ValWindow window, int constByteOffset) { CheckFn(window.FunctionId); return EmitI64(IrOp.WindowLoadI64, window.Id, imm: constByteOffset); }
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    public ValI64 WindowLoadI64(ValWindow window, int constByteOffset, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0) { Mark(callerFile, callerLine); CheckFn(window.FunctionId); return EmitI64(IrOp.WindowLoadI64, window.Id, imm: constByteOffset); }
 
     /// <summary>Zero-bounds-check load of an IEEE-754 double from verified <paramref name="window"/> at constant <paramref name="constByteOffset"/>.</summary>
     /// <param name="window">Dominating <see cref="ValWindow"/> created by <see cref="CheckBufWindow"/>.</param>
     /// <param name="constByteOffset">Compile-time constant byte offset within the window.</param>
     /// <returns>The loaded double.</returns>
-    public ValF64 WindowLoadF64(ValWindow window, int constByteOffset) { CheckFn(window.FunctionId); return EmitF64(IrOp.WindowLoadF64, window.Id, imm: constByteOffset); }
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    public ValF64 WindowLoadF64(ValWindow window, int constByteOffset, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0) { Mark(callerFile, callerLine); CheckFn(window.FunctionId); return EmitF64(IrOp.WindowLoadF64, window.Id, imm: constByteOffset); }
 
     /// <summary>Zero-bounds-check store of a byte into a writable verified <paramref name="window"/> at constant <paramref name="constByteOffset"/>.</summary>
     /// <param name="window">Dominating writable <see cref="ValWindow"/> created with <c>writable: true</c>.</param>
     /// <param name="constByteOffset">Compile-time constant byte offset within the window.</param>
     /// <param name="value">Byte value to store.</param>
-    public void WindowStoreU8(ValWindow window, int constByteOffset, ValI32 value) { CheckFn(window.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.WindowStoreU8, window.Id, value.Id, imm: constByteOffset); }
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    public void WindowStoreU8(ValWindow window, int constByteOffset, ValI32 value, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0) { Mark(callerFile, callerLine); CheckFn(window.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.WindowStoreU8, window.Id, value.Id, imm: constByteOffset); }
 
     /// <summary>Zero-bounds-check store of a 16-bit value into a writable verified <paramref name="window"/> at constant <paramref name="constByteOffset"/>.</summary>
     /// <param name="window">Dominating writable <see cref="ValWindow"/> created with <c>writable: true</c>.</param>
     /// <param name="constByteOffset">Compile-time constant byte offset within the window.</param>
     /// <param name="value">16-bit value to store.</param>
-    public void WindowStoreU16(ValWindow window, int constByteOffset, ValI32 value) { CheckFn(window.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.WindowStoreU16, window.Id, value.Id, imm: constByteOffset); }
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    public void WindowStoreU16(ValWindow window, int constByteOffset, ValI32 value, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0) { Mark(callerFile, callerLine); CheckFn(window.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.WindowStoreU16, window.Id, value.Id, imm: constByteOffset); }
 
     /// <summary>Zero-bounds-check store of a 32-bit integer into a writable verified <paramref name="window"/> at constant <paramref name="constByteOffset"/>.</summary>
     /// <param name="window">Dominating writable <see cref="ValWindow"/> created with <c>writable: true</c>.</param>
     /// <param name="constByteOffset">Compile-time constant byte offset within the window.</param>
     /// <param name="value">32-bit integer to store.</param>
-    public void WindowStoreI32(ValWindow window, int constByteOffset, ValI32 value) { CheckFn(window.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.WindowStoreI32, window.Id, value.Id, imm: constByteOffset); }
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    public void WindowStoreI32(ValWindow window, int constByteOffset, ValI32 value, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0) { Mark(callerFile, callerLine); CheckFn(window.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.WindowStoreI32, window.Id, value.Id, imm: constByteOffset); }
 
     /// <summary>Zero-bounds-check store of a 64-bit integer into a writable verified <paramref name="window"/> at constant <paramref name="constByteOffset"/>.</summary>
     /// <param name="window">Dominating writable <see cref="ValWindow"/> created with <c>writable: true</c>.</param>
     /// <param name="constByteOffset">Compile-time constant byte offset within the window.</param>
     /// <param name="value">64-bit integer to store.</param>
-    public void WindowStoreI64(ValWindow window, int constByteOffset, ValI64 value) { CheckFn(window.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.WindowStoreI64, window.Id, value.Id, imm: constByteOffset); }
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    public void WindowStoreI64(ValWindow window, int constByteOffset, ValI64 value, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0) { Mark(callerFile, callerLine); CheckFn(window.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.WindowStoreI64, window.Id, value.Id, imm: constByteOffset); }
 
     /// <summary>Zero-bounds-check store of an IEEE-754 double into a writable verified <paramref name="window"/> at constant <paramref name="constByteOffset"/>.</summary>
     /// <param name="window">Dominating writable <see cref="ValWindow"/> created with <c>writable: true</c>.</param>
     /// <param name="constByteOffset">Compile-time constant byte offset within the window.</param>
     /// <param name="value">Double value to store.</param>
-    public void WindowStoreF64(ValWindow window, int constByteOffset, ValF64 value) { CheckFn(window.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.WindowStoreF64, window.Id, value.Id, imm: constByteOffset); }
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    public void WindowStoreF64(ValWindow window, int constByteOffset, ValF64 value, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0) { Mark(callerFile, callerLine); CheckFn(window.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.WindowStoreF64, window.Id, value.Id, imm: constByteOffset); }
 
     // --- Read-Only Constant Data Operations ---
 
@@ -1063,41 +1141,59 @@ public sealed class IrFunctionBuilder
 
     /// <summary>Allocates a new <see cref="IrLabel"/> within this function that must later be placed exactly once via <see cref="MarkLabel"/>.</summary>
     /// <returns>A fresh label handle.</returns>
-    public IrLabel DefineLabel() => new(_labelCount++, Id);
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    public IrLabel DefineLabel([CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0)
+    {
+        _labelLocations.Add(callerLine > 0 ? new IrSourceLocation(callerFile, callerLine) : default);
+        return new(_labelCount++, Id);
+    }
 
     /// <summary>Marks the current instruction position as the branch destination of <paramref name="label"/>.</summary>
     /// <param name="label">The label to mark (each defined label must be marked exactly once).</param>
-    public void MarkLabel(IrLabel label)
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    public void MarkLabel(IrLabel label, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0)
     {
         CheckFn(label.FunctionId);
+        Mark(callerFile, callerLine);
         EmitVoid(IrOp.Label, src0: label.Id);
     }
 
     /// <summary>Emits an unconditional jump to <paramref name="label"/>.</summary>
     /// <param name="label">Destination label.</param>
-    public void Jump(IrLabel label)
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    public void Jump(IrLabel label, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0)
     {
         CheckFn(label.FunctionId);
+        Mark(callerFile, callerLine);
         EmitVoid(IrOp.Jump, src0: label.Id);
     }
 
     /// <summary>Branches to <paramref name="target"/> if <paramref name="condition"/> is non-zero.</summary>
     /// <param name="condition">Condition value (<c>!= 0</c> branches).</param>
     /// <param name="target">Destination label.</param>
-    public void BranchIfTrue(ValI32 condition, IrLabel target)
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    public void BranchIfTrue(ValI32 condition, IrLabel target, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0)
     {
         CheckFn(condition.FunctionId);
         CheckFn(target.FunctionId);
+        Mark(callerFile, callerLine);
         EmitVoid(IrOp.BranchIfTrue, src0: condition.Id, src1: target.Id);
     }
 
     /// <summary>Branches to <paramref name="target"/> if <paramref name="condition"/> is zero.</summary>
     /// <param name="condition">Condition value (<c>== 0</c> branches).</param>
     /// <param name="target">Destination label.</param>
-    public void BranchIfFalse(ValI32 condition, IrLabel target)
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    public void BranchIfFalse(ValI32 condition, IrLabel target, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0)
     {
         CheckFn(condition.FunctionId);
         CheckFn(target.FunctionId);
+        Mark(callerFile, callerLine);
         EmitVoid(IrOp.BranchIfFalse, src0: condition.Id, src1: target.Id);
     }
 
@@ -1140,54 +1236,72 @@ public sealed class IrFunctionBuilder
     /// </summary>
     /// <param name="cost">Positive number of fuel units to charge (default <c>1</c>).</param>
     /// <exception cref="ArgumentOutOfRangeException">Thrown if <paramref name="cost"/> is less than or equal to zero.</exception>
-    public void CheckFuel(int cost = 1)
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    public void CheckFuel(int cost = 1, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0)
     {
         if (cost <= 0) throw new ArgumentOutOfRangeException(nameof(cost));
+        Mark(callerFile, callerLine);
         EmitVoid(IrOp.CheckFuel, imm: cost);
     }
 
     /// <summary>Immediately aborts execution and raises a <see cref="Runtime.JitTrapException"/> with <paramref name="kind"/>.</summary>
     /// <param name="kind">Trap code to report (defaults to <see cref="TrapKind.ExplicitTrap"/>).</param>
-    public void Trap(TrapKind kind = TrapKind.ExplicitTrap)
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    public void Trap(TrapKind kind = TrapKind.ExplicitTrap, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0)
     {
+        Mark(callerFile, callerLine);
         EmitVoid(IrOp.Trap, imm: (int)kind);
     }
 
     /// <summary>Returns from a <see cref="IrType.Void"/> function.</summary>
-    public void Return()
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    public void Return([CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0)
     {
         if (Signature.ReturnType != IrType.Void)
             throw new InvalidOperationException($"Function '{Name}' must return {Signature.ReturnType}.");
+        Mark(callerFile, callerLine);
         EmitVoid(IrOp.Return);
     }
 
     /// <summary>Returns an <see cref="IrType.I32"/> value from this function.</summary>
     /// <param name="value">Return value.</param>
-    public void Return(ValI32 value)
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    public void Return(ValI32 value, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0)
     {
         CheckFn(value.FunctionId);
         if (Signature.ReturnType != IrType.I32)
             throw new InvalidOperationException($"Function '{Name}' returns {Signature.ReturnType}, not I32.");
+        Mark(callerFile, callerLine);
         EmitVoid(IrOp.Return, src0: value.Id);
     }
 
     /// <summary>Returns an <see cref="IrType.I64"/> value from this function.</summary>
     /// <param name="value">Return value.</param>
-    public void Return(ValI64 value)
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    public void Return(ValI64 value, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0)
     {
         CheckFn(value.FunctionId);
         if (Signature.ReturnType != IrType.I64)
             throw new InvalidOperationException($"Function '{Name}' returns {Signature.ReturnType}, not I64.");
+        Mark(callerFile, callerLine);
         EmitVoid(IrOp.Return, src0: value.Id);
     }
 
     /// <summary>Returns an <see cref="IrType.F64"/> value from this function.</summary>
     /// <param name="value">Return value.</param>
-    public void Return(ValF64 value)
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    public void Return(ValF64 value, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0)
     {
         CheckFn(value.FunctionId);
         if (Signature.ReturnType != IrType.F64)
             throw new InvalidOperationException($"Function '{Name}' returns {Signature.ReturnType}, not F64.");
+        Mark(callerFile, callerLine);
         EmitVoid(IrOp.Return, src0: value.Id);
     }
 
@@ -1198,6 +1312,8 @@ public sealed class IrFunctionBuilder
     /// </summary>
     /// <param name="condition">Non-zero executes <paramref name="thenBody"/>; zero skips it.</param>
     /// <param name="thenBody">Callback that emits the body instructions.</param>
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
     /// <example>
     /// <code language="csharp">
     /// fn.If(fn.LtS(x, fn.ConstI32(0)), () =&gt;
@@ -1207,12 +1323,13 @@ public sealed class IrFunctionBuilder
     /// fn.Return(x);
     /// </code>
     /// </example>
-    public void If(ValI32 condition, Action thenBody)
+    public void If(ValI32 condition, Action thenBody, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0)
     {
-        var end = DefineLabel();
-        BranchIfFalse(condition, end);
+        ArgumentNullException.ThrowIfNull(thenBody);
+        var end = DefineLabel(callerFile, callerLine);
+        BranchIfFalse(condition, end, callerFile, callerLine);
         thenBody();
-        MarkLabel(end);
+        MarkLabel(end, callerFile, callerLine);
     }
 
     /// <summary>
@@ -1221,6 +1338,8 @@ public sealed class IrFunctionBuilder
     /// <param name="condition">Non-zero executes <paramref name="thenBody"/>; zero executes <paramref name="elseBody"/>.</param>
     /// <param name="thenBody">Callback emitting the true branch.</param>
     /// <param name="elseBody">Callback emitting the false branch.</param>
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
     /// <example>
     /// <code language="csharp">
     /// var result = fn.DeclareLocalF64();
@@ -1231,16 +1350,95 @@ public sealed class IrFunctionBuilder
     /// fn.Return(fn.LoadLocal(result));
     /// </code>
     /// </example>
-    public void IfElse(ValI32 condition, Action thenBody, Action elseBody)
+    public void IfElse(ValI32 condition, Action thenBody, Action elseBody, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0)
     {
-        var elseLbl = DefineLabel();
-        var endLbl = DefineLabel();
-        BranchIfFalse(condition, elseLbl);
+        ArgumentNullException.ThrowIfNull(thenBody);
+        ArgumentNullException.ThrowIfNull(elseBody);
+        var elseLbl = DefineLabel(callerFile, callerLine);
+        var endLbl = DefineLabel(callerFile, callerLine);
+        BranchIfFalse(condition, elseLbl, callerFile, callerLine);
         thenBody();
-        Jump(endLbl);
-        MarkLabel(elseLbl);
+        Jump(endLbl, callerFile, callerLine);
+        MarkLabel(elseLbl, callerFile, callerLine);
         elseBody();
-        MarkLabel(endLbl);
+        MarkLabel(endLbl, callerFile, callerLine);
+    }
+
+    /// <summary>
+    /// Emits a value-producing <c>condition ? thenValue() : elseValue()</c> conditional returning <see cref="IrType.I32"/>.
+    /// Only the selected branch executes; the result is carried in a hidden local.
+    /// </summary>
+    /// <param name="condition">Non-zero selects <paramref name="thenValue"/>; zero selects <paramref name="elseValue"/>.</param>
+    /// <param name="thenValue">Callback emitting the true branch and returning its value.</param>
+    /// <param name="elseValue">Callback emitting the false branch and returning its value.</param>
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <returns>The value produced by the branch that executed.</returns>
+    /// <example>
+    /// <code language="csharp">
+    /// var abs = fn.IfElse(fn.LtS(x, fn.ConstI32(0)), () =&gt; fn.Neg(x), () =&gt; x);
+    /// </code>
+    /// </example>
+    public ValI32 IfElse(ValI32 condition, Func<ValI32> thenValue, Func<ValI32> elseValue, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0)
+    {
+        ArgumentNullException.ThrowIfNull(thenValue);
+        ArgumentNullException.ThrowIfNull(elseValue);
+        var result = DeclareLocalI32();
+        IfElse(condition,
+            () => StoreLocal(result, thenValue(), callerFile, callerLine),
+            () => StoreLocal(result, elseValue(), callerFile, callerLine),
+            callerFile, callerLine);
+        return LoadLocal(result);
+    }
+
+    /// <summary>
+    /// Emits a value-producing <c>condition ? thenValue() : elseValue()</c> conditional returning <see cref="IrType.I64"/>.
+    /// Only the selected branch executes; the result is carried in a hidden local.
+    /// </summary>
+    /// <param name="condition">Non-zero selects <paramref name="thenValue"/>; zero selects <paramref name="elseValue"/>.</param>
+    /// <param name="thenValue">Callback emitting the true branch and returning its value.</param>
+    /// <param name="elseValue">Callback emitting the false branch and returning its value.</param>
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <returns>The value produced by the branch that executed.</returns>
+    public ValI64 IfElse(ValI32 condition, Func<ValI64> thenValue, Func<ValI64> elseValue, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0)
+    {
+        ArgumentNullException.ThrowIfNull(thenValue);
+        ArgumentNullException.ThrowIfNull(elseValue);
+        var result = DeclareLocalI64();
+        IfElse(condition,
+            () => StoreLocal(result, thenValue(), callerFile, callerLine),
+            () => StoreLocal(result, elseValue(), callerFile, callerLine),
+            callerFile, callerLine);
+        return LoadLocal(result);
+    }
+
+    /// <summary>
+    /// Emits a value-producing <c>condition ? thenValue() : elseValue()</c> conditional returning <see cref="IrType.F64"/>.
+    /// Only the selected branch executes; the result is carried in a hidden local.
+    /// </summary>
+    /// <param name="condition">Non-zero selects <paramref name="thenValue"/>; zero selects <paramref name="elseValue"/>.</param>
+    /// <param name="thenValue">Callback emitting the true branch and returning its value.</param>
+    /// <param name="elseValue">Callback emitting the false branch and returning its value.</param>
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <returns>The value produced by the branch that executed.</returns>
+    /// <example>
+    /// <code language="csharp">
+    /// // Lowering a ternary without declaring a result local by hand:
+    /// var price = fn.IfElse(fn.Ge(qty, fn.ConstF64(10.0)), () =&gt; fn.Mul(subtotal, fn.ConstF64(0.9)), () =&gt; subtotal);
+    /// </code>
+    /// </example>
+    public ValF64 IfElse(ValI32 condition, Func<ValF64> thenValue, Func<ValF64> elseValue, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0)
+    {
+        ArgumentNullException.ThrowIfNull(thenValue);
+        ArgumentNullException.ThrowIfNull(elseValue);
+        var result = DeclareLocalF64();
+        IfElse(condition,
+            () => StoreLocal(result, thenValue(), callerFile, callerLine),
+            () => StoreLocal(result, elseValue(), callerFile, callerLine),
+            callerFile, callerLine);
+        return LoadLocal(result);
     }
 
     /// <summary>
@@ -1252,6 +1450,8 @@ public sealed class IrFunctionBuilder
     /// Fuel units charged per iteration via <see cref="CheckFuel"/> (default <c>1</c>).
     /// Pass <c>0</c> to omit fuel checks for trusted bounded loops.
     /// </param>
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
     /// <example>
     /// <code language="csharp">
     /// var sum = fn.DeclareLocalI32();
@@ -1269,18 +1469,105 @@ public sealed class IrFunctionBuilder
     ///     fuelPerIteration: 1);
     /// </code>
     /// </example>
-    public void While(Func<ValI32> condition, Action body, int fuelPerIteration = 1)
+    public void While(Func<ValI32> condition, Action body, int fuelPerIteration = 1, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0)
     {
-        var loopStart = DefineLabel();
-        var loopEnd = DefineLabel();
-        MarkLabel(loopStart);
+        ArgumentNullException.ThrowIfNull(body);
+        EmitLoop(condition, null, _ => body(), fuelPerIteration, callerFile, callerLine);
+    }
+
+    /// <summary>
+    /// Emits a structured <c>while</c> loop whose body receives an <see cref="IrLoop"/> handle for <c>break</c> and <c>continue</c>.
+    /// </summary>
+    /// <param name="condition">Callback evaluated at the top of every iteration; returns non-zero to continue or zero to exit.</param>
+    /// <param name="body">Callback emitting the loop body; call <see cref="IrLoop.Break"/> or <see cref="IrLoop.Continue"/> on its argument.</param>
+    /// <param name="fuelPerIteration">Fuel units charged per iteration (default <c>1</c>); pass <c>0</c> for trusted bounded loops.</param>
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <example>
+    /// <code language="csharp">
+    /// fn.While(
+    ///     () =&gt; fn.LtS(fn.LoadLocal(i), limit),
+    ///     loop =&gt;
+    ///     {
+    ///         var cur = fn.LoadLocal(i);
+    ///         fn.StoreLocal(i, fn.Add(cur, fn.ConstI32(1)));
+    ///         fn.If(fn.Eq(fn.And(cur, fn.ConstI32(1)), fn.ConstI32(0)), loop.Continue); // skip even numbers
+    ///         fn.StoreLocal(sum, fn.Add(fn.LoadLocal(sum), cur));
+    ///         fn.If(fn.GeS(fn.LoadLocal(sum), fn.ConstI32(100)), loop.Break);
+    ///     });
+    /// </code>
+    /// </example>
+    public void While(Func<ValI32> condition, Action<IrLoop> body, int fuelPerIteration = 1, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0)
+        => EmitLoop(condition, null, body, fuelPerIteration, callerFile, callerLine);
+
+    /// <summary>
+    /// Emits a structured <c>for (; condition(); step()) { body() }</c> loop with automatic fuel-budget checking.
+    /// </summary>
+    /// <param name="condition">Callback evaluated at the top of every iteration; returns non-zero to continue or zero to exit.</param>
+    /// <param name="step">Callback emitting the increment that runs after the body on every iteration.</param>
+    /// <param name="body">Callback emitting the loop body instructions.</param>
+    /// <param name="fuelPerIteration">Fuel units charged per iteration (default <c>1</c>); pass <c>0</c> for trusted bounded loops.</param>
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    public void For(Func<ValI32> condition, Action step, Action body, int fuelPerIteration = 1, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0)
+    {
+        ArgumentNullException.ThrowIfNull(step);
+        ArgumentNullException.ThrowIfNull(body);
+        EmitLoop(condition, step, _ => body(), fuelPerIteration, callerFile, callerLine);
+    }
+
+    /// <summary>
+    /// Emits a structured <c>for (; condition(); step()) { body(loop) }</c> loop whose <see cref="IrLoop.Continue"/>
+    /// jumps to <paramref name="step"/>, matching the semantics of <c>continue</c> inside a C-style <c>for</c> loop.
+    /// </summary>
+    /// <param name="condition">Callback evaluated at the top of every iteration; returns non-zero to continue or zero to exit.</param>
+    /// <param name="step">Callback emitting the increment that runs after the body, and after <see cref="IrLoop.Continue"/>.</param>
+    /// <param name="body">Callback emitting the loop body; call <see cref="IrLoop.Break"/> or <see cref="IrLoop.Continue"/> on its argument.</param>
+    /// <param name="fuelPerIteration">Fuel units charged per iteration (default <c>1</c>); pass <c>0</c> for trusted bounded loops.</param>
+    /// <param name="callerFile">Caller's source file, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <param name="callerLine">Caller's source line, captured by the compiler for verifier diagnostics; do not pass it explicitly.</param>
+    /// <example>
+    /// <code language="csharp">
+    /// fn.StoreLocal(i, fn.ConstI32(0));
+    /// fn.For(
+    ///     () =&gt; fn.LtS(fn.LoadLocal(i), n),
+    ///     () =&gt; fn.StoreLocal(i, fn.Add(fn.LoadLocal(i), fn.ConstI32(1))),
+    ///     loop =&gt;
+    ///     {
+    ///         fn.If(fn.Eq(fn.LoadLocal(i), fn.ConstI32(3)), loop.Continue); // still runs the increment
+    ///         fn.StoreLocal(sum, fn.Add(fn.LoadLocal(sum), fn.LoadLocal(i)));
+    ///     });
+    /// </code>
+    /// </example>
+    public void For(Func<ValI32> condition, Action step, Action<IrLoop> body, int fuelPerIteration = 1, [CallerFilePath] string callerFile = "", [CallerLineNumber] int callerLine = 0)
+    {
+        ArgumentNullException.ThrowIfNull(step);
+        EmitLoop(condition, step, body, fuelPerIteration, callerFile, callerLine);
+    }
+
+    private void EmitLoop(Func<ValI32> condition, Action? step, Action<IrLoop> body, int fuelPerIteration, string callerFile, int callerLine)
+    {
+        ArgumentNullException.ThrowIfNull(condition);
+        ArgumentNullException.ThrowIfNull(body);
+
+        var loopStart = DefineLabel(callerFile, callerLine);
+        var loopEnd = DefineLabel(callerFile, callerLine);
+        // Without a step, `continue` re-evaluates the condition directly; with one it must run the step first.
+        var loopContinue = step is null ? loopStart : DefineLabel(callerFile, callerLine);
+
+        MarkLabel(loopStart, callerFile, callerLine);
         if (fuelPerIteration > 0)
-            CheckFuel(fuelPerIteration);
+            CheckFuel(fuelPerIteration, callerFile, callerLine);
         var cond = condition();
-        BranchIfFalse(cond, loopEnd);
-        body();
-        Jump(loopStart);
-        MarkLabel(loopEnd);
+        BranchIfFalse(cond, loopEnd, callerFile, callerLine);
+        body(new IrLoop(this, loopEnd, loopContinue));
+        if (step is not null)
+        {
+            MarkLabel(loopContinue, callerFile, callerLine);
+            step();
+        }
+        Jump(loopStart, callerFile, callerLine);
+        MarkLabel(loopEnd, callerFile, callerLine);
     }
 
     // --- Local & Host Helper Calls ---
@@ -1289,7 +1576,7 @@ public sealed class IrFunctionBuilder
     /// <param name="callee">Target function identifier.</param>
     /// <param name="args">Arguments matching the callee's <see cref="IrFunctionSignature"/>.</param>
     /// <returns>The tagged return value, or <see cref="IrValue.None"/>.</returns>
-    public IrValue CallLocal(FuncId callee, params IrValue[] args)
+    public IrValue CallLocal(FuncId callee, params ReadOnlySpan<IrValue> args)
     {
         var sig = _module.GetFunctionSignature(callee);
         return EmitCall(IrOp.CallLocal, callee.Index, sig, args);
@@ -1299,7 +1586,7 @@ public sealed class IrFunctionBuilder
     /// <param name="callee">Target function identifier.</param>
     /// <param name="args">Arguments matching the callee's signature.</param>
     /// <returns>The <see cref="ValI32"/> returned by <paramref name="callee"/>.</returns>
-    public ValI32 CallLocalI32(FuncId callee, params IrValue[] args)
+    public ValI32 CallLocalI32(FuncId callee, params ReadOnlySpan<IrValue> args)
     {
         var v = CallLocal(callee, args);
         if (v.Type != IrType.I32) throw new InvalidOperationException($"Expected I32 return, got {v.Type}.");
@@ -1310,7 +1597,7 @@ public sealed class IrFunctionBuilder
     /// <param name="callee">Target function identifier.</param>
     /// <param name="args">Arguments matching the callee's signature.</param>
     /// <returns>The <see cref="ValI64"/> returned by <paramref name="callee"/>.</returns>
-    public ValI64 CallLocalI64(FuncId callee, params IrValue[] args)
+    public ValI64 CallLocalI64(FuncId callee, params ReadOnlySpan<IrValue> args)
     {
         var v = CallLocal(callee, args);
         if (v.Type != IrType.I64) throw new InvalidOperationException($"Expected I64 return, got {v.Type}.");
@@ -1321,7 +1608,7 @@ public sealed class IrFunctionBuilder
     /// <param name="callee">Target function identifier.</param>
     /// <param name="args">Arguments matching the callee's signature.</param>
     /// <returns>The <see cref="ValF64"/> returned by <paramref name="callee"/>.</returns>
-    public ValF64 CallLocalF64(FuncId callee, params IrValue[] args)
+    public ValF64 CallLocalF64(FuncId callee, params ReadOnlySpan<IrValue> args)
     {
         var v = CallLocal(callee, args);
         if (v.Type != IrType.F64) throw new InvalidOperationException($"Expected F64 return, got {v.Type}.");
@@ -1332,7 +1619,7 @@ public sealed class IrFunctionBuilder
     /// <param name="helper">Helper identifier declared on the module builder.</param>
     /// <param name="args">Arguments matching the helper's signature.</param>
     /// <returns>The tagged return value, or <see cref="IrValue.None"/>.</returns>
-    public IrValue CallHelper(HelperId helper, params IrValue[] args)
+    public IrValue CallHelper(HelperId helper, params ReadOnlySpan<IrValue> args)
     {
         var sig = _module.GetHelperSignature(helper);
         return EmitCall(IrOp.CallHelper, helper.Index, sig, args);
@@ -1342,7 +1629,7 @@ public sealed class IrFunctionBuilder
     /// <param name="helper">Helper identifier.</param>
     /// <param name="args">Arguments matching the helper's signature.</param>
     /// <returns>The <see cref="ValI32"/> returned by the helper.</returns>
-    public ValI32 CallHelperI32(HelperId helper, params IrValue[] args)
+    public ValI32 CallHelperI32(HelperId helper, params ReadOnlySpan<IrValue> args)
     {
         var v = CallHelper(helper, args);
         if (v.Type != IrType.I32) throw new InvalidOperationException($"Expected I32 return, got {v.Type}.");
@@ -1353,7 +1640,7 @@ public sealed class IrFunctionBuilder
     /// <param name="helper">Helper identifier.</param>
     /// <param name="args">Arguments matching the helper's signature.</param>
     /// <returns>The <see cref="ValI64"/> returned by the helper.</returns>
-    public ValI64 CallHelperI64(HelperId helper, params IrValue[] args)
+    public ValI64 CallHelperI64(HelperId helper, params ReadOnlySpan<IrValue> args)
     {
         var v = CallHelper(helper, args);
         if (v.Type != IrType.I64) throw new InvalidOperationException($"Expected I64 return, got {v.Type}.");
@@ -1364,14 +1651,14 @@ public sealed class IrFunctionBuilder
     /// <param name="helper">Helper identifier.</param>
     /// <param name="args">Arguments matching the helper's signature.</param>
     /// <returns>The <see cref="ValF64"/> returned by the helper.</returns>
-    public ValF64 CallHelperF64(HelperId helper, params IrValue[] args)
+    public ValF64 CallHelperF64(HelperId helper, params ReadOnlySpan<IrValue> args)
     {
         var v = CallHelper(helper, args);
         if (v.Type != IrType.F64) throw new InvalidOperationException($"Expected F64 return, got {v.Type}.");
         return new ValF64(v.Id, Id);
     }
 
-    private IrValue EmitCall(IrOp op, int targetId, IrFunctionSignature sig, IrValue[] args)
+    private IrValue EmitCall(IrOp op, int targetId, IrFunctionSignature sig, ReadOnlySpan<IrValue> args)
     {
         if (args.Length != sig.Parameters.Length)
             throw new ArgumentException($"Expected {sig.Parameters.Length} arguments, got {args.Length}.");
@@ -1395,7 +1682,7 @@ public sealed class IrFunctionBuilder
         }
 
         int dest = AllocValue(sig.ReturnType);
-        _instructions.Add(new IrInstruction
+        AddInstr(new IrInstruction
         {
             Op = op,
             ResultType = sig.ReturnType,
@@ -1419,6 +1706,8 @@ public sealed class IrFunctionBuilder
             _valueTypes.ToArray(),
             _labelCount,
             _switchTables.ToArray(),
-            _callArgs.ToArray());
+            _callArgs.ToArray(),
+            _sourceMarks?.ToArray() ?? [],
+            _labelLocations.ToArray());
     }
 }

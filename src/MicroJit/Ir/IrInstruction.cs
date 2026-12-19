@@ -536,7 +536,9 @@ public sealed class IrFunction
         IrType[] valueTypes,
         int labelCount,
         IrSwitchTable[] switchTables,
-        IrCallArgs[] callArgs)
+        IrCallArgs[] callArgs,
+        IrSourceMark[]? sourceMarks = null,
+        IrSourceLocation[]? labelLocations = null)
     {
         Id = id;
         Name = name;
@@ -547,6 +549,47 @@ public sealed class IrFunction
         LabelCount = labelCount;
         SwitchTables = switchTables;
         CallArgs = callArgs;
+        SourceMarks = sourceMarks ?? [];
+        LabelLocations = labelLocations ?? [];
+    }
+
+    /// <summary>Sparse, index-ordered source positions of the statement-level instructions.</summary>
+    internal IrSourceMark[] SourceMarks { get; }
+
+    /// <summary>Source position of each <see cref="IrFunctionBuilder.DefineLabel"/> call, indexed by label id.</summary>
+    internal IrSourceLocation[] LabelLocations { get; }
+
+    /// <summary>
+    /// Finds the C# source position closest to the instruction at <paramref name="instructionIndex"/>.
+    /// </summary>
+    /// <param name="instructionIndex">Zero-based index into <see cref="Instructions"/>.</param>
+    /// <param name="location">The position of the nearest statement-level builder call, when one was captured.</param>
+    /// <returns><see langword="true"/> if a position is known; otherwise <see langword="false"/>.</returns>
+    /// <remarks>
+    /// Only statement-level builder calls (stores, branches, returns, structured control flow, buffer windows) capture
+    /// their caller. An expression instruction such as an addition reports the statement that consumes it, which is the
+    /// first captured position at or after it; when there is none, the last one before it.
+    /// </remarks>
+    public bool TryGetSourceLocation(int instructionIndex, out IrSourceLocation location)
+    {
+        var marks = SourceMarks;
+        if (marks.Length == 0 || instructionIndex < 0)
+        {
+            location = default;
+            return false;
+        }
+
+        // Binary search for the first mark at or after the instruction.
+        int lo = 0, hi = marks.Length;
+        while (lo < hi)
+        {
+            int mid = (lo + hi) >>> 1;
+            if (marks[mid].InstructionIndex < instructionIndex) lo = mid + 1;
+            else hi = mid;
+        }
+
+        location = marks[lo < marks.Length ? lo : marks.Length - 1].Location;
+        return true;
     }
 }
 

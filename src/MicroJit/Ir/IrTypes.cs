@@ -169,6 +169,18 @@ public readonly record struct IrValue(int Id, int FunctionId, IrType Type)
     /// <summary>Gets a value indicating whether this handle refers to a non-void SSA value.</summary>
     public bool IsValid => Id >= 0 && Type != IrType.Void;
 
+    /// <summary>Converts a typed <see cref="ValI32"/> handle, so call arguments need no explicit <see cref="ValI32.AsValue"/>.</summary>
+    /// <param name="value">The value to convert.</param>
+    public static implicit operator IrValue(ValI32 value) => value.AsValue();
+
+    /// <summary>Converts a typed <see cref="ValI64"/> handle, so call arguments need no explicit <see cref="ValI64.AsValue"/>.</summary>
+    /// <param name="value">The value to convert.</param>
+    public static implicit operator IrValue(ValI64 value) => value.AsValue();
+
+    /// <summary>Converts a typed <see cref="ValF64"/> handle, so call arguments need no explicit <see cref="ValF64.AsValue"/>.</summary>
+    /// <param name="value">The value to convert.</param>
+    public static implicit operator IrValue(ValF64 value) => value.AsValue();
+
     /// <inheritdoc />
     public override string ToString() => IsValid ? $"v{Id}:{Type.ToString().ToLowerInvariant()}" : "void";
 }
@@ -255,4 +267,64 @@ public readonly record struct FuncId(int Index)
 {
     /// <inheritdoc />
     public override string ToString() => $"fn{Index}";
+}
+
+/// <summary>
+/// Source position of the C# call that emitted an instruction, captured through caller-info attributes on the builders.
+/// </summary>
+/// <param name="File">Full path of the source file, or <see langword="null"/> when unknown.</param>
+/// <param name="Line">One-based line number, or <c>0</c> when unknown.</param>
+/// <remarks>
+/// <see cref="IrVerificationException.SourceLocation"/> uses it to point a verification failure at the line of your
+/// frontend that built the offending instruction.
+/// </remarks>
+public readonly record struct IrSourceLocation(string? File, int Line)
+{
+    /// <summary>Gets a value indicating whether a position was captured.</summary>
+    public bool IsKnown => Line > 0;
+
+    /// <inheritdoc />
+    public override string ToString() => IsKnown ? $"{File}:line {Line}" : "<unknown>";
+}
+
+/// <summary>Sparse source mark: the instruction at <paramref name="InstructionIndex"/> was emitted from <paramref name="Location"/>.</summary>
+internal readonly record struct IrSourceMark(int InstructionIndex, IrSourceLocation Location);
+
+/// <summary>
+/// Handle passed to the body of a structured loop (<see cref="IrFunctionBuilder.While(Func{ValI32}, Action{IrLoop}, int, string, int)"/>
+/// or <see cref="IrFunctionBuilder.For(Func{ValI32}, Action, Action{IrLoop}, int, string, int)"/>) for <c>break</c> and <c>continue</c>.
+/// </summary>
+/// <example>
+/// <code language="csharp">
+/// fn.While(() =&gt; fn.LtS(fn.LoadLocal(i), limit), loop =&gt;
+/// {
+///     fn.If(fn.GeS(fn.LoadLocal(sum), fn.ConstI32(100)), loop.Break);
+///     fn.StoreLocal(i, fn.Add(fn.LoadLocal(i), fn.ConstI32(1)));
+/// });
+/// </code>
+/// </example>
+public readonly struct IrLoop
+{
+    private readonly IrFunctionBuilder? _function;
+
+    internal IrLoop(IrFunctionBuilder function, IrLabel breakLabel, IrLabel continueLabel)
+    {
+        _function = function;
+        BreakLabel = breakLabel;
+        ContinueLabel = continueLabel;
+    }
+
+    /// <summary>Gets the label just past the end of the loop, for use with raw branch instructions.</summary>
+    public IrLabel BreakLabel { get; }
+
+    /// <summary>Gets the label that starts the next iteration (the step of a <c>For</c> loop, otherwise the condition).</summary>
+    public IrLabel ContinueLabel { get; }
+
+    private IrFunctionBuilder Function => _function ?? throw new InvalidOperationException("This IrLoop is uninitialized.");
+
+    /// <summary>Emits a jump out of the loop, like <c>break</c>.</summary>
+    public void Break() => Function.Jump(BreakLabel, "", 0);
+
+    /// <summary>Emits a jump to the next iteration, like <c>continue</c>.</summary>
+    public void Continue() => Function.Jump(ContinueLabel, "", 0);
 }

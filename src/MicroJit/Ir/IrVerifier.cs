@@ -25,11 +25,38 @@ public sealed class IrVerificationException : Exception
     /// <param name="instructionIndex">The offending instruction index, or <c>-1</c> for function-level errors.</param>
     /// <param name="message">Description of the violated invariant.</param>
     public IrVerificationException(string functionName, int instructionIndex, string message)
-        : base($"IR verification failed in '{functionName}' at instruction #{instructionIndex}: {message}")
+        : this(functionName, instructionIndex, message, default)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new <see cref="IrVerificationException"/> that also reports where the offending instruction was built.
+    /// </summary>
+    /// <param name="functionName">The name of the function that failed verification.</param>
+    /// <param name="instructionIndex">The offending instruction index, or <c>-1</c> for function-level errors.</param>
+    /// <param name="message">Description of the violated invariant.</param>
+    /// <param name="sourceLocation">Position of the builder call nearest to the offending instruction, if known.</param>
+    public IrVerificationException(string functionName, int instructionIndex, string message, IrSourceLocation sourceLocation)
+        : base(sourceLocation.IsKnown
+            ? $"IR verification failed in '{functionName}' at instruction #{instructionIndex}: {message} (built near {sourceLocation})"
+            : $"IR verification failed in '{functionName}' at instruction #{instructionIndex}: {message}")
     {
         FunctionName = functionName;
         InstructionIndex = instructionIndex;
+        Detail = message;
+        SourceLocation = sourceLocation;
     }
+
+    /// <summary>
+    /// Gets the description of the violated invariant, without the function, instruction and source position prefix.
+    /// </summary>
+    public string Detail { get; }
+
+    /// <summary>
+    /// Gets the C# source position of the builder call nearest to the offending instruction, captured through
+    /// caller-info attributes. <see cref="IrSourceLocation.IsKnown"/> is <see langword="false"/> when none was captured.
+    /// </summary>
+    public IrSourceLocation SourceLocation { get; }
 }
 
 /// <summary>
@@ -59,7 +86,16 @@ public static class IrVerifier
 
         for (int f = 0; f < module.Functions.Length; f++)
         {
-            VerifyFunction(module, module.Functions[f]);
+            var fn = module.Functions[f];
+            try
+            {
+                VerifyFunction(module, fn);
+            }
+            catch (IrVerificationException ex) when (!ex.SourceLocation.IsKnown && fn.TryGetSourceLocation(ex.InstructionIndex, out var location))
+            {
+                // Point the failure at the frontend line that built the instruction.
+                throw new IrVerificationException(ex.FunctionName, ex.InstructionIndex, ex.Detail, location);
+            }
         }
     }
 
@@ -111,7 +147,8 @@ public static class IrVerifier
         for (int l = 0; l < labelMarks.Length; l++)
         {
             if (labelMarks[l] == -1)
-                throw new IrVerificationException(fn.Name, -1, $"Label L{l} was defined but never marked.");
+                throw new IrVerificationException(fn.Name, -1, $"Label L{l} was defined but never marked.",
+                    l < fn.LabelLocations.Length ? fn.LabelLocations[l] : default);
         }
 
         void ExpectLabel(int lbl, int idx)
