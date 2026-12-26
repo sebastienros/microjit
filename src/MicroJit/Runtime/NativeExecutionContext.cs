@@ -76,6 +76,19 @@ public readonly struct ExecutionOptions
     /// before trapping with <see cref="TrapKind.StackOverflow"/>.
     /// </summary>
     public int MaxRecursionDepth { get; init; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether native invocations may suppress the .NET P/Invoke GC transition
+    /// (<c>[SuppressGCTransition]</c>) for functions containing loops or native SIMD scan intrinsics that perform
+    /// no managed host callbacks.
+    /// </summary>
+    /// <remarks>
+    /// Eliminates ~20–30 ns of managed-to-native transition overhead on short, bounded calls (such as short-string
+    /// regex matching or single-position <c>MatchAt</c> probes). Only enable when execution duration is guaranteed
+    /// to remain brief so concurrent GC cycles are not delayed. Ignored automatically if the target function can
+    /// invoke any managed host helper or managed runtime fallback.
+    /// </remarks>
+    public bool SuppressGcTransition { get; init; }
 }
 
 /// <summary>
@@ -161,6 +174,17 @@ internal unsafe struct NativeBufferDescriptor
     public byte* Ptr;        // +0  (8 bytes)
     public int ByteLength;   // +8  (4 bytes)
     public uint Flags;       // +12 (4 bytes)
+}
+
+/// <summary>
+/// Fixed-size pair of <see cref="NativeBufferDescriptor"/> values laid out contiguously on the stack
+/// to avoid dynamic <c>stackalloc</c> (<c>localloc</c>) frame overhead on two-buffer invocations.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeBufferDescriptorPair
+{
+    public NativeBufferDescriptor First;
+    public NativeBufferDescriptor Second;
 }
 
 /// <summary>

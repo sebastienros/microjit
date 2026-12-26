@@ -361,6 +361,437 @@ internal static class DirectF64AbiAnalyzer
         return targets;
     }
 
+    /// <summary>
+    /// Computes per-function <see cref="FunctionCallFlags"/> used by <see cref="CompiledModule"/> for safe
+    /// <c>[SuppressGCTransition]</c> dispatch, bounded-fuel auto-suppression, and lean <see cref="NativeExecContext"/> setup.
+    /// </summary>
+    public static FunctionCallFlags[] AnalyzeCallFlags(
+        IrModule module,
+        bool hasNativeCodeBlock,
+        bool hasHardwareFloorCeil,
+        bool hasHardwareFma,
+        bool usingNativeScanStubs,
+        int[]? directOffsets,
+        nint[]? wasmDirectPtrs)
+    {
+        int fnCount = module.Functions.Length;
+        var result = new FunctionCallFlags[fnCount];
+        if (fnCount == 0)
+            return result;
+
+        var localNoManaged = new bool[fnCount];
+        var localUsesScan = new bool[fnCount];
+        var localIntraCycles = new bool[fnCount];
+        var localIntraFuelBounded = new bool[fnCount];
+        var entryChecksFuel = new bool[fnCount];
+        var usesExtraArgs = new bool[fnCount];
+        var hasCallLocal = new bool[fnCount];
+        var hasCrossTailCall = new bool[fnCount];
+        var isCallLocalTarget = new bool[fnCount];
+        var hasSelfCall = new bool[fnCount];
+        List<(int Target, bool ConsumesFuel)>[]? callEdges = null;
+
+        Span<int> labelPosStack = stackalloc int[128];
+
+        for (int f = 0; f < fnCount; f++)
+        {
+            var fn = module.Functions[f];
+            var instrs = fn.Instructions;
+            bool noManaged = hasNativeCodeBlock;
+            bool usesScan = false;
+            bool extraArgs = false;
+            bool selfTailZeroFuel = false;
+            bool selfTailAny = false;
+            bool hasBackwardBranch = false;
+
+            int labelCount = fn.LabelCount;
+            Span<int> labelPos = labelCount <= labelPosStack.Length ? labelPosStack.Slice(0, labelCount) : new int[labelCount];
+            labelPos.Fill(-1);
+            for (int i = 0; i < instrs.Length; i++)
+            {
+                if (instrs[i].Op == IrOp.Label && (uint)instrs[i].Src0 < (uint)labelCount)
+                    labelPos[instrs[i].Src0] = i;
+            }
+
+            bool inEntryBlock = true;
+            bool entryFuel = false;
+
+            for (int i = 0; i < instrs.Length; i++)
+            {
+                ref readonly var ins = ref instrs[i];
+                switch (ins.Op)
+                {
+                    case IrOp.Arg:
+                        if (ins.Src0 >= 4) extraArgs = true;
+                        break;
+
+                    case IrOp.CheckFuel:
+                        if (inEntryBlock) entryFuel = true;
+                        break;
+
+                    case IrOp.CallHelper:
+                        // Conservative: even unmanaged helpers may point to [UnmanagedCallersOnly] managed callbacks.
+                        noManaged = false;
+                        break;
+
+                    case IrOp.CallLocal:
+                        hasCallLocal[f] = true;
+                        isCallLocalTarget[ins.Aux] = true;
+                        if (ins.Aux == f) hasSelfCall[f] = true;
+                        callEdges ??= new List<(int, bool)>[fnCount];
+                        (callEdges[f] ??= new List<(int, bool)>(2)).Add((ins.Aux, false));
+                        break;
+
+                    case IrOp.TailCallLocal:
+                        isCallLocalTarget[ins.Aux] = true;
+                        if (ins.Aux == f)
+                        {
+                            selfTailAny = true;
+                            if (ins.Imm <= 0) selfTailZeroFuel = true;
+                        }
+                        else
+                        {
+                            hasCrossTailCall[f] = true;
+                            callEdges ??= new List<(int, bool)>[fnCount];
+                            (callEdges[f] ??= new List<(int, bool)>(2)).Add((ins.Aux, ins.Imm > 0));
+                        }
+                        break;
+
+                    case IrOp.MatchBytes:
+                    case IrOp.CopyDataToBuf:
+                    case IrOp.FindCharU16:
+                    case IrOp.FindCharRangeU16:
+                    case IrOp.FindCharBitmapU16:
+                    case IrOp.SkipCharRangeU16:
+                    case IrOp.SkipCharBitmapU16:
+                    case IrOp.FindByteU8:
+                        usesScan = true;
+                        if (!usingNativeScanStubs) noManaged = false;
+                        break;
+
+                    case IrOp.FloorF64:
+                    case IrOp.CeilF64:
+                    case IrOp.FloorF32:
+                    case IrOp.CeilF32:
+                        if (!hasHardwareFloorCeil) noManaged = false;
+                        break;
+
+                    case IrOp.FmaF64:
+                    case IrOp.FmaF32:
+                        if (!hasHardwareFma && !NativeMathTable.IsNativeLibm(ins.Op))
+                            noManaged = false;
+                        break;
+
+                    case IrOp.SinF64:
+                    case IrOp.CosF64:
+                    case IrOp.TanF64:
+                    case IrOp.AsinF64:
+                    case IrOp.AcosF64:
+                    case IrOp.AtanF64:
+                    case IrOp.SinhF64:
+                    case IrOp.CoshF64:
+                    case IrOp.TanhF64:
+                    case IrOp.ExpF64:
+                    case IrOp.LogF64:
+                    case IrOp.Log10F64:
+                    case IrOp.Log2F64:
+                    case IrOp.PowF64:
+                    case IrOp.Atan2F64:
+                        if (!NativeMathTable.IsNativeLibm(ins.Op))
+                            noManaged = false;
+                        break;
+
+                    case IrOp.Jump:
+                        if ((uint)ins.Src0 >= (uint)labelCount || labelPos[ins.Src0] <= i)
+                            hasBackwardBranch = true;
+                        break;
+
+                    case IrOp.BranchIfTrue:
+                    case IrOp.BranchIfFalse:
+                        if ((uint)ins.Src1 >= (uint)labelCount || labelPos[ins.Src1] <= i)
+                            hasBackwardBranch = true;
+                        break;
+
+                    case IrOp.Switch:
+                    {
+                        var tbl = fn.SwitchTables[ins.Aux];
+                        if ((uint)tbl.DefaultLabel >= (uint)labelCount || labelPos[tbl.DefaultLabel] <= i)
+                            hasBackwardBranch = true;
+                        for (int t = 0; t < tbl.TargetLabels.Length; t++)
+                        {
+                            int tl = tbl.TargetLabels[t];
+                            if ((uint)tl >= (uint)labelCount || labelPos[tl] <= i)
+                                hasBackwardBranch = true;
+                        }
+                        break;
+                    }
+                }
+
+                if (inEntryBlock && ins.Op is IrOp.Label or IrOp.Jump or IrOp.BranchIfTrue or IrOp.BranchIfFalse
+                    or IrOp.Switch or IrOp.Return or IrOp.Trap or IrOp.TailCallLocal)
+                {
+                    inEntryBlock = false;
+                }
+            }
+
+            localNoManaged[f] = noManaged;
+            localUsesScan[f] = usesScan;
+            usesExtraArgs[f] = extraArgs;
+            entryChecksFuel[f] = entryFuel;
+
+            bool intraCycles = hasBackwardBranch || selfTailAny;
+            localIntraCycles[f] = intraCycles;
+            if (!hasBackwardBranch && !selfTailZeroFuel)
+            {
+                localIntraFuelBounded[f] = true;
+            }
+            else
+            {
+                localIntraFuelBounded[f] = AreIntraCyclesFuelBounded(fn, labelPos);
+            }
+        }
+
+        // Propagate transitively across inter-function call edges
+        Span<byte> reachable = fnCount <= 64 ? stackalloc byte[fnCount] : new byte[fnCount];
+        Span<byte> visit = fnCount <= 64 ? stackalloc byte[fnCount] : new byte[fnCount];
+        Span<int> stack = fnCount <= 64 ? stackalloc int[fnCount] : new int[fnCount];
+
+        for (int f = 0; f < fnCount; f++)
+        {
+            bool pureLeaf = (directOffsets is not null && directOffsets[f] >= 0)
+                || (wasmDirectPtrs is not null && wasmDirectPtrs[f] != 0)
+                || IsPureAcyclicLeaf(module.Functions[f], hasHardwareFloorCeil, hasHardwareFma);
+
+            bool noManaged = localNoManaged[f];
+            bool usesScan = localUsesScan[f];
+            bool hasCycles = localIntraCycles[f] || hasSelfCall[f];
+            bool fuelBounded = localIntraFuelBounded[f] && (!hasSelfCall[f] || entryChecksFuel[f]);
+
+            if (callEdges is not null && callEdges[f] is not null)
+            {
+                // Reachability check for noManaged / usesScan / intraCycles
+                reachable.Clear();
+                int sp = 0;
+                reachable[f] = 1;
+                stack[sp++] = f;
+                while (sp > 0)
+                {
+                    int u = stack[--sp];
+                    var edges = callEdges[u];
+                    if (edges is null) continue;
+                    for (int e = 0; e < edges.Count; e++)
+                    {
+                        int v = edges[e].Target;
+                        if (reachable[v] == 0)
+                        {
+                            reachable[v] = 1;
+                            stack[sp++] = v;
+                            if (!localNoManaged[v]) noManaged = false;
+                            if (localUsesScan[v]) usesScan = true;
+                            if (localIntraCycles[v]) hasCycles = true;
+                            if (!localIntraFuelBounded[v]) fuelBounded = false;
+                        }
+                    }
+                }
+
+                // Detect any inter-function call cycle among all reachable functions (with and without fuel cuts)
+                if (!hasCycles)
+                {
+                    visit.Clear();
+                    for (int r = 0; r < fnCount && !hasCycles; r++)
+                    {
+                        if (reachable[r] != 0 && visit[r] == 0 && HasCallGraphCycle(r, callEdges, entryChecksFuel, cutFuel: false, visit))
+                            hasCycles = true;
+                    }
+                }
+                if (fuelBounded)
+                {
+                    visit.Clear();
+                    for (int r = 0; r < fnCount && fuelBounded; r++)
+                    {
+                        if (reachable[r] != 0 && visit[r] == 0 && HasCallGraphCycle(r, callEdges, entryChecksFuel, cutFuel: true, visit))
+                            fuelBounded = false;
+                    }
+                }
+            }
+
+            FunctionCallFlags flags = FunctionCallFlags.None;
+            if (pureLeaf) flags |= FunctionCallFlags.PureAcyclicLeaf;
+            if (noManaged) flags |= FunctionCallFlags.NoManagedCallbacks;
+            if (fuelBounded) flags |= FunctionCallFlags.FuelBounded;
+            if (hasCycles) flags |= FunctionCallFlags.HasCycles;
+            if (usesScan) flags |= FunctionCallFlags.UsesScanIntrinsics;
+            if (usesExtraArgs[f]) flags |= FunctionCallFlags.UsesExtraArgs;
+            if (hasCallLocal[f] || hasCrossTailCall[f] || isCallLocalTarget[f]) flags |= FunctionCallFlags.NeedsRecursionGuard;
+            result[f] = flags;
+        }
+
+        return result;
+    }
+
+    private static bool HasCallGraphCycle(
+        int u,
+        List<(int Target, bool ConsumesFuel)>[] callEdges,
+        bool[] entryChecksFuel,
+        bool cutFuel,
+        Span<byte> color)
+    {
+        if (cutFuel && entryChecksFuel[u])
+            return false;
+        color[u] = 1; // visiting
+        var edges = callEdges[u];
+        if (edges is not null)
+        {
+            for (int i = 0; i < edges.Count; i++)
+            {
+                if (cutFuel && edges[i].ConsumesFuel)
+                    continue;
+                int v = edges[i].Target;
+                if (color[v] == 1)
+                    return true;
+                if (color[v] == 0 && HasCallGraphCycle(v, callEdges, entryChecksFuel, cutFuel, color))
+                    return true;
+            }
+        }
+        color[u] = 2; // done
+        return false;
+    }
+
+    /// <summary>
+    /// Proves that every intra-function cycle (including zero-fuel self-tail-calls) passes through at least one
+    /// <see cref="IrOp.CheckFuel"/> instruction by checking that cutting all fuel-checking basic blocks leaves a DAG.
+    /// </summary>
+    private static bool AreIntraCyclesFuelBounded(IrFunction fn, ReadOnlySpan<int> labelPos)
+    {
+        var instrs = fn.Instructions;
+        int n = instrs.Length;
+        if (n == 0) return true;
+
+        // Partition into basic blocks
+        Span<int> instrToBlock = n <= 256 ? stackalloc int[n] : new int[n];
+        int blockCount = 1;
+        instrToBlock[0] = 0;
+        for (int i = 1; i < n; i++)
+        {
+            var prevOp = instrs[i - 1].Op;
+            bool prevTerm = prevOp is IrOp.Jump or IrOp.BranchIfTrue or IrOp.BranchIfFalse
+                or IrOp.Switch or IrOp.Return or IrOp.Trap or IrOp.TailCallLocal;
+            if (instrs[i].Op == IrOp.Label || prevTerm)
+                blockCount++;
+            instrToBlock[i] = blockCount - 1;
+        }
+
+        Span<int> blockEnd = blockCount <= 128 ? stackalloc int[blockCount] : new int[blockCount];
+        Span<bool> blockHasFuel = blockCount <= 128 ? stackalloc bool[blockCount] : new bool[blockCount];
+        blockHasFuel.Clear();
+        for (int i = 0; i < n; i++)
+        {
+            int b = instrToBlock[i];
+            blockEnd[b] = i;
+            if (instrs[i].Op == IrOp.CheckFuel)
+                blockHasFuel[b] = true;
+        }
+
+        // Iterative 3-color DFS on the fuel-cut CFG (0 = unvisited, 1 = visiting, 2 = done)
+        Span<byte> color = blockCount <= 128 ? stackalloc byte[blockCount] : new byte[blockCount];
+        color.Clear();
+        Span<int> nodeStack = blockCount <= 128 ? stackalloc int[blockCount] : new int[blockCount];
+        Span<int> edgeIdxStack = blockCount <= 128 ? stackalloc int[blockCount] : new int[blockCount];
+
+        for (int start = 0; start < blockCount; start++)
+        {
+            if (color[start] != 0 || blockHasFuel[start])
+                continue;
+
+            int sp = 0;
+            color[start] = 1;
+            nodeStack[sp] = start;
+            edgeIdxStack[sp] = 0;
+            sp++;
+
+            while (sp > 0)
+            {
+                int b = nodeStack[sp - 1];
+                int edgeIdx = edgeIdxStack[sp - 1];
+                ref readonly var term = ref instrs[blockEnd[b]];
+
+                int nextTarget = -1;
+                switch (term.Op)
+                {
+                    case IrOp.Return:
+                    case IrOp.Trap:
+                        break;
+                    case IrOp.TailCallLocal:
+                        if (edgeIdx == 0 && term.Aux == fn.Id && term.Imm <= 0)
+                            nextTarget = 0;
+                        break;
+                    case IrOp.Jump:
+                        if (edgeIdx == 0 && (uint)term.Src0 < (uint)labelPos.Length && labelPos[term.Src0] >= 0)
+                            nextTarget = instrToBlock[labelPos[term.Src0]];
+                        break;
+                    case IrOp.BranchIfTrue:
+                    case IrOp.BranchIfFalse:
+                        if (edgeIdx == 0)
+                        {
+                            if (b + 1 < blockCount) nextTarget = b + 1;
+                            else if ((uint)term.Src1 < (uint)labelPos.Length && labelPos[term.Src1] >= 0)
+                            {
+                                edgeIdxStack[sp - 1] = 1;
+                                nextTarget = instrToBlock[labelPos[term.Src1]];
+                            }
+                        }
+                        else if (edgeIdx == 1 && (uint)term.Src1 < (uint)labelPos.Length && labelPos[term.Src1] >= 0)
+                        {
+                            nextTarget = instrToBlock[labelPos[term.Src1]];
+                        }
+                        break;
+                    case IrOp.Switch:
+                    {
+                        var tbl = fn.SwitchTables[term.Aux];
+                        if (edgeIdx == 0)
+                        {
+                            if ((uint)tbl.DefaultLabel < (uint)labelPos.Length && labelPos[tbl.DefaultLabel] >= 0)
+                                nextTarget = instrToBlock[labelPos[tbl.DefaultLabel]];
+                        }
+                        else if (edgeIdx - 1 < tbl.TargetLabels.Length)
+                        {
+                            int tl = tbl.TargetLabels[edgeIdx - 1];
+                            if ((uint)tl < (uint)labelPos.Length && labelPos[tl] >= 0)
+                                nextTarget = instrToBlock[labelPos[tl]];
+                        }
+                        break;
+                    }
+                    default:
+                        if (edgeIdx == 0 && b + 1 < blockCount)
+                            nextTarget = b + 1;
+                        break;
+                }
+
+                if (nextTarget < 0)
+                {
+                    color[b] = 2;
+                    sp--;
+                    continue;
+                }
+
+                edgeIdxStack[sp - 1]++;
+                if (blockHasFuel[nextTarget])
+                    continue;
+                if (color[nextTarget] == 1)
+                    return false; // Found a fuel-free cycle!
+                if (color[nextTarget] == 0)
+                {
+                    color[nextTarget] = 1;
+                    nodeStack[sp] = nextTarget;
+                    edgeIdxStack[sp] = 0;
+                    sp++;
+                }
+            }
+        }
+
+        return true;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void MarkLabelSeen(ref Span<ulong> seen, int labelId, int labelCount)
     {
@@ -377,4 +808,27 @@ internal static class DirectF64AbiAnalyzer
             return true; // >256 labels fallback: conservatively disallow
         return (seen[labelId >> 6] & (1UL << (labelId & 63))) != 0;
     }
+}
+
+/// <summary>
+/// Per-function static execution properties computed once at <see cref="CompiledModule"/> construction time.
+/// </summary>
+[Flags]
+internal enum FunctionCallFlags : byte
+{
+    None = 0,
+    /// <summary>Strictly-forward acyclic leaf with no scan intrinsics or managed callbacks.</summary>
+    PureAcyclicLeaf = 1 << 0,
+    /// <summary>Transitively guaranteed never to invoke any managed host helper or managed runtime fallback on native JIT.</summary>
+    NoManagedCallbacks = 1 << 1,
+    /// <summary>Every intra-function and inter-function cycle consumes at least one unit of fuel.</summary>
+    FuelBounded = 1 << 2,
+    /// <summary>Contains at least one backward branch or call cycle.</summary>
+    HasCycles = 1 << 3,
+    /// <summary>Transitively invokes at least one native SIMD scan/copy intrinsic.</summary>
+    UsesScanIntrinsics = 1 << 4,
+    /// <summary>Reads at least one parameter at index &gt;= 4 from <c>NativeExecContext.ExtraArg4..7</c>.</summary>
+    UsesExtraArgs = 1 << 5,
+    /// <summary>Reads/writes <c>NativeExecContext.RecursionDepth</c> and <c>MaxRecursionDepth</c>.</summary>
+    NeedsRecursionGuard = 1 << 6,
 }

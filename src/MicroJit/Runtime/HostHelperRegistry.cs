@@ -586,14 +586,16 @@ internal static unsafe class BuiltInRuntimeHelpers
 #if NET8_0_OR_GREATER
     private static readonly nint[] s_managedTable = BuildManagedTable();
     private static readonly GCHandle s_managedTableHandle = GCHandle.Alloc(s_managedTable, GCHandleType.Pinned);
+    private static readonly nint s_managedTablePtr = s_managedTableHandle.AddrOfPinnedObject();
 
     private static readonly Backends.X64.X64ScanStubs.StubTable? s_x64Stubs = TryBuildX64Stubs();
     private static readonly Backends.Arm64.Arm64ScanStubs.StubTable? s_arm64Stubs = TryBuildArm64Stubs();
     private static readonly nint[] s_nativeTable = BuildNativeTable();
     private static readonly GCHandle s_nativeTableHandle = GCHandle.Alloc(s_nativeTable, GCHandleType.Pinned);
+    private static readonly nint s_nativeTablePtr = s_nativeTableHandle.AddrOfPinnedObject();
 
-    public static nint* ManagedTablePtr => (nint*)s_managedTableHandle.AddrOfPinnedObject();
-    public static nint* NativeTablePtr => (nint*)s_nativeTableHandle.AddrOfPinnedObject();
+    public static nint* ManagedTablePtr => (nint*)s_managedTablePtr;
+    public static nint* NativeTablePtr => (nint*)s_nativeTablePtr;
     public static nint* TablePtr => NativeTablePtr;
     public static bool UsingNativeScanStubs => s_x64Stubs is not null || s_arm64Stubs is not null;
 

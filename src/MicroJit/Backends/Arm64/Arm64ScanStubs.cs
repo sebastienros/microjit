@@ -376,11 +376,16 @@ internal static class Arm64ScanStubs
     }
 
     // 5 & 6. FindCharBitmapU16 / SkipCharBitmapU16:
-    // NEON 8 UTF-16 chars/iter using UQXTN (saturate > 255 -> 255) + TBL (out-of-range >= 16 -> 0x00 rejects non-ASCII!)
+    // NEON 32 UTF-16 chars/iter (2x unrolled 16-char UQXTN+UQXTN2 -> TBL.16B -> CMTST.16B -> SHRN.8B),
+    // with 16-char and 8-char NEON tails + scalar register-shift tail.
     private static void EmitCharBitmapU16(Arm64Assembler asm, bool isSkip, int lblBitMaskLut)
     {
-        int lblSimdLoop = asm.CreateLabel();
-        int lblSimdFound = asm.CreateLabel();
+        int lblSimd32Loop = asm.CreateLabel();
+        int lblSimd32Found = asm.CreateLabel();
+        int lblSimd16Check = asm.CreateLabel();
+        int lblSimd16Found = asm.CreateLabel();
+        int lblSimd8Check = asm.CreateLabel();
+        int lblSimd8Found = asm.CreateLabel();
         int lblScalarLoop = asm.CreateLabel();
         int lblScalarFound = asm.CreateLabel();
         int lblDoneEnd = asm.CreateLabel();
@@ -406,7 +411,7 @@ internal static class Arm64ScanStubs
         asm.CmpImm(false, Arm64Reg.X6, 8);
         asm.BCond(Arm64Cond.Lt, lblScalarLoop);
 
-        // Setup NEON registers:
+        // Setup volatile NEON constants (V0..V7 are all caller-saved on AAPCS64):
         // V0.16B = 16-byte ASCII bitmap
         // V4.16B = [1, 2, 4, 8, 16, 32, 64, 128, 0..0]
         // V5.16B = 0x07
@@ -416,7 +421,54 @@ internal static class Arm64ScanStubs
         asm.MovImm32(Arm64Reg.X4, 0x07);
         asm.NeonDup16BFromGpr(Arm64FpReg.D5, Arm64Reg.X4);
 
-        asm.BindLabel(lblSimdLoop);
+        static void EmitNeon16Chunk(Arm64Assembler a, Arm64FpReg destMask, int dispBytes, bool skip)
+        {
+            a.LdrQ(Arm64FpReg.D1, Arm64Reg.X5, dispBytes);                  // chars 0..7
+            a.LdrQ(Arm64FpReg.D6, Arm64Reg.X5, dispBytes + 16);             // chars 8..15
+            a.NeonUqxtn8B(Arm64FpReg.D2, Arm64FpReg.D1);                    // saturate >255 -> 255 (lanes 0..7)
+            a.NeonUqxtn2_16B(Arm64FpReg.D2, Arm64FpReg.D6);                 // saturate >255 -> 255 (lanes 8..15)
+            a.NeonUshr16B(destMask, Arm64FpReg.D2, 3);                      // c >> 3 (>=16 iff c >= 128)
+            a.NeonTbl16B(destMask, Arm64FpReg.D0, destMask);                // bmp[c >> 3] (0x00 if c >= 128!)
+            a.NeonAnd16B(Arm64FpReg.D2, Arm64FpReg.D2, Arm64FpReg.D5);      // c & 7
+            a.NeonTbl16B(Arm64FpReg.D2, Arm64FpReg.D4, Arm64FpReg.D2);      // 1 << (c & 7)
+            a.NeonCmtst16B(destMask, destMask, Arm64FpReg.D2);              // 0xFF if ASCII & in bitmap, else 0x00
+            if (skip)
+                a.NeonNot16B(destMask, destMask);                           // 0xFF if NOT in bitmap / non-ASCII
+        }
+
+        // 2x unrolled 32 UTF-16 chars/iter main loop
+        asm.CmpImm(false, Arm64Reg.X6, 32);
+        asm.BCond(Arm64Cond.Lt, lblSimd16Check);
+
+        asm.BindLabel(lblSimd32Loop);
+        EmitNeon16Chunk(asm, Arm64FpReg.D3, 0, isSkip);                     // chars 0..15 -> V3.16B
+        EmitNeon16Chunk(asm, Arm64FpReg.D7, 32, isSkip);                    // chars 16..31 -> V7.16B
+        asm.NeonOrr16B(Arm64FpReg.D1, Arm64FpReg.D3, Arm64FpReg.D7);
+        asm.NeonShrn8B(Arm64FpReg.D1, Arm64FpReg.D1, 4);                    // 16 nibbles, non-zero iff any hit
+        asm.FmovToGpr(Arm64Reg.X0, Arm64FpReg.D1);
+        asm.Cbnz(true, Arm64Reg.X0, lblSimd32Found);
+        asm.AddImm64(Arm64Reg.X5, Arm64Reg.X5, 64);
+        asm.AddImm32(Arm64Reg.X7, Arm64Reg.X7, 32);
+        asm.SubImm32(Arm64Reg.X6, Arm64Reg.X6, 32);
+        asm.CmpImm(false, Arm64Reg.X6, 32);
+        asm.BCond(Arm64Cond.Ge, lblSimd32Loop);
+
+        // 16-char NEON tail check
+        asm.BindLabel(lblSimd16Check);
+        asm.CmpImm(false, Arm64Reg.X6, 16);
+        asm.BCond(Arm64Cond.Lt, lblSimd8Check);
+        EmitNeon16Chunk(asm, Arm64FpReg.D3, 0, isSkip);
+        asm.NeonShrn8B(Arm64FpReg.D3, Arm64FpReg.D3, 4);
+        asm.FmovToGpr(Arm64Reg.X0, Arm64FpReg.D3);
+        asm.Cbnz(true, Arm64Reg.X0, lblSimd16Found);
+        asm.AddImm64(Arm64Reg.X5, Arm64Reg.X5, 32);
+        asm.AddImm32(Arm64Reg.X7, Arm64Reg.X7, 16);
+        asm.SubImm32(Arm64Reg.X6, Arm64Reg.X6, 16);
+
+        // 8-char NEON tail check
+        asm.BindLabel(lblSimd8Check);
+        asm.CmpImm(false, Arm64Reg.X6, 8);
+        asm.BCond(Arm64Cond.Lt, lblScalarLoop);
         asm.LdrQ(Arm64FpReg.D1, Arm64Reg.X5, 0);                           // 8 UTF-16 code units
         asm.NeonUqxtn8B(Arm64FpReg.D2, Arm64FpReg.D1);                     // saturate >255 -> 255
         asm.NeonUshr8B(Arm64FpReg.D3, Arm64FpReg.D2, 3);                   // c >> 3 (>=16 iff c >= 128)
@@ -427,18 +479,32 @@ internal static class Arm64ScanStubs
         if (isSkip)
             asm.NeonNot8B(Arm64FpReg.D3, Arm64FpReg.D3);                   // 0xFF if NOT in bitmap / non-ASCII
         asm.FmovToGpr(Arm64Reg.X0, Arm64FpReg.D3);
-        asm.Cbnz(true, Arm64Reg.X0, lblSimdFound);
+        asm.Cbnz(true, Arm64Reg.X0, lblSimd8Found);
         asm.AddImm64(Arm64Reg.X5, Arm64Reg.X5, 16);
         asm.AddImm32(Arm64Reg.X7, Arm64Reg.X7, 8);
         asm.SubImm32(Arm64Reg.X6, Arm64Reg.X6, 8);
-        asm.CmpImm(false, Arm64Reg.X6, 8);
-        asm.BCond(Arm64Cond.Ge, lblSimdLoop);
         asm.B(lblScalarLoop);
 
-        asm.BindLabel(lblSimdFound);
+        asm.BindLabel(lblSimd32Found);
+        asm.NeonShrn8B(Arm64FpReg.D3, Arm64FpReg.D3, 4);
+        asm.FmovToGpr(Arm64Reg.X0, Arm64FpReg.D3);
+        asm.Cbnz(true, Arm64Reg.X0, lblSimd16Found);
+        asm.AddImm32(Arm64Reg.X7, Arm64Reg.X7, 16);
+        asm.NeonShrn8B(Arm64FpReg.D7, Arm64FpReg.D7, 4);
+        asm.FmovToGpr(Arm64Reg.X0, Arm64FpReg.D7);
+
+        asm.BindLabel(lblSimd16Found);
         asm.Rbit(true, Arm64Reg.X0, Arm64Reg.X0);
         asm.Clz(true, Arm64Reg.X0, Arm64Reg.X0);
-        asm.LsrImm(false, Arm64Reg.X0, Arm64Reg.X0, 3);
+        asm.LsrImm(false, Arm64Reg.X0, Arm64Reg.X0, 2);                    // 4 bits per char -> exact lane 0..15
+        asm.Add(false, Arm64Reg.X0, Arm64Reg.X0, Arm64Reg.X7);
+        asm.Sxtw(Arm64Reg.X0, Arm64Reg.X0);
+        asm.Ret();
+
+        asm.BindLabel(lblSimd8Found);
+        asm.Rbit(true, Arm64Reg.X0, Arm64Reg.X0);
+        asm.Clz(true, Arm64Reg.X0, Arm64Reg.X0);
+        asm.LsrImm(false, Arm64Reg.X0, Arm64Reg.X0, 3);                    // 8 bits per char -> exact lane 0..7
         asm.Add(false, Arm64Reg.X0, Arm64Reg.X0, Arm64Reg.X7);
         asm.Sxtw(Arm64Reg.X0, Arm64Reg.X0);
         asm.Ret();

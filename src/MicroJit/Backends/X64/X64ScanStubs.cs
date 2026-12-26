@@ -58,12 +58,19 @@ internal static class X64ScanStubs
         bool useAvx2 = forceAvx2 ?? X64CpuFeatures.HasAvx2;
         var asm = new X64Assembler();
 
-        // Embedded 16-byte PC-relative bitmask LUT for AVX2 VPSHUFB bitmap stubs: [1,2,4,8,16,32,64,128, 0..0]
+        // Embedded 64-byte PC-relative constant block for VEX-128 / AVX2-256 bitmap scan stubs:
+        //   +0 : [1, 2, 4, 8, 16, 32, 64, 128, 0..0] (bitMaskLut)
+        //   +16: 8 x 0x0080 (unsigned UTF-16 clamp threshold for VPMINUW + VPACKUSWB)
+        //   +32: 16 x 0x0F (byte-index mask after VPSRLW #3)
+        //   +48: 16 x 0x87 (low-3-bit + bit-7 non-ASCII sentinel mask for VPSHUFB)
         int lblBitMaskLut = asm.CreateLabel();
         asm.Align(16);
         asm.BindLabel(lblBitMaskLut);
         for (int b = 0; b < 8; b++) asm.Emit8((byte)(1 << b));
         for (int b = 0; b < 8; b++) asm.Emit8(0);
+        for (int w = 0; w < 8; w++) { asm.Emit8(0x80); asm.Emit8(0x00); }
+        for (int b = 0; b < 16; b++) asm.Emit8(0x0F);
+        for (int b = 0; b < 16; b++) asm.Emit8(0x87);
 
         asm.Align(16); int offMatchBytes = asm.Position; EmitMatchBytes(asm, isWindows);
         asm.Align(16); int offFindCharU16 = asm.Position; EmitFindCharU16(asm, isWindows, useAvx2);
@@ -573,11 +580,15 @@ internal static class X64ScanStubs
     }
 
     // 5 & 6. FindCharBitmapU16 / SkipCharBitmapU16:
-    // 1-cycle register BT + CMOVAE prefix/tail (zero microcoded BT [mem], zero VZEROUPPER on <= 16-char runs)
-    // escalating to 16 UTF-16 chars/iter AVX2 VPSHUFB Nibble-LUT on long spans (>= 32 chars)!
+    // - <16 chars (or SSE2 fallback): 1-cycle register BT + CMOVAE scalar loop (zero VZEROUPPER).
+    // - Short runs / slices 16..63 chars (and first 32 chars of long slices): VEX-128 16-char VPMINUW+VPACKUSWB+VPSHUFB
+    //   using only volatile Xmm0..Xmm5 (zero Win64 spills, zero VZEROUPPER, overlapping 16-char tail).
+    // - Long slices (>= 32 chars remaining): 2x unrolled 64 UTF-16 chars/iter AVX2 VPMINUW+VPACKUSWB+VPSHUFB+VPTEST
+    //   (zero cross-lane permute in hot loop; VPERMQ 0xD8 only on cold match) + 32-char & overlapping 32-char tail.
     private static void EmitCharBitmapU16(X64Assembler asm, bool isWindows, bool useAvx2, bool isSkip, int lblBitMaskLut)
     {
         NormalizeArgs(asm, isWindows);
+        int lblScalarLoad = asm.CreateLabel();
         int lblLoop = asm.CreateLabel();
         int lblFound = asm.CreateLabel();
         int lblDoneEnd = asm.CreateLabel();
@@ -600,131 +611,252 @@ internal static class X64ScanStubs
         asm.Jcc(X64Cond.L, lblDataOob);
         asm.MovLoad64(X64Reg.R9, X64Reg.R9, NativeDataDescriptor.OffsetPtr); // R9 = 16-byte ASCII bitmap ptr
 
-        // Load entire 128-bit ASCII bitmap into volatile GPR pair (R10 = bits 0..63, R11 = bits 64..127)
-        // to use 1-cycle register BT instead of microcoded ~12-cycle BT [mem], reg!
-        asm.MovLoad64(X64Reg.R10, X64Reg.R9, 0);
-        asm.MovLoad64(X64Reg.R11, X64Reg.R9, 8);
-
         if (useAvx2)
         {
-            // Slices < 32 chars go straight to the 2-cycle register-BT loop without touching YMM!
-            asm.CmpImm32(X64Reg.Rcx, 32);
-            asm.Jcc(X64Cond.L, lblLoop);
-
-            // Scan up to the first 16 chars with register-BT (keeping upper YMM clean -> ZERO VZEROUPPER
-            // on typical words / whitespace runs in e.g. \b\w+\b), escalating to 256-bit AVX2 VPSHUFB if still running.
-            asm.VmovqXmmFromGpr(X64Xmm.Xmm0, X64Reg.R9);
-            asm.VmovqXmmFromGpr(X64Xmm.Xmm1, X64Reg.Rcx);
-            asm.MovImm32(X64Reg.Rcx, 16);
-
-            int lblPrefixLoop = asm.CreateLabel();
-            asm.BindLabel(lblPrefixLoop);
-            asm.MovLoadU16(X64Reg.Rax, X64Reg.Rdx, 0);
-            asm.CmpImm32(X64Reg.Rax, 128);
-            if (isSkip)
+            static void EmitVex128ChunkCheck(X64Assembler a, bool skip, int lblHit)
             {
-                asm.Jcc(X64Cond.AE, lblFound);
-                asm.Mov64(X64Reg.R9, X64Reg.R10);
-                asm.CmpImm32(X64Reg.Rax, 64);
-                asm.Cmovcc64(X64Cond.AE, X64Reg.R9, X64Reg.R11);
-                asm.Bt64(X64Reg.R9, X64Reg.Rax);
-                asm.Jcc(X64Cond.AE, lblFound);
-            }
-            else
-            {
-                int lblPrefixNext = asm.CreateLabel();
-                asm.Jcc(X64Cond.AE, lblPrefixNext);
-                asm.Mov64(X64Reg.R9, X64Reg.R10);
-                asm.CmpImm32(X64Reg.Rax, 64);
-                asm.Cmovcc64(X64Cond.AE, X64Reg.R9, X64Reg.R11);
-                asm.Bt64(X64Reg.R9, X64Reg.Rax);
-                asm.Jcc(X64Cond.B, lblFound);
-                asm.BindLabel(lblPrefixNext);
-            }
-            asm.AddImm64(X64Reg.Rdx, 2);
-            asm.AddImm32(X64Reg.R8, 1);
-            asm.SubImm32(X64Reg.Rcx, 1);
-            asm.Jcc(X64Cond.NE, lblPrefixLoop);
-
-            asm.VmovqGprFromXmm(X64Reg.Rcx, X64Xmm.Xmm1);
-            asm.SubImm32(X64Reg.Rcx, 16);
-            asm.VmovqGprFromXmm(X64Reg.R9, X64Xmm.Xmm0);
-
-            int lblAvxLoop = asm.CreateLabel();
-            int lblAvxFound = asm.CreateLabel();
-
-            if (isWindows)
-            {
-                // Preserve callee-saved XMM6, XMM7 on Win64
-                asm.SubImm64(X64Reg.Rsp, 40);
-                asm.VmovdquStore128(X64Reg.Rsp, 0, X64Xmm.Xmm6);
-                asm.VmovdquStore128(X64Reg.Rsp, 16, X64Xmm.Xmm7);
+                // Inputs: Xmm0 = bmp, Xmm2 = bitMaskLut, Xmm3 = 0x0080 (clobbered), Xmm4 = 0x0F, Xmm5 = 0x87.
+                // Clobbers: Xmm1, Xmm3, Rax. Keeps upper 128 bits of YMM clean (ZERO VZEROUPPER!).
+                a.Vpminuw128Mem(X64Xmm.Xmm1, X64Xmm.Xmm3, X64Reg.Rdx, 0);        // chars 0..7, unsigned clamp <= 0x0080
+                a.Vpminuw128Mem(X64Xmm.Xmm3, X64Xmm.Xmm3, X64Reg.Rdx, 16);       // chars 8..15, unsigned clamp <= 0x0080
+                a.Vpackuswb128(X64Xmm.Xmm1, X64Xmm.Xmm1, X64Xmm.Xmm3);           // 16 bytes in linear order (non-ASCII => 0x80)
+                a.Vpsrlw128Imm(X64Xmm.Xmm3, X64Xmm.Xmm1, 3);                     // c >> 3
+                a.Vpand128(X64Xmm.Xmm3, X64Xmm.Xmm3, X64Xmm.Xmm4);               // mask to 0..15 (clears cross-byte shift bleed)
+                a.Vpshufb128(X64Xmm.Xmm3, X64Xmm.Xmm0, X64Xmm.Xmm3);             // bmp[c >> 3]
+                a.Vpand128(X64Xmm.Xmm1, X64Xmm.Xmm1, X64Xmm.Xmm5);               // (c & 7) | (non-ASCII ? 0x80 : 0)
+                a.Vpshufb128(X64Xmm.Xmm1, X64Xmm.Xmm2, X64Xmm.Xmm1);             // 1 << (c & 7) for ASCII; 0x00 for 0x80
+                a.Vpand128(X64Xmm.Xmm1, X64Xmm.Xmm1, X64Xmm.Xmm3);               // non-zero iff ASCII and in bitmap
+                a.Vpxor128(X64Xmm.Xmm3, X64Xmm.Xmm3, X64Xmm.Xmm3);               // 0
+                a.Vpcmpeqb128(X64Xmm.Xmm1, X64Xmm.Xmm1, X64Xmm.Xmm3);            // 0xFF iff NOT in bitmap, 0x00 iff in bitmap
+                a.Vpmovmskb128(X64Reg.Rax, X64Xmm.Xmm1);                         // 16-bit mask (upper 16 bits zero)
+                if (skip)
+                {
+                    a.Test32(X64Reg.Rax, X64Reg.Rax);
+                    a.Jcc(X64Cond.NE, lblHit);
+                }
+                else
+                {
+                    a.XorImm32(X64Reg.Rax, 0xFFFF);                              // 1 bits = MATCH, sets ZF iff no match
+                    a.Jcc(X64Cond.NE, lblHit);
+                }
             }
 
-            // Setup AVX2 constants:
-            // Ymm0 = broadcast 16-byte ASCII bitmap
-            // Ymm2 = broadcast 16-byte bitMaskLut [1,2,4,8,16,32,64,128, 0..]
-            // Ymm3 = 0x0007 (low 3-bit mask)
-            // Ymm4 = 0xFF80 (non-ASCII detector mask)
-            // Ymm5 = 0x0000
-            asm.Vbroadcasti128(X64Xmm.Xmm0, X64Reg.R9, 0);
-            asm.LeaRipLabel(X64Reg.Rax, lblBitMaskLut);
-            asm.Vbroadcasti128(X64Xmm.Xmm2, X64Reg.Rax, 0);
-            asm.MovImm32(X64Reg.Rax, 0x0007);
-            BroadcastU16Avx2(asm, X64Xmm.Xmm3, X64Reg.Rax);
-            asm.MovImm32(X64Reg.Rax, 0xFF80);
-            BroadcastU16Avx2(asm, X64Xmm.Xmm4, X64Reg.Rax);
-            asm.Vpxor256(X64Xmm.Xmm5, X64Xmm.Xmm5, X64Xmm.Xmm5);
+            static void EmitAvx256Chunk(X64Assembler a, X64Xmm dst, int dispBytes, bool skip)
+            {
+                // Inputs: Ymm0 = bmp, Ymm2 = bitMaskLut, Ymm3 = 0x0080, Ymm4 = 0x0F, Ymm5 = 0x87, Ymm8 = 0 (if skip).
+                // Outputs: dst = 32-byte result vector in VPACKUSWB qword order [0..7, 16..23, 8..15, 24..31].
+                //   For Find: non-zero byte iff ASCII and in bitmap.
+                //   For Skip: 0xFF byte iff NOT in bitmap / non-ASCII, else 0x00.
+                // Clobbers: Ymm6.
+                a.Vpminuw256Mem(dst, X64Xmm.Xmm3, X64Reg.Rdx, dispBytes);        // 16 UTF-16 chars, unsigned clamp <= 0x0080
+                a.Vpminuw256Mem(X64Xmm.Xmm6, X64Xmm.Xmm3, X64Reg.Rdx, dispBytes + 32);
+                a.Vpackuswb256(dst, dst, X64Xmm.Xmm6);                           // 32 bytes (qwords: 0..7, 16..23 | 8..15, 24..31)
+                a.Vpsrlw256Imm(X64Xmm.Xmm6, dst, 3);
+                a.Vpand256(X64Xmm.Xmm6, X64Xmm.Xmm6, X64Xmm.Xmm4);               // (c >> 3) & 0x0F
+                a.Vpshufb256(X64Xmm.Xmm6, X64Xmm.Xmm0, X64Xmm.Xmm6);             // bmp[c >> 3]
+                a.Vpand256(dst, dst, X64Xmm.Xmm5);                               // (c & 7) | (non-ASCII ? 0x80 : 0)
+                a.Vpshufb256(dst, X64Xmm.Xmm2, dst);                             // 1 << (c & 7) for ASCII; 0x00 for non-ASCII
+                a.Vpand256(dst, dst, X64Xmm.Xmm6);                               // non-zero iff ASCII and in bitmap
+                if (skip)
+                    a.Vpcmpeqb256(dst, dst, X64Xmm.Xmm8);                        // 0xFF iff STOP, 0x00 iff continue
+            }
 
-            asm.BindLabel(lblAvxLoop);
-            asm.VmovdquLoad256(X64Xmm.Xmm1, X64Reg.Rdx, 0);             // 16 UTF-16 chars
-            asm.Vpand256(X64Xmm.Xmm6, X64Xmm.Xmm1, X64Xmm.Xmm4);        // c & 0xFF80
-            asm.Vpcmpeqw256(X64Xmm.Xmm6, X64Xmm.Xmm6, X64Xmm.Xmm5);     // 0xFFFF iff ASCII (<128)
-            asm.Vpsrlw256Imm(X64Xmm.Xmm6, X64Xmm.Xmm6, 8);              // 0x00FF iff ASCII else 0x0000
-            asm.Vpsrlw256Imm(X64Xmm.Xmm7, X64Xmm.Xmm1, 3);              // c >> 3
-            asm.Vpshufb256(X64Xmm.Xmm7, X64Xmm.Xmm0, X64Xmm.Xmm7);      // bmp[c >> 3]
-            asm.Vpand256(X64Xmm.Xmm1, X64Xmm.Xmm1, X64Xmm.Xmm3);        // c & 7
-            asm.Vpshufb256(X64Xmm.Xmm1, X64Xmm.Xmm2, X64Xmm.Xmm1);      // 1 << (c & 7)
-            asm.Vpand256(X64Xmm.Xmm7, X64Xmm.Xmm7, X64Xmm.Xmm1);        // bmp[c>>3] & (1<<(c&7))
-            asm.Vpand256(X64Xmm.Xmm7, X64Xmm.Xmm7, X64Xmm.Xmm6);        // zero high byte + non-ASCII
-            asm.Vpcmpeqw256(X64Xmm.Xmm7, X64Xmm.Xmm7, X64Xmm.Xmm5);     // 0xFFFF = NO match, 0x0000 = MATCH
-            asm.Vpmovmskb256(X64Reg.Rax, X64Xmm.Xmm7);
-            if (!isSkip)
-                asm.Not32(X64Reg.Rax);                                  // 1 bits = MATCH
-            asm.Test32(X64Reg.Rax, X64Reg.Rax);
-            asm.Jcc(X64Cond.NE, lblAvxFound);
+            static void EmitWin64AvxEpilogue(X64Assembler a, bool win, bool skip)
+            {
+                if (!win) return;
+                a.VmovdquLoad128(X64Xmm.Xmm6, X64Reg.Rsp, 0);
+                a.VmovdquLoad128(X64Xmm.Xmm7, X64Reg.Rsp, 16);
+                if (skip)
+                    a.VmovdquLoad128(X64Xmm.Xmm8, X64Reg.Rsp, 32);
+                a.AddImm64(X64Reg.Rsp, skip ? 56 : 40);
+            }
 
+            int lblVex128Second = asm.CreateLabel();
+            int lblVex128Overlap = asm.CreateLabel();
+            int lblVex128Found = asm.CreateLabel();
+            int lblAvx64Loop = asm.CreateLabel();
+            int lblAvx64Found = asm.CreateLabel();
+            int lblAvx32Check = asm.CreateLabel();
+            int lblAvx32Found = asm.CreateLabel();
+            int lblAvxOverlapCheck = asm.CreateLabel();
+            int lblAvxExtractMask = asm.CreateLabel();
+            int lblAvxDoneEnd = asm.CreateLabel();
+
+            // Slices < 16 chars go straight to scalar register-BT without touching SIMD!
+            asm.CmpImm32(X64Reg.Rcx, 16);
+            asm.Jcc(X64Cond.L, lblScalarLoad);
+
+            // VEX-128 prefix (chars 0..15 and 16..31): ZERO VZEROUPPER, ZERO Win64 callee-saved XMM spills!
+            asm.LeaRipLabel(X64Reg.R10, lblBitMaskLut);
+            asm.VmovdquLoad128(X64Xmm.Xmm0, X64Reg.R9, 0);
+            asm.VmovdquLoad128(X64Xmm.Xmm2, X64Reg.R10, 0);
+            asm.VmovdquLoad128(X64Xmm.Xmm3, X64Reg.R10, 16);
+            asm.VmovdquLoad128(X64Xmm.Xmm4, X64Reg.R10, 32);
+            asm.VmovdquLoad128(X64Xmm.Xmm5, X64Reg.R10, 48);
+
+            // Pass 1: chars 0..15
+            EmitVex128ChunkCheck(asm, isSkip, lblVex128Found);
             asm.AddImm64(X64Reg.Rdx, 32);
             asm.AddImm32(X64Reg.R8, 16);
             asm.SubImm32(X64Reg.Rcx, 16);
+            asm.Jcc(X64Cond.E, lblDoneEnd);
             asm.CmpImm32(X64Reg.Rcx, 16);
-            asm.Jcc(X64Cond.GE, lblAvxLoop);
+            asm.Jcc(X64Cond.L, lblVex128Overlap);
 
+            // Pass 2: chars 16..31 (and 32..47 when total slice is 48..63 chars) — still zero VZEROUPPER!
+            asm.BindLabel(lblVex128Second);
+            asm.VmovdquLoad128(X64Xmm.Xmm3, X64Reg.R10, 16);
+            EmitVex128ChunkCheck(asm, isSkip, lblVex128Found);
+            asm.AddImm64(X64Reg.Rdx, 32);
+            asm.AddImm32(X64Reg.R8, 16);
+            asm.SubImm32(X64Reg.Rcx, 16);
+            asm.Jcc(X64Cond.E, lblDoneEnd);
+            asm.CmpImm32(X64Reg.Rcx, 16);
+            asm.Jcc(X64Cond.L, lblVex128Overlap);
+            asm.CmpImm32(X64Reg.Rcx, 32);
+            asm.Jcc(X64Cond.L, lblVex128Second);
+
+            // Escalate to 256-bit AVX2 (rcx >= 32): 64 UTF-16 chars/iter unrolled + 32-char + overlapping 32-char tail
             if (isWindows)
             {
-                asm.VmovdquLoad128(X64Xmm.Xmm6, X64Reg.Rsp, 0);
-                asm.VmovdquLoad128(X64Xmm.Xmm7, X64Reg.Rsp, 16);
-                asm.AddImm64(X64Reg.Rsp, 40);
+                asm.SubImm64(X64Reg.Rsp, isSkip ? 56 : 40);
+                asm.VmovdquStore128(X64Reg.Rsp, 0, X64Xmm.Xmm6);
+                asm.VmovdquStore128(X64Reg.Rsp, 16, X64Xmm.Xmm7);
+                if (isSkip)
+                    asm.VmovdquStore128(X64Reg.Rsp, 32, X64Xmm.Xmm8);
             }
+
+            asm.Vbroadcasti128(X64Xmm.Xmm0, X64Reg.R9, 0);
+            asm.Vbroadcasti128(X64Xmm.Xmm2, X64Reg.R10, 0);
+            asm.Vbroadcasti128(X64Xmm.Xmm3, X64Reg.R10, 16);
+            asm.Vbroadcasti128(X64Xmm.Xmm4, X64Reg.R10, 32);
+            asm.Vbroadcasti128(X64Xmm.Xmm5, X64Reg.R10, 48);
+            if (isSkip)
+                asm.Vpxor256(X64Xmm.Xmm8, X64Xmm.Xmm8, X64Xmm.Xmm8);
+
+            asm.CmpImm32(X64Reg.Rcx, 64);
+            asm.Jcc(X64Cond.L, lblAvx32Check);
+
+            // Track base pointer in R11 and last-valid 64-char pointer in R9 so the hot loop
+            // executes only `add rdx, 128; cmp rdx, r9; jbe` (2 micro-ops instead of 5).
+            asm.Mov64(X64Reg.R11, X64Reg.Rdx);
+            asm.Mov32(X64Reg.Rax, X64Reg.Rcx);
+            asm.SubImm32(X64Reg.Rax, 64);
+            asm.Shl64Imm(X64Reg.Rax, 1);
+            asm.Mov64(X64Reg.R9, X64Reg.Rdx);
+            asm.Add64(X64Reg.R9, X64Reg.Rax);
+
+            asm.Align(16);
+            asm.BindLabel(lblAvx64Loop);
+            EmitAvx256Chunk(asm, X64Xmm.Xmm1, 0, isSkip);
+            EmitAvx256Chunk(asm, X64Xmm.Xmm7, 64, isSkip);
+            asm.Vpor256(X64Xmm.Xmm6, X64Xmm.Xmm1, X64Xmm.Xmm7);
+            asm.Vptest256(X64Xmm.Xmm6, X64Xmm.Xmm6);
+            asm.Jcc(X64Cond.NE, lblAvx64Found);
+            asm.AddImm64(X64Reg.Rdx, 128);
+            asm.Cmp64(X64Reg.Rdx, X64Reg.R9);
+            asm.Jcc(X64Cond.BE, lblAvx64Loop);
+
+            // Recover exact char index (R8) and remaining count (Rcx) once on exit from 64-char loop
+            asm.Mov64(X64Reg.Rax, X64Reg.Rdx);
+            asm.Sub64(X64Reg.Rax, X64Reg.R11);
+            asm.Shr64Imm(X64Reg.Rax, 1);
+            asm.Add32(X64Reg.R8, X64Reg.Rax);
+            asm.Sub32(X64Reg.Rcx, X64Reg.Rax);
+
+            // Remaining 32..63 chars -> single 32-char AVX2 check
+            asm.BindLabel(lblAvx32Check);
+            asm.CmpImm32(X64Reg.Rcx, 32);
+            asm.Jcc(X64Cond.L, lblAvxOverlapCheck);
+            EmitAvx256Chunk(asm, X64Xmm.Xmm1, 0, isSkip);
+            asm.Vptest256(X64Xmm.Xmm1, X64Xmm.Xmm1);
+            asm.Jcc(X64Cond.NE, lblAvx32Found);
+            asm.AddImm64(X64Reg.Rdx, 64);
+            asm.AddImm32(X64Reg.R8, 32);
+            asm.SubImm32(X64Reg.Rcx, 32);
+
+            // Remaining 1..31 chars -> single overlapping 32-char AVX2 tail (in-bounds since total slice >= 64 chars)
+            asm.BindLabel(lblAvxOverlapCheck);
+            asm.Test32(X64Reg.Rcx, X64Reg.Rcx);
+            asm.Jcc(X64Cond.LE, lblAvxDoneEnd);
+            asm.Mov32(X64Reg.Rax, X64Reg.Rcx);
+            asm.SubImm32(X64Reg.Rax, 32);
+            asm.Movsxd(X64Reg.Rax, X64Reg.Rax);
+            asm.Add32(X64Reg.R8, X64Reg.Rax);
+            asm.Add64(X64Reg.Rdx, X64Reg.Rax);
+            asm.Add64(X64Reg.Rdx, X64Reg.Rax);
+            EmitAvx256Chunk(asm, X64Xmm.Xmm1, 0, isSkip);
+            asm.Vptest256(X64Xmm.Xmm1, X64Xmm.Xmm1);
+            asm.Jcc(X64Cond.NE, lblAvx32Found);
+            asm.AddImm32(X64Reg.R8, 32);
+
+            asm.BindLabel(lblAvxDoneEnd);
+            EmitWin64AvxEpilogue(asm, isWindows, isSkip);
             asm.Vzeroupper();
-            asm.Jmp(lblLoop);
+            if (isSkip) asm.Movsxd(X64Reg.Rax, X64Reg.R8);
+            else asm.MovImm64(X64Reg.Rax, -1);
+            asm.Ret();
 
-            asm.BindLabel(lblAvxFound);
-            if (isWindows)
+            asm.BindLabel(lblAvx64Found);
+            asm.Mov64(X64Reg.Rax, X64Reg.Rdx);
+            asm.Sub64(X64Reg.Rax, X64Reg.R11);
+            asm.Shr64Imm(X64Reg.Rax, 1);
+            asm.Add32(X64Reg.R8, X64Reg.Rax);
+            asm.Vptest256(X64Xmm.Xmm1, X64Xmm.Xmm1);
+            asm.Jcc(X64Cond.NE, lblAvx32Found);
+            asm.AddImm32(X64Reg.R8, 32);
+            asm.Vpermq256(X64Xmm.Xmm1, X64Xmm.Xmm7, 0xD8);
+            asm.Jmp(lblAvxExtractMask);
+
+            asm.BindLabel(lblAvx32Found);
+            asm.Vpermq256(X64Xmm.Xmm1, X64Xmm.Xmm1, 0xD8);
+
+            asm.BindLabel(lblAvxExtractMask);
+            if (isSkip)
             {
-                asm.VmovdquLoad128(X64Xmm.Xmm6, X64Reg.Rsp, 0);
-                asm.VmovdquLoad128(X64Xmm.Xmm7, X64Reg.Rsp, 16);
-                asm.AddImm64(X64Reg.Rsp, 40);
+                asm.Vpmovmskb256(X64Reg.Rax, X64Xmm.Xmm1);
             }
+            else
+            {
+                asm.Vpxor256(X64Xmm.Xmm6, X64Xmm.Xmm6, X64Xmm.Xmm6);
+                asm.Vpcmpeqb256(X64Xmm.Xmm1, X64Xmm.Xmm1, X64Xmm.Xmm6);
+                asm.Vpmovmskb256(X64Reg.Rax, X64Xmm.Xmm1);
+                asm.Not32(X64Reg.Rax);
+            }
+            EmitWin64AvxEpilogue(asm, isWindows, isSkip);
             asm.Vzeroupper();
             asm.Bsf32(X64Reg.Rax, X64Reg.Rax);
-            asm.Shr32Imm(X64Reg.Rax, 1);
+            asm.Add32(X64Reg.Rax, X64Reg.R8);
+            asm.Movsxd(X64Reg.Rax, X64Reg.Rax);
+            asm.Ret();
+
+            // Overlapping 16-char VEX-128 tail for slices with 1..15 remaining chars (ZERO VZEROUPPER!)
+            asm.BindLabel(lblVex128Overlap);
+            asm.Mov32(X64Reg.Rax, X64Reg.Rcx);
+            asm.SubImm32(X64Reg.Rax, 16);
+            asm.Movsxd(X64Reg.Rax, X64Reg.Rax);
+            asm.Add32(X64Reg.R8, X64Reg.Rax);
+            asm.Add64(X64Reg.Rdx, X64Reg.Rax);
+            asm.Add64(X64Reg.Rdx, X64Reg.Rax);
+            asm.VmovdquLoad128(X64Xmm.Xmm3, X64Reg.R10, 16);
+            EmitVex128ChunkCheck(asm, isSkip, lblVex128Found);
+            asm.AddImm32(X64Reg.R8, 16);
+            asm.Jmp(lblDoneEnd);
+
+            asm.BindLabel(lblVex128Found);
+            asm.Bsf32(X64Reg.Rax, X64Reg.Rax);
             asm.Add32(X64Reg.Rax, X64Reg.R8);
             asm.Movsxd(X64Reg.Rax, X64Reg.Rax);
             asm.Ret();
         }
 
-        // Scalar register-BT fast-path & tail
+        // Scalar register-BT fast-path (< 16 chars or non-AVX2 hosts):
+        // Load entire 128-bit ASCII bitmap into volatile GPR pair (R10 = bits 0..63, R11 = bits 64..127)
+        // to use 1-cycle register BT instead of microcoded ~12-cycle BT [mem], reg!
+        asm.BindLabel(lblScalarLoad);
+        asm.MovLoad64(X64Reg.R10, X64Reg.R9, 0);
+        asm.MovLoad64(X64Reg.R11, X64Reg.R9, 8);
+
         asm.BindLabel(lblLoop);
         asm.Test32(X64Reg.Rcx, X64Reg.Rcx);
         asm.Jcc(X64Cond.LE, lblDoneEnd);

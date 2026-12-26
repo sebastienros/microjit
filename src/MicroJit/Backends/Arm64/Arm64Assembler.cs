@@ -417,6 +417,32 @@ internal sealed class Arm64Assembler
     public void LdrSwRegLsl2(Arm64Reg dst, Arm64Reg baseReg, Arm64Reg idxReg)
         => EmitU32(0xB8A0_7800u | ((uint)idxReg << 16) | ((uint)baseReg << 5) | (uint)dst);
 
+    // Register-offset loads/stores with 32-bit unsigned zero-extended index: [Xn, Wm, UXTW (#0 | #size)]
+    public void LdrU8Reg(Arm64Reg dst, Arm64Reg baseReg, Arm64Reg idxReg)
+        => EmitU32(0x3860_4800u | ((uint)idxReg << 16) | ((uint)baseReg << 5) | (uint)dst);
+    public void Str8Reg(Arm64Reg src, Arm64Reg baseReg, Arm64Reg idxReg)
+        => EmitU32(0x3820_4800u | ((uint)idxReg << 16) | ((uint)baseReg << 5) | (uint)src);
+    public void LdrU16Reg(Arm64Reg dst, Arm64Reg baseReg, Arm64Reg idxReg, bool scaled = false)
+        => EmitU32((scaled ? 0x7860_5800u : 0x7860_4800u) | ((uint)idxReg << 16) | ((uint)baseReg << 5) | (uint)dst);
+    public void Str16Reg(Arm64Reg src, Arm64Reg baseReg, Arm64Reg idxReg, bool scaled = false)
+        => EmitU32((scaled ? 0x7820_5800u : 0x7820_4800u) | ((uint)idxReg << 16) | ((uint)baseReg << 5) | (uint)src);
+    public void Ldr32Reg(Arm64Reg dst, Arm64Reg baseReg, Arm64Reg idxReg, bool scaled = false)
+        => EmitU32((scaled ? 0xB860_5800u : 0xB860_4800u) | ((uint)idxReg << 16) | ((uint)baseReg << 5) | (uint)dst);
+    public void Str32Reg(Arm64Reg src, Arm64Reg baseReg, Arm64Reg idxReg, bool scaled = false)
+        => EmitU32((scaled ? 0xB820_5800u : 0xB820_4800u) | ((uint)idxReg << 16) | ((uint)baseReg << 5) | (uint)src);
+    public void Ldr64Reg(Arm64Reg dst, Arm64Reg baseReg, Arm64Reg idxReg, bool scaled = false)
+        => EmitU32((scaled ? 0xF860_5800u : 0xF860_4800u) | ((uint)idxReg << 16) | ((uint)baseReg << 5) | (uint)dst);
+    public void Str64Reg(Arm64Reg src, Arm64Reg baseReg, Arm64Reg idxReg, bool scaled = false)
+        => EmitU32((scaled ? 0xF820_5800u : 0xF820_4800u) | ((uint)idxReg << 16) | ((uint)baseReg << 5) | (uint)src);
+    public void LdrF32Reg(Arm64FpReg dst, Arm64Reg baseReg, Arm64Reg idxReg, bool scaled = false)
+        => EmitU32((scaled ? 0xBC60_5800u : 0xBC60_4800u) | ((uint)idxReg << 16) | ((uint)baseReg << 5) | (uint)dst);
+    public void StrF32Reg(Arm64FpReg src, Arm64Reg baseReg, Arm64Reg idxReg, bool scaled = false)
+        => EmitU32((scaled ? 0xBC20_5800u : 0xBC20_4800u) | ((uint)idxReg << 16) | ((uint)baseReg << 5) | (uint)src);
+    public void LdrF64Reg(Arm64FpReg dst, Arm64Reg baseReg, Arm64Reg idxReg, bool scaled = false)
+        => EmitU32((scaled ? 0xFC60_5800u : 0xFC60_4800u) | ((uint)idxReg << 16) | ((uint)baseReg << 5) | (uint)dst);
+    public void StrF64Reg(Arm64FpReg src, Arm64Reg baseReg, Arm64Reg idxReg, bool scaled = false)
+        => EmitU32((scaled ? 0xFC20_5800u : 0xFC20_4800u) | ((uint)idxReg << 16) | ((uint)baseReg << 5) | (uint)src);
+
     // --- Integer ALU ---
 
     public void AddImm64(Arm64Reg dst, Arm64Reg src, int imm12)
@@ -440,6 +466,10 @@ internal sealed class Arm64Assembler
 
     public void SubSp(Arm64Reg d, Arm64Reg spOrBase, Arm64Reg m)
         => EmitU32(0xCB20_6000u | ((uint)m << 16) | ((uint)spOrBase << 5) | (uint)d);
+
+    // 64-bit ADD with 32-bit unsigned zero-extended shifted index: ADD Xd, Xn, Wm, UXTW #shift (shift 0..4)
+    public void Add64Uxtw(Arm64Reg d, Arm64Reg baseReg, Arm64Reg idxReg, int shift = 0)
+        => EmitU32(0x8B20_4000u | ((uint)idxReg << 16) | ((uint)(shift & 7) << 10) | ((uint)baseReg << 5) | (uint)d);
 
     public void Add(bool is64, Arm64Reg d, Arm64Reg n, Arm64Reg m)
         => EmitU32((is64 ? 0x8B00_0000u : 0x0B00_0000u) | ((uint)m << 16) | ((uint)n << 5) | (uint)d);
@@ -633,11 +663,15 @@ internal sealed class Arm64Assembler
 
     public void NeonXtn8B(Arm64FpReg d, Arm64FpReg n)   => EmitU32(0x0E21_2800u | ((uint)n << 5) | (uint)d);
     public void NeonUqxtn8B(Arm64FpReg d, Arm64FpReg n) => EmitU32(0x2E21_4800u | ((uint)n << 5) | (uint)d);
+    public void NeonUqxtn2_16B(Arm64FpReg d, Arm64FpReg n) => EmitU32(0x6E21_4800u | ((uint)n << 5) | (uint)d);
     public void NeonNot8B(Arm64FpReg d, Arm64FpReg n)   => EmitU32(0x2E20_5800u | ((uint)n << 5) | (uint)d);
     public void NeonNot16B(Arm64FpReg d, Arm64FpReg n)  => EmitU32(0x6E20_5800u | ((uint)n << 5) | (uint)d);
 
     public void NeonUshr8B(Arm64FpReg d, Arm64FpReg n, int shift)
         => EmitU32(0x2F00_0400u | ((uint)(16 - shift) << 16) | ((uint)n << 5) | (uint)d);
+
+    public void NeonUshr16B(Arm64FpReg d, Arm64FpReg n, int shift)
+        => EmitU32(0x6F00_0400u | ((uint)(16 - shift) << 16) | ((uint)n << 5) | (uint)d);
 
     public void NeonShrn8B(Arm64FpReg d, Arm64FpReg n, int shift)
         => EmitU32(0x0F00_8400u | ((uint)(16 - shift) << 16) | ((uint)n << 5) | (uint)d);
@@ -654,6 +688,7 @@ internal sealed class Arm64Assembler
     public void NeonCmeq16B(Arm64FpReg d, Arm64FpReg n, Arm64FpReg m) => EmitU32(0x6E20_8C00u | ((uint)m << 16) | ((uint)n << 5) | (uint)d);
     public void NeonCmeq8H(Arm64FpReg d, Arm64FpReg n, Arm64FpReg m)  => EmitU32(0x6E60_8C00u | ((uint)m << 16) | ((uint)n << 5) | (uint)d);
     public void NeonCmtst8B(Arm64FpReg d, Arm64FpReg n, Arm64FpReg m) => EmitU32(0x0E20_8C00u | ((uint)m << 16) | ((uint)n << 5) | (uint)d);
+    public void NeonCmtst16B(Arm64FpReg d, Arm64FpReg n, Arm64FpReg m) => EmitU32(0x4E20_8C00u | ((uint)m << 16) | ((uint)n << 5) | (uint)d);
     public void NeonCmhi8H(Arm64FpReg d, Arm64FpReg n, Arm64FpReg m)  => EmitU32(0x6E60_3400u | ((uint)m << 16) | ((uint)n << 5) | (uint)d);
     public void NeonCmhs8H(Arm64FpReg d, Arm64FpReg n, Arm64FpReg m)  => EmitU32(0x6E60_3C00u | ((uint)m << 16) | ((uint)n << 5) | (uint)d);
 

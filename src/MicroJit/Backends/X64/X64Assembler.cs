@@ -409,6 +409,36 @@ internal sealed class X64Assembler
         EmitModRmSib((int)dst, baseReg, indexReg, scaleShift, disp);
     }
 
+    public void MovStore8Sib(X64Reg baseReg, X64Reg indexReg, X64Reg src, int scaleShift = 0, int disp = 0)
+    {
+        bool forceRex = (int)src >= 4; // SPL/BPL/SIL/DIL require REX
+        EmitRex(false, (int)src, (int)indexReg, (int)baseReg, force: forceRex);
+        Emit8(0x88);
+        EmitModRmSib((int)src, baseReg, indexReg, scaleShift, disp);
+    }
+
+    public void MovStore16Sib(X64Reg baseReg, X64Reg indexReg, X64Reg src, int scaleShift = 0, int disp = 0)
+    {
+        Emit8(0x66);
+        EmitRex(false, (int)src, (int)indexReg, (int)baseReg);
+        Emit8(0x89);
+        EmitModRmSib((int)src, baseReg, indexReg, scaleShift, disp);
+    }
+
+    public void MovStore32Sib(X64Reg baseReg, X64Reg indexReg, X64Reg src, int scaleShift = 0, int disp = 0)
+    {
+        EmitRex(false, (int)src, (int)indexReg, (int)baseReg);
+        Emit8(0x89);
+        EmitModRmSib((int)src, baseReg, indexReg, scaleShift, disp);
+    }
+
+    public void MovStore64Sib(X64Reg baseReg, X64Reg indexReg, X64Reg src, int scaleShift = 0, int disp = 0)
+    {
+        EmitRex(true, (int)src, (int)indexReg, (int)baseReg);
+        Emit8(0x89);
+        EmitModRmSib((int)src, baseReg, indexReg, scaleShift, disp);
+    }
+
     public void Lea(X64Reg dst, X64Reg baseReg, int disp)
     {
         EmitRex(true, (int)dst, 0, (int)baseReg);
@@ -753,6 +783,15 @@ internal sealed class X64Assembler
         Emit8(0x0F);
         Emit8(0x11);
         EmitModRmMem((int)src, baseReg, disp);
+    }
+
+    public void MovsdStoreSib(X64Reg baseReg, X64Reg indexReg, X64Xmm src, int scaleShift = 0, int disp = 0)
+    {
+        Emit8(0xF2);
+        EmitRex(false, (int)src, (int)indexReg, (int)baseReg);
+        Emit8(0x0F);
+        Emit8(0x11);
+        EmitModRmSib((int)src, baseReg, indexReg, scaleShift, disp);
     }
 
     private void Sse2SdOp(byte op, X64Xmm dst, X64Xmm src)
@@ -1109,6 +1148,42 @@ internal sealed class X64Assembler
         EmitModRmReg((int)dst, (int)src);
     }
 
+    public void Vpminuw256Mem(X64Xmm dst, X64Xmm src1, X64Reg baseReg, int disp = 0)
+    {
+        EmitVex3(2, 1, true, false, (int)dst, 0, (int)baseReg, (int)src1);
+        Emit8(0x3A);
+        EmitModRmMem((int)dst, baseReg, disp);
+    }
+
+    public void Vpackuswb256(X64Xmm dst, X64Xmm src1, X64Xmm src2)
+    {
+        EmitVex3(1, 1, true, false, (int)dst, 0, (int)src2, (int)src1);
+        Emit8(0x67);
+        EmitModRmReg((int)dst, (int)src2);
+    }
+
+    public void Vpor256(X64Xmm dst, X64Xmm src1, X64Xmm src2)
+    {
+        EmitVex3(1, 1, true, false, (int)dst, 0, (int)src2, (int)src1);
+        Emit8(0xEB);
+        EmitModRmReg((int)dst, (int)src2);
+    }
+
+    public void Vptest256(X64Xmm src1, X64Xmm src2)
+    {
+        EmitVex3(2, 1, true, false, (int)src1, 0, (int)src2, 0);
+        Emit8(0x17);
+        EmitModRmReg((int)src1, (int)src2);
+    }
+
+    public void Vpermq256(X64Xmm dst, X64Xmm src, byte imm8)
+    {
+        EmitVex3(3, 1, true, true, (int)dst, 0, (int)src, 0);
+        Emit8(0x00);
+        EmitModRmReg((int)dst, (int)src);
+        Emit8(imm8);
+    }
+
     // --- AVX / AVX2 128-bit VEX Instructions (L=0 keeps upper YMM clean -> ZERO VZEROUPPER!) ---
 
     public void VmovdXmmFromGpr32(X64Xmm dst, X64Reg src)
@@ -1181,6 +1256,56 @@ internal sealed class X64Assembler
         EmitModRmReg((int)dst, (int)src);
     }
 
+    public void Vpminuw128Mem(X64Xmm dst, X64Xmm src1, X64Reg baseReg, int disp = 0)
+    {
+        EmitVex3(2, 1, false, false, (int)dst, 0, (int)baseReg, (int)src1);
+        Emit8(0x3A);
+        EmitModRmMem((int)dst, baseReg, disp);
+    }
+
+    public void Vpackuswb128(X64Xmm dst, X64Xmm src1, X64Xmm src2)
+    {
+        EmitVex3(1, 1, false, false, (int)dst, 0, (int)src2, (int)src1);
+        Emit8(0x67);
+        EmitModRmReg((int)dst, (int)src2);
+    }
+
+    public void Vpsrlw128Imm(X64Xmm dst, X64Xmm src, byte shift)
+    {
+        EmitVex3(1, 1, false, false, 0, 0, (int)src, (int)dst);
+        Emit8(0x71);
+        EmitModRmReg(2, (int)src);
+        Emit8(shift);
+    }
+
+    public void Vpand128(X64Xmm dst, X64Xmm src1, X64Xmm src2)
+    {
+        EmitVex3(1, 1, false, false, (int)dst, 0, (int)src2, (int)src1);
+        Emit8(0xDB);
+        EmitModRmReg((int)dst, (int)src2);
+    }
+
+    public void Vpxor128(X64Xmm dst, X64Xmm src1, X64Xmm src2)
+    {
+        EmitVex3(1, 1, false, false, (int)dst, 0, (int)src2, (int)src1);
+        Emit8(0xEF);
+        EmitModRmReg((int)dst, (int)src2);
+    }
+
+    public void Vpshufb128(X64Xmm dst, X64Xmm src1, X64Xmm src2)
+    {
+        EmitVex3(2, 1, false, false, (int)dst, 0, (int)src2, (int)src1);
+        Emit8(0x00);
+        EmitModRmReg((int)dst, (int)src2);
+    }
+
+    public void Vptest128(X64Xmm src1, X64Xmm src2)
+    {
+        EmitVex3(2, 1, false, false, (int)src1, 0, (int)src2, 0);
+        Emit8(0x17);
+        EmitModRmReg((int)src1, (int)src2);
+    }
+
     // --- SSE / SSE2 / SSE4.1 Scalar Single (F32) ---
 
     public void MovdGpr32FromXmm(X64Reg dst, X64Xmm src)
@@ -1226,6 +1351,15 @@ internal sealed class X64Assembler
         Emit8(0x0F);
         Emit8(0x11);
         EmitModRmMem((int)src, baseReg, disp);
+    }
+
+    public void MovssStoreSib(X64Reg baseReg, X64Reg indexReg, X64Xmm src, int scaleShift = 0, int disp = 0)
+    {
+        Emit8(0xF3);
+        EmitRex(false, (int)src, (int)indexReg, (int)baseReg);
+        Emit8(0x0F);
+        Emit8(0x11);
+        EmitModRmSib((int)src, baseReg, indexReg, scaleShift, disp);
     }
 
     private void SseSsOp(byte op, X64Xmm dst, X64Xmm src)
