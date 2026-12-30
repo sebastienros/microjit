@@ -101,8 +101,15 @@ internal static class Arm64DirectF64Compiler
     public static void CompileFunction(Arm64Assembler asm, IrFunction fn, bool hasLibmCalls)
         => CompileFunction(asm, fn, DirectAbiKind.F64, hasLibmCalls);
 
-    public static void CompileFunction(Arm64Assembler asm, IrFunction fn, DirectAbiKind directKind, bool hasLibmCalls)
+    public static void CompileFunction(
+        Arm64Assembler asm,
+        IrFunction fn,
+        DirectAbiKind directKind,
+        bool hasLibmCalls,
+        OptimizationOptions optimization = default,
+        nint tierCounterAddress = 0)
     {
+        bool enableMagicDiv = optimization.EnableMagicConstantDivision;
         var instrs = fn.Instructions;
         var valTypes = fn.ValueTypes;
         int valCount = valTypes.Length;
@@ -328,6 +335,13 @@ internal static class Arm64DirectF64Compiler
         List<(int TableLabel, int[] TargetIrLabels)>? pendingSwitchTables = null;
 
         // --- Ultra-Thin Prologue (ZERO X19..X28 saves, ZERO NativeExecContext!) ---
+        if (tierCounterAddress != 0)
+        {
+            asm.MovImm64(TmpAddr, tierCounterAddress);
+            asm.Ldr64(Tmp0, TmpAddr, 0);
+            asm.SubImm64(Tmp0, Tmp0, 1);
+            asm.Str64(Tmp0, TmpAddr, 0);
+        }
         if (hasLibmCalls)
         {
             asm.StpPre(Arm64Reg.Fp, Arm64Reg.Lr, Arm64Reg.Sp, -16);
@@ -962,7 +976,7 @@ internal static class Arm64DirectF64Compiler
                             DefineGprResult(ins.Dest, Tmp0, false);
                         }
                     }
-                    else
+                    else if (enableMagicDiv)
                     {
                         long m = (long)(ulong.MaxValue / ad + 1);
                         asm.Sxtw(Tmp1, Tmp0);
@@ -973,6 +987,13 @@ internal static class Arm64DirectF64Compiler
                         if (dS32 < 0) asm.Sub(false, Tmp2, Arm64Reg.Xzr, Tmp2);
                         if (ins.Op == IrOp.DivSI32) DefineGprResult(ins.Dest, Tmp2, false);
                         else { asm.MovImm32(Tmp1, dS32); asm.Msub(false, Tmp0, Tmp2, Tmp1, Tmp0); DefineGprResult(ins.Dest, Tmp0, false); }
+                    }
+                    else
+                    {
+                        asm.MovImm32(Tmp1, dS32);
+                        asm.Sdiv(false, Tmp2, Tmp0, Tmp1);
+                        if (ins.Op == IrOp.DivSI32) DefineGprResult(ins.Dest, Tmp2, false);
+                        else { asm.Msub(false, Tmp0, Tmp2, Tmp1, Tmp0); DefineGprResult(ins.Dest, Tmp0, false); }
                     }
                     break;
                 }
@@ -1005,13 +1026,20 @@ internal static class Arm64DirectF64Compiler
                         if (ins.Op == IrOp.DivUI32) { asm.LsrImm(false, Tmp0, Tmp0, k); DefineGprResult(ins.Dest, Tmp0, false); }
                         else { asm.MovImm32(Tmp1, (int)(ud - 1)); asm.And(false, Tmp0, Tmp0, Tmp1); DefineGprResult(ins.Dest, Tmp0, false); }
                     }
-                    else
+                    else if (enableMagicDiv)
                     {
                         ulong m = ulong.MaxValue / ud + 1;
                         asm.MovImm64(Tmp2, (long)m);
                         asm.Umulh(Tmp2, Tmp0, Tmp2);
                         if (ins.Op == IrOp.DivUI32) DefineGprResult(ins.Dest, Tmp2, false);
                         else { asm.MovImm32(Tmp1, (int)ud); asm.Msub(false, Tmp0, Tmp2, Tmp1, Tmp0); DefineGprResult(ins.Dest, Tmp0, false); }
+                    }
+                    else
+                    {
+                        asm.MovImm32(Tmp1, (int)ud);
+                        asm.Udiv(false, Tmp2, Tmp0, Tmp1);
+                        if (ins.Op == IrOp.DivUI32) DefineGprResult(ins.Dest, Tmp2, false);
+                        else { asm.Msub(false, Tmp0, Tmp2, Tmp1, Tmp0); DefineGprResult(ins.Dest, Tmp0, false); }
                     }
                     break;
                 }

@@ -362,6 +362,196 @@ internal static class DirectF64AbiAnalyzer
     }
 
     /// <summary>
+    /// Fast single-pass check determining whether <paramref name="fn"/> contains at least one backward-edge loop
+    /// or self-tail-call loop (used by tiered compilation to select <see cref="TieringOptions.LoopInitialTier"/>).
+    /// </summary>
+    public static bool HasBackwardLoopOrSelfTailCall(IrFunction fn)
+    {
+        var instrs = fn.Instructions;
+        int labelCount = fn.LabelCount;
+        Span<ulong> seen = labelCount > 0 && labelCount <= 256 ? stackalloc ulong[4] : default;
+        if (!seen.IsEmpty) seen.Clear();
+
+        for (int i = 0; i < instrs.Length; i++)
+        {
+            ref readonly var ins = ref instrs[i];
+            switch (ins.Op)
+            {
+                case IrOp.Label:
+                    if (labelCount > 256)
+                        return true; // conservative for very large CFGs
+                    MarkLabelSeen(ref seen, ins.Src0, labelCount);
+                    break;
+                case IrOp.Jump:
+                    if (IsBackwardOrInvalid(seen, ins.Src0, labelCount))
+                        return true;
+                    break;
+                case IrOp.BranchIfTrue:
+                case IrOp.BranchIfFalse:
+                    if (IsBackwardOrInvalid(seen, ins.Src1, labelCount))
+                        return true;
+                    break;
+                case IrOp.Switch:
+                {
+                    var tbl = fn.SwitchTables[ins.Aux];
+                    if (IsBackwardOrInvalid(seen, tbl.DefaultLabel, labelCount))
+                        return true;
+                    for (int t = 0; t < tbl.TargetLabels.Length; t++)
+                    {
+                        if (IsBackwardOrInvalid(seen, tbl.TargetLabels[t], labelCount))
+                            return true;
+                    }
+                    break;
+                }
+                case IrOp.TailCallLocal:
+                    if (ins.Aux == fn.Id)
+                        return true;
+                    break;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Ultra-fast single-pass conservative variant of <see cref="AnalyzeCallFlags"/> for <see cref="OptimizationLevel.O0"/>:
+    /// skips basic-block partitioning and 3-color fuel-cycle DFS while preserving all safety invariants.
+    /// </summary>
+    public static FunctionCallFlags[] AnalyzeCallFlagsFast(
+        IrModule module,
+        bool hasNativeCodeBlock,
+        bool hasHardwareFloorCeil,
+        bool hasHardwareFma,
+        bool usingNativeScanStubs)
+    {
+        int fnCount = module.Functions.Length;
+        var result = new FunctionCallFlags[fnCount];
+        if (fnCount == 0)
+            return result;
+
+        Span<bool> isCallLocalTarget = fnCount <= 64 ? stackalloc bool[fnCount] : new bool[fnCount];
+        Span<bool> hasCrossCall = fnCount <= 64 ? stackalloc bool[fnCount] : new bool[fnCount];
+        isCallLocalTarget.Clear();
+        hasCrossCall.Clear();
+
+        bool moduleAnyManaged = !hasNativeCodeBlock;
+        bool moduleAnyScan = false;
+
+        for (int f = 0; f < fnCount; f++)
+        {
+            var fn = module.Functions[f];
+            var instrs = fn.Instructions;
+            bool noManaged = hasNativeCodeBlock;
+            bool usesScan = false;
+            bool extraArgs = false;
+            bool needsRec = false;
+            bool hasControlFlowOrCall = fn.LabelCount > 0;
+
+            for (int i = 0; i < instrs.Length; i++)
+            {
+                ref readonly var ins = ref instrs[i];
+                switch (ins.Op)
+                {
+                    case IrOp.Arg:
+                        if (ins.Src0 >= 4) extraArgs = true;
+                        break;
+                    case IrOp.CallHelper:
+                        noManaged = false;
+                        break;
+                    case IrOp.CallLocal:
+                        needsRec = true;
+                        hasControlFlowOrCall = true;
+                        hasCrossCall[f] = true;
+                        isCallLocalTarget[ins.Aux] = true;
+                        break;
+                    case IrOp.TailCallLocal:
+                        hasControlFlowOrCall = true;
+                        isCallLocalTarget[ins.Aux] = true;
+                        if (ins.Aux != f)
+                        {
+                            needsRec = true;
+                            hasCrossCall[f] = true;
+                        }
+                        break;
+                    case IrOp.MatchBytes:
+                    case IrOp.CopyDataToBuf:
+                    case IrOp.FindCharU16:
+                    case IrOp.FindCharRangeU16:
+                    case IrOp.FindCharBitmapU16:
+                    case IrOp.SkipCharRangeU16:
+                    case IrOp.SkipCharBitmapU16:
+                    case IrOp.FindByteU8:
+                        usesScan = true;
+                        if (!usingNativeScanStubs) noManaged = false;
+                        break;
+                    case IrOp.FloorF64:
+                    case IrOp.CeilF64:
+                    case IrOp.FloorF32:
+                    case IrOp.CeilF32:
+                        if (!hasHardwareFloorCeil) noManaged = false;
+                        break;
+                    case IrOp.FmaF64:
+                    case IrOp.FmaF32:
+                        if (!hasHardwareFma && !NativeMathTable.IsNativeLibm(ins.Op))
+                            noManaged = false;
+                        break;
+                    case IrOp.SinF64:
+                    case IrOp.CosF64:
+                    case IrOp.TanF64:
+                    case IrOp.AsinF64:
+                    case IrOp.AcosF64:
+                    case IrOp.AtanF64:
+                    case IrOp.SinhF64:
+                    case IrOp.CoshF64:
+                    case IrOp.TanhF64:
+                    case IrOp.ExpF64:
+                    case IrOp.LogF64:
+                    case IrOp.Log10F64:
+                    case IrOp.Log2F64:
+                    case IrOp.PowF64:
+                    case IrOp.Atan2F64:
+                        if (!NativeMathTable.IsNativeLibm(ins.Op))
+                            noManaged = false;
+                        break;
+                }
+            }
+
+            if (!noManaged) moduleAnyManaged = true;
+            if (usesScan) moduleAnyScan = true;
+
+            FunctionCallFlags flags = FunctionCallFlags.None;
+            if (!hasControlFlowOrCall && noManaged && !usesScan)
+                flags |= FunctionCallFlags.PureAcyclicLeaf;
+            if (noManaged)
+                flags |= FunctionCallFlags.NoManagedCallbacks;
+            if (!hasControlFlowOrCall)
+                flags |= FunctionCallFlags.FuelBounded;
+            else
+                flags |= FunctionCallFlags.HasCycles;
+            if (usesScan)
+                flags |= FunctionCallFlags.UsesScanIntrinsics;
+            if (extraArgs)
+                flags |= FunctionCallFlags.UsesExtraArgs;
+            if (needsRec)
+                flags |= FunctionCallFlags.NeedsRecursionGuard;
+            result[f] = flags;
+        }
+
+        // Apply cross-function conservative flags in one O(fnCount) pass
+        for (int f = 0; f < fnCount; f++)
+        {
+            if (isCallLocalTarget[f])
+                result[f] |= FunctionCallFlags.NeedsRecursionGuard;
+            if (hasCrossCall[f])
+            {
+                if (moduleAnyManaged) result[f] &= ~FunctionCallFlags.NoManagedCallbacks;
+                if (moduleAnyScan) result[f] |= FunctionCallFlags.UsesScanIntrinsics;
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>
     /// Computes per-function <see cref="FunctionCallFlags"/> used by <see cref="CompiledModule"/> for safe
     /// <c>[SuppressGCTransition]</c> dispatch, bounded-fuel auto-suppression, and lean <see cref="NativeExecContext"/> setup.
     /// </summary>

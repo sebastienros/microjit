@@ -178,10 +178,14 @@ public sealed unsafe class ExecutionHandle : IDisposable
     private nint _batchSimdPtr;
     private long _defaultFuel;
     private int _maxRecursionDepth;
+    private bool _explicitSuppressGc;
     private bool _alwaysSuppressGc;
     private bool _autoSuppressSmallBuffer;
     private HandleTable? _handles;
     private object? _callState;
+#if NET8_0_OR_GREATER
+    private TieringController? _tiering;
+#endif
     private int _disposed;
 
     internal ExecutionHandle(
@@ -201,7 +205,11 @@ public sealed unsafe class ExecutionHandle : IDisposable
         HostHelperRegistry? helpers,
         HandleTable? handles,
         object? moduleState,
-        object? callState)
+        object? callState
+#if NET8_0_OR_GREATER
+        , TieringController? tiering = null
+#endif
+        )
     {
         _module = module;
         _funcIndex = funcIndex;
@@ -219,14 +227,29 @@ public sealed unsafe class ExecutionHandle : IDisposable
         _handles = handles;
         _moduleState = moduleState;
         _callState = callState;
+#if NET8_0_OR_GREATER
+        _tiering = tiering;
+#endif
         ApplyOptions(options);
     }
 
     /// <summary>
-    /// Gets a value indicating whether this handle's function has a dedicated native SIMD vectorized batch kernel
-    /// used by <c>InvokeBatch</c>.
+    /// Gets a value indicating whether this handle's function currently has a compiled native SIMD vectorized batch kernel
+    /// used by <c>InvokeBatch</c>. When <see cref="OptimizationOptions.BatchSimd"/> is <see cref="BatchSimdMode.Lazy"/>,
+    /// this becomes <see langword="true"/> on the first <c>InvokeBatch</c> call.
     /// </summary>
-    public bool HasSimdBatchKernel => _batchSimdPtr != 0;
+    public bool HasSimdBatchKernel => Volatile.Read(ref _batchSimdPtr) != IntPtr.Zero || _module.HasBatchSimdFastPath(_funcIndex);
+
+    /// <summary>
+    /// Gets a value indicating whether this handle's function has a compiled native SIMD batch kernel or is eligible
+    /// to lazily compile one on the first <c>InvokeBatch</c> call.
+    /// </summary>
+    public bool CanCompileSimdBatchKernel => _module.CanCompileBatchSimd(_funcIndex);
+
+    /// <summary>
+    /// Gets the current <see cref="OptimizationLevel"/> of this handle's function.
+    /// </summary>
+    public OptimizationLevel CurrentOptimizationLevel => _module.GetCurrentOptimizationLevel(_funcIndex);
 
     /// <summary>
     /// Gets a value indicating whether <see cref="Dispose"/> has been called on this handle.
@@ -255,9 +278,10 @@ public sealed unsafe class ExecutionHandle : IDisposable
     {
         _defaultFuel = options.Fuel > 0 ? options.Fuel : 1_000_000;
         _maxRecursionDepth = options.MaxRecursionDepth > 0 ? options.MaxRecursionDepth : 256;
+        _explicitSuppressGc = options.SuppressGcTransition;
         CompiledModule.ComputeSuppressFlags(
             _callFlags,
-            options.SuppressGcTransition,
+            _explicitSuppressGc,
             _defaultFuel,
             out _alwaysSuppressGc,
             out _autoSuppressSmallBuffer);
@@ -272,6 +296,9 @@ public sealed unsafe class ExecutionHandle : IDisposable
         if (_disposed != 0) ThrowDisposed();
 
 #if NET8_0_OR_GREATER
+        if (_tiering is not null)
+            return InvokeCoreTiered(buffers, bufferCount, arg0, arg1, arg2, arg3, 0, 0, 0, 0);
+
         if (_directPtr != 0)
             return CompiledModule.InvokeDirectAsRaw(_directKind, _directPtr, arg0, arg1, arg2, arg3);
 
@@ -290,6 +317,7 @@ public sealed unsafe class ExecutionHandle : IDisposable
             {
                 ctx.RecursionDepth = 0;
                 ctx.MaxRecursionDepth = _maxRecursionDepth;
+                ctx.LocalFunctions = _localFunctions;
             }
 
             if ((_callFlags & FunctionCallFlags.UsesExtraArgs) != 0)
@@ -336,6 +364,9 @@ public sealed unsafe class ExecutionHandle : IDisposable
         if (_disposed != 0) ThrowDisposed();
 
 #if NET8_0_OR_GREATER
+        if (_tiering is not null)
+            return InvokeCoreTiered(buffers, bufferCount, arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7);
+
         if (_directPtr != 0)
             return CompiledModule.InvokeDirectAsRaw(_directKind, _directPtr, arg0, arg1, arg2, arg3);
 
@@ -358,6 +389,7 @@ public sealed unsafe class ExecutionHandle : IDisposable
             {
                 ctx.RecursionDepth = 0;
                 ctx.MaxRecursionDepth = _maxRecursionDepth;
+                ctx.LocalFunctions = _localFunctions;
             }
 
             bool suppressGc = _alwaysSuppressGc
@@ -376,6 +408,244 @@ public sealed unsafe class ExecutionHandle : IDisposable
 
         return InvokeWithHost(buffers, bufferCount, arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7);
     }
+
+#if NET8_0_OR_GREATER
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private long InvokeCoreTiered(
+        NativeBufferDescriptor* buffers,
+        int bufferCount,
+        long arg0,
+        long arg1,
+        long arg2,
+        long arg3,
+        long arg4,
+        long arg5,
+        long arg6,
+        long arg7)
+    {
+        var tiering = _tiering!;
+        var slot = tiering.GetSlot(_funcIndex);
+        if (slot.DirectPtr != 0)
+        {
+            long directResult = CompiledModule.InvokeDirectAsRaw(slot.DirectKind, slot.DirectPtr, arg0, arg1, arg2, arg3);
+            if (slot.NeedsTierPoll)
+                tiering.PollAfterNativeCall(_funcIndex, slot);
+            return directResult;
+        }
+
+        bool needsHost = (_module.HasManagedHelpers && (slot.CallFlags & FunctionCallFlags.NoManagedCallbacks) == 0)
+            || slot.IsInterpreted
+            || slot.StdPtr == 0;
+
+        if (!needsHost)
+        {
+            NativeExecContext ctx;
+            ctx.Fuel = _defaultFuel;
+            ctx.TrapCode = 0;
+            ctx.BufferCount = bufferCount;
+            ctx.Buffers = buffers;
+            ctx.DataCount = _dataCount;
+            ctx.Data = _nativeDataDescriptors;
+            ctx.BuiltInHelpers = _builtInHelpers;
+            ctx.LocalFunctions = _localFunctions;
+            ctx.ExtraArg4 = arg4;
+            ctx.ExtraArg5 = arg5;
+            ctx.ExtraArg6 = arg6;
+            ctx.ExtraArg7 = arg7;
+
+            if ((slot.CallFlags & FunctionCallFlags.NeedsRecursionGuard) != 0)
+            {
+                ctx.RecursionDepth = 0;
+                ctx.MaxRecursionDepth = _maxRecursionDepth;
+            }
+
+            bool suppressGc = CompiledModule.ShouldSuppressGcTransition(
+                slot.CallFlags, _explicitSuppressGc, _defaultFuel, buffers, bufferCount);
+
+            long fastResult = suppressGc
+                ? ((delegate* unmanaged[SuppressGCTransition]<NativeExecContext*, long, long, long, long, long>)slot.StdPtr)(&ctx, arg0, arg1, arg2, arg3)
+                : CompiledModule.InvokeStandardWithGcTransition(slot.StdPtr, &ctx, arg0, arg1, arg2, arg3);
+
+            if (ctx.TrapCode != 0)
+                ThrowTrap(ctx.TrapCode, hostException: null);
+
+            if (slot.NeedsTierPoll)
+                tiering.PollAfterNativeCall(_funcIndex, slot);
+
+            return fastResult;
+        }
+
+        return InvokeWithHostTiered(tiering, slot, buffers, bufferCount, arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private long InvokeWithHostTiered(
+        TieringController tiering,
+        FunctionDispatchSlot slot,
+        NativeBufferDescriptor* buffers,
+        int bufferCount,
+        long arg0,
+        long arg1,
+        long arg2,
+        long arg3,
+        long arg4,
+        long arg5,
+        long arg6,
+        long arg7)
+    {
+        var host = ExecutionHost.Acquire(_handles, _helpers, _moduleState, _callState, out bool wasReused);
+        Exception? hostException = null;
+        long result;
+        int trapCode;
+        bool ranInterpreted = false;
+
+        var ctx = new NativeExecContext
+        {
+            Fuel = _defaultFuel,
+            TrapCode = 0,
+            RecursionDepth = 0,
+            MaxRecursionDepth = _maxRecursionDepth,
+            BufferCount = bufferCount,
+            Buffers = buffers,
+            DataCount = _dataCount,
+            HelperCount = _helpers?.Count ?? 0,
+            Data = _nativeDataDescriptors,
+            BuiltInHelpers = _builtInHelpers,
+            LocalFunctions = _localFunctions,
+            ManagedStateHandle = 0,
+            ExtraArg4 = arg4,
+            ExtraArg5 = arg5,
+            ExtraArg6 = arg6,
+            ExtraArg7 = arg7,
+        };
+
+        try
+        {
+            if (!slot.IsInterpreted && slot.StdPtr != 0)
+            {
+                bool suppressGc = CompiledModule.ShouldSuppressGcTransition(
+                    slot.CallFlags, _explicitSuppressGc, _defaultFuel, buffers, bufferCount);
+                result = suppressGc
+                    ? ((delegate* unmanaged[SuppressGCTransition]<NativeExecContext*, long, long, long, long, long>)slot.StdPtr)(&ctx, arg0, arg1, arg2, arg3)
+                    : CompiledModule.InvokeStandardWithGcTransition(slot.StdPtr, &ctx, arg0, arg1, arg2, arg3);
+            }
+            else if (MicroJitFeatureSwitches.IsInterpreterEnabled)
+            {
+                ranInterpreted = true;
+                result = IrInterpreter.Execute(_module.ExecIrModule, _funcIndex, &ctx, host, arg0, arg1, arg2, arg3);
+            }
+            else
+            {
+                throw MicroJitFeatureSwitches.CreateInterpreterDisabledException();
+            }
+
+            trapCode = ctx.TrapCode;
+            if (trapCode != 0 && (TrapKind)trapCode == TrapKind.HostException)
+                hostException = host.CapturedException;
+        }
+        finally
+        {
+            if (_handles is null)
+                _handles = host.RawHandles;
+            host.Release(wasReused);
+        }
+
+        if (trapCode != 0)
+            ThrowTrap(trapCode, hostException);
+
+        if (ranInterpreted)
+            tiering.OnInterpretedCallCompleted(_funcIndex);
+        else if (slot.NeedsTierPoll)
+            tiering.PollAfterNativeCall(_funcIndex, slot);
+
+        return result;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private long InvokeScalar64Tiered(long arg0, long arg1, long arg2, long arg3)
+    {
+        if (_disposed != 0) ThrowDisposed();
+        var tiering = _tiering!;
+        var slot = tiering.GetSlot(_funcIndex);
+        if (slot.DirectKind == DirectAbiKind.Scalar64 && slot.DirectPtr != 0)
+        {
+            long res = ((delegate* unmanaged[SuppressGCTransition]<long, long, long, long, long>)slot.DirectPtr)(arg0, arg1, arg2, arg3);
+            if (slot.NeedsTierPoll)
+                tiering.PollAfterNativeCall(_funcIndex, slot);
+            return res;
+        }
+        return InvokeCoreTiered(null, 0, arg0, arg1, arg2, arg3, 0, 0, 0, 0);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private double InvokeF64Tiered(double arg0, double arg1, double arg2, double arg3)
+    {
+        if (_disposed != 0) ThrowDisposed();
+        var tiering = _tiering!;
+        var slot = tiering.GetSlot(_funcIndex);
+        if (slot.DirectKind == DirectAbiKind.F64 && slot.DirectPtr != 0)
+        {
+            double res = ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, double>)slot.DirectPtr)(arg0, arg1, arg2, arg3);
+            if (slot.NeedsTierPoll)
+                tiering.PollAfterNativeCall(_funcIndex, slot);
+            return res;
+        }
+        long bits = InvokeCoreTiered(
+            null, 0,
+            BitConverter.DoubleToInt64Bits(arg0),
+            BitConverter.DoubleToInt64Bits(arg1),
+            BitConverter.DoubleToInt64Bits(arg2),
+            BitConverter.DoubleToInt64Bits(arg3),
+            0, 0, 0, 0);
+        return BitConverter.Int64BitsToDouble(bits);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int InvokeF64PredicateTiered(double arg0, double arg1, double arg2, double arg3)
+    {
+        if (_disposed != 0) ThrowDisposed();
+        var tiering = _tiering!;
+        var slot = tiering.GetSlot(_funcIndex);
+        if (slot.DirectKind == DirectAbiKind.F64Predicate && slot.DirectPtr != 0)
+        {
+            int res = ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, int>)slot.DirectPtr)(arg0, arg1, arg2, arg3);
+            if (slot.NeedsTierPoll)
+                tiering.PollAfterNativeCall(_funcIndex, slot);
+            return res;
+        }
+        return (int)InvokeCoreTiered(
+            null, 0,
+            BitConverter.DoubleToInt64Bits(arg0),
+            BitConverter.DoubleToInt64Bits(arg1),
+            BitConverter.DoubleToInt64Bits(arg2),
+            BitConverter.DoubleToInt64Bits(arg3),
+            0, 0, 0, 0);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private float InvokeF32Tiered(float arg0, float arg1, float arg2, float arg3)
+    {
+        if (_disposed != 0) ThrowDisposed();
+        var tiering = _tiering!;
+        var slot = tiering.GetSlot(_funcIndex);
+        if (slot.DirectKind == DirectAbiKind.F32 && slot.DirectPtr != 0)
+        {
+            float res = ((delegate* unmanaged[SuppressGCTransition]<float, float, float, float, float>)slot.DirectPtr)(arg0, arg1, arg2, arg3);
+            if (slot.NeedsTierPoll)
+                tiering.PollAfterNativeCall(_funcIndex, slot);
+            return res;
+        }
+        long bits = InvokeCoreTiered(
+            null, 0,
+            (uint)BitConverter.SingleToInt32Bits(arg0),
+            (uint)BitConverter.SingleToInt32Bits(arg1),
+            (uint)BitConverter.SingleToInt32Bits(arg2),
+            (uint)BitConverter.SingleToInt32Bits(arg3),
+            0, 0, 0, 0);
+        return BitConverter.Int32BitsToSingle((int)bits);
+    }
+#endif
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private long InvokeWithHost(
@@ -428,14 +698,14 @@ public sealed unsafe class ExecutionHandle : IDisposable
             }
             else if (MicroJitFeatureSwitches.IsInterpreterEnabled)
             {
-                result = IrInterpreter.Execute(_module.IrModule, _funcIndex, &ctx, host, arg0, arg1, arg2, arg3);
+                result = IrInterpreter.Execute(_module.ExecIrModule, _funcIndex, &ctx, host, arg0, arg1, arg2, arg3);
             }
             else
             {
                 throw MicroJitFeatureSwitches.CreateInterpreterDisabledException();
             }
 #else
-            result = IrInterpreter.Execute(_module.IrModule, _funcIndex, &ctx, host, arg0, arg1, arg2, arg3);
+            result = IrInterpreter.Execute(_module.ExecIrModule, _funcIndex, &ctx, host, arg0, arg1, arg2, arg3);
 #endif
 
             trapCode = ctx.TrapCode;
@@ -479,6 +749,8 @@ public sealed unsafe class ExecutionHandle : IDisposable
     public int InvokeI32(long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0)
     {
 #if NET8_0_OR_GREATER
+        if (_tiering is not null)
+            return (int)InvokeScalar64Tiered(arg0, arg1, arg2, arg3);
         if (_directKind == DirectAbiKind.Scalar64)
             return (int)((delegate* unmanaged[SuppressGCTransition]<long, long, long, long, long>)_directPtr)(arg0, arg1, arg2, arg3);
 #endif
@@ -513,6 +785,8 @@ public sealed unsafe class ExecutionHandle : IDisposable
     public long InvokeI64(long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0)
     {
 #if NET8_0_OR_GREATER
+        if (_tiering is not null)
+            return InvokeScalar64Tiered(arg0, arg1, arg2, arg3);
         if (_directKind == DirectAbiKind.Scalar64)
             return ((delegate* unmanaged[SuppressGCTransition]<long, long, long, long, long>)_directPtr)(arg0, arg1, arg2, arg3);
 #endif
@@ -547,6 +821,8 @@ public sealed unsafe class ExecutionHandle : IDisposable
     public float InvokeF32(float arg0 = 0, float arg1 = 0, float arg2 = 0, float arg3 = 0)
     {
 #if NET8_0_OR_GREATER
+        if (_tiering is not null)
+            return InvokeF32Tiered(arg0, arg1, arg2, arg3);
         if (_directKind == DirectAbiKind.F32)
             return ((delegate* unmanaged[SuppressGCTransition]<float, float, float, float, float>)_directPtr)(arg0, arg1, arg2, arg3);
 #endif
@@ -605,6 +881,8 @@ public sealed unsafe class ExecutionHandle : IDisposable
     public double InvokeF64(double arg0 = 0, double arg1 = 0, double arg2 = 0, double arg3 = 0)
     {
 #if NET8_0_OR_GREATER
+        if (_tiering is not null)
+            return InvokeF64Tiered(arg0, arg1, arg2, arg3);
         if (_directKind == DirectAbiKind.F64)
             return ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, double>)_directPtr)(arg0, arg1, arg2, arg3);
 #endif
@@ -663,6 +941,8 @@ public sealed unsafe class ExecutionHandle : IDisposable
     public int InvokeF64Predicate(double arg0 = 0, double arg1 = 0, double arg2 = 0, double arg3 = 0)
     {
 #if NET8_0_OR_GREATER
+        if (_tiering is not null)
+            return InvokeF64PredicateTiered(arg0, arg1, arg2, arg3);
         if (_directKind == DirectAbiKind.F64Predicate)
             return ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, int>)_directPtr)(arg0, arg1, arg2, arg3);
 #endif
@@ -686,6 +966,8 @@ public sealed unsafe class ExecutionHandle : IDisposable
     public long InvokeRaw(long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0)
     {
 #if NET8_0_OR_GREATER
+        if (_tiering is not null)
+            return InvokeScalar64Tiered(arg0, arg1, arg2, arg3);
         if (_directKind == DirectAbiKind.Scalar64)
             return ((delegate* unmanaged[SuppressGCTransition]<long, long, long, long, long>)_directPtr)(arg0, arg1, arg2, arg3);
 #endif
@@ -901,9 +1183,32 @@ public sealed unsafe class ExecutionHandle : IDisposable
             throw new ArgumentException($"Input column length ({colLen}) must be at least destination length ({destLen}).", paramName);
     }
 
+#if NET8_0_OR_GREATER
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private nint ResolveBatchSimdPointer(int count)
+    {
+        if (_tiering is not null)
+        {
+            _tiering.RecordBatchWork(_funcIndex, count);
+            nint latest = _module.GetBatchSimdPointer(_funcIndex);
+            if (latest != 0)
+            {
+                Volatile.Write(ref _batchSimdPtr, latest);
+                return latest;
+            }
+        }
+        nint ptr = Volatile.Read(ref _batchSimdPtr);
+        if (ptr != 0)
+            return ptr;
+        if (_module.TryEnsureLazyBatchSimd(_funcIndex, out ptr))
+            Volatile.Write(ref _batchSimdPtr, ptr);
+        return ptr;
+    }
+#endif
+
     /// <summary>
     /// Evaluates a unary <see cref="IrType.F64"/> function across <paramref name="destination"/> elements of <paramref name="col0"/>,
-    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when <see cref="HasSimdBatchKernel"/> is <see langword="true"/>.
+    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when available or lazily compiled.
     /// </summary>
     /// <param name="col0">First input column span (length must be at least <c>destination.Length</c>).</param>
     /// <param name="destination">Output span receiving the evaluated results.</param>
@@ -916,12 +1221,13 @@ public sealed unsafe class ExecutionHandle : IDisposable
         if (count == 0) return;
 
 #if NET8_0_OR_GREATER
-        if (_batchSimdPtr != 0)
+        nint batchPtr = ResolveBatchSimdPointer(count);
+        if (batchPtr != 0)
         {
             fixed (double* p0 = col0)
             fixed (double* pDst = destination)
             {
-                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)_batchSimdPtr)(
+                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)batchPtr)(
                     (byte*)p0, null, null, null, (byte*)pDst, count);
             }
             return;
@@ -933,7 +1239,7 @@ public sealed unsafe class ExecutionHandle : IDisposable
 
     /// <summary>
     /// Evaluates a binary <see cref="IrType.F64"/> function across <paramref name="destination"/> elements of <paramref name="col0"/> and <paramref name="col1"/>,
-    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when <see cref="HasSimdBatchKernel"/> is <see langword="true"/>.
+    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when available or lazily compiled.
     /// </summary>
     /// <param name="col0">First input column span.</param>
     /// <param name="col1">Second input column span.</param>
@@ -948,13 +1254,14 @@ public sealed unsafe class ExecutionHandle : IDisposable
         if (count == 0) return;
 
 #if NET8_0_OR_GREATER
-        if (_batchSimdPtr != 0)
+        nint batchPtr = ResolveBatchSimdPointer(count);
+        if (batchPtr != 0)
         {
             fixed (double* p0 = col0)
             fixed (double* p1 = col1)
             fixed (double* pDst = destination)
             {
-                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)_batchSimdPtr)(
+                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)batchPtr)(
                     (byte*)p0, (byte*)p1, null, null, (byte*)pDst, count);
             }
             return;
@@ -966,7 +1273,7 @@ public sealed unsafe class ExecutionHandle : IDisposable
 
     /// <summary>
     /// Evaluates a ternary <see cref="IrType.F64"/> function across <paramref name="destination"/> elements of <paramref name="col0"/>..<paramref name="col2"/>,
-    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when <see cref="HasSimdBatchKernel"/> is <see langword="true"/>.
+    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when available or lazily compiled.
     /// </summary>
     /// <param name="col0">First input column span.</param>
     /// <param name="col1">Second input column span.</param>
@@ -983,14 +1290,15 @@ public sealed unsafe class ExecutionHandle : IDisposable
         if (count == 0) return;
 
 #if NET8_0_OR_GREATER
-        if (_batchSimdPtr != 0)
+        nint batchPtr = ResolveBatchSimdPointer(count);
+        if (batchPtr != 0)
         {
             fixed (double* p0 = col0)
             fixed (double* p1 = col1)
             fixed (double* p2 = col2)
             fixed (double* pDst = destination)
             {
-                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)_batchSimdPtr)(
+                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)batchPtr)(
                     (byte*)p0, (byte*)p1, (byte*)p2, null, (byte*)pDst, count);
             }
             return;
@@ -1002,7 +1310,7 @@ public sealed unsafe class ExecutionHandle : IDisposable
 
     /// <summary>
     /// Evaluates a four-parameter <see cref="IrType.F64"/> function across <paramref name="destination"/> elements of <paramref name="col0"/>..<paramref name="col3"/>,
-    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when <see cref="HasSimdBatchKernel"/> is <see langword="true"/>.
+    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when available or lazily compiled.
     /// </summary>
     /// <param name="col0">First input column span.</param>
     /// <param name="col1">Second input column span.</param>
@@ -1021,7 +1329,8 @@ public sealed unsafe class ExecutionHandle : IDisposable
         if (count == 0) return;
 
 #if NET8_0_OR_GREATER
-        if (_batchSimdPtr != 0)
+        nint batchPtr = ResolveBatchSimdPointer(count);
+        if (batchPtr != 0)
         {
             fixed (double* p0 = col0)
             fixed (double* p1 = col1)
@@ -1029,7 +1338,7 @@ public sealed unsafe class ExecutionHandle : IDisposable
             fixed (double* p3 = col3)
             fixed (double* pDst = destination)
             {
-                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)_batchSimdPtr)(
+                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)batchPtr)(
                     (byte*)p0, (byte*)p1, (byte*)p2, (byte*)p3, (byte*)pDst, count);
             }
             return;
@@ -1041,7 +1350,7 @@ public sealed unsafe class ExecutionHandle : IDisposable
 
     /// <summary>
     /// Evaluates a unary <see cref="IrType.F32"/> function across <paramref name="destination"/> elements of <paramref name="col0"/>,
-    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when <see cref="HasSimdBatchKernel"/> is <see langword="true"/>.
+    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when available or lazily compiled.
     /// </summary>
     /// <param name="col0">First input column span.</param>
     /// <param name="destination">Output span receiving the evaluated results.</param>
@@ -1054,12 +1363,13 @@ public sealed unsafe class ExecutionHandle : IDisposable
         if (count == 0) return;
 
 #if NET8_0_OR_GREATER
-        if (_batchSimdPtr != 0)
+        nint batchPtr = ResolveBatchSimdPointer(count);
+        if (batchPtr != 0)
         {
             fixed (float* p0 = col0)
             fixed (float* pDst = destination)
             {
-                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)_batchSimdPtr)(
+                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)batchPtr)(
                     (byte*)p0, null, null, null, (byte*)pDst, count);
             }
             return;
@@ -1071,7 +1381,7 @@ public sealed unsafe class ExecutionHandle : IDisposable
 
     /// <summary>
     /// Evaluates a binary <see cref="IrType.F32"/> function across <paramref name="destination"/> elements of <paramref name="col0"/> and <paramref name="col1"/>,
-    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when <see cref="HasSimdBatchKernel"/> is <see langword="true"/>.
+    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when available or lazily compiled.
     /// </summary>
     /// <param name="col0">First input column span.</param>
     /// <param name="col1">Second input column span.</param>
@@ -1086,13 +1396,14 @@ public sealed unsafe class ExecutionHandle : IDisposable
         if (count == 0) return;
 
 #if NET8_0_OR_GREATER
-        if (_batchSimdPtr != 0)
+        nint batchPtr = ResolveBatchSimdPointer(count);
+        if (batchPtr != 0)
         {
             fixed (float* p0 = col0)
             fixed (float* p1 = col1)
             fixed (float* pDst = destination)
             {
-                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)_batchSimdPtr)(
+                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)batchPtr)(
                     (byte*)p0, (byte*)p1, null, null, (byte*)pDst, count);
             }
             return;
@@ -1104,7 +1415,7 @@ public sealed unsafe class ExecutionHandle : IDisposable
 
     /// <summary>
     /// Evaluates a ternary <see cref="IrType.F32"/> function across <paramref name="destination"/> elements of <paramref name="col0"/>..<paramref name="col2"/>,
-    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when <see cref="HasSimdBatchKernel"/> is <see langword="true"/>.
+    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when available or lazily compiled.
     /// </summary>
     /// <param name="col0">First input column span.</param>
     /// <param name="col1">Second input column span.</param>
@@ -1121,14 +1432,15 @@ public sealed unsafe class ExecutionHandle : IDisposable
         if (count == 0) return;
 
 #if NET8_0_OR_GREATER
-        if (_batchSimdPtr != 0)
+        nint batchPtr = ResolveBatchSimdPointer(count);
+        if (batchPtr != 0)
         {
             fixed (float* p0 = col0)
             fixed (float* p1 = col1)
             fixed (float* p2 = col2)
             fixed (float* pDst = destination)
             {
-                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)_batchSimdPtr)(
+                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)batchPtr)(
                     (byte*)p0, (byte*)p1, (byte*)p2, null, (byte*)pDst, count);
             }
             return;
@@ -1140,7 +1452,7 @@ public sealed unsafe class ExecutionHandle : IDisposable
 
     /// <summary>
     /// Evaluates a four-parameter <see cref="IrType.F32"/> function across <paramref name="destination"/> elements of <paramref name="col0"/>..<paramref name="col3"/>,
-    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when <see cref="HasSimdBatchKernel"/> is <see langword="true"/>.
+    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when available or lazily compiled.
     /// </summary>
     /// <param name="col0">First input column span.</param>
     /// <param name="col1">Second input column span.</param>
@@ -1159,7 +1471,8 @@ public sealed unsafe class ExecutionHandle : IDisposable
         if (count == 0) return;
 
 #if NET8_0_OR_GREATER
-        if (_batchSimdPtr != 0)
+        nint batchPtr = ResolveBatchSimdPointer(count);
+        if (batchPtr != 0)
         {
             fixed (float* p0 = col0)
             fixed (float* p1 = col1)
@@ -1167,7 +1480,7 @@ public sealed unsafe class ExecutionHandle : IDisposable
             fixed (float* p3 = col3)
             fixed (float* pDst = destination)
             {
-                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)_batchSimdPtr)(
+                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)batchPtr)(
                     (byte*)p0, (byte*)p1, (byte*)p2, (byte*)p3, (byte*)pDst, count);
             }
             return;
@@ -1188,6 +1501,9 @@ public sealed unsafe class ExecutionHandle : IDisposable
         _directPtr = 0;
         _fnPtr = 0;
         _batchSimdPtr = 0;
+#if NET8_0_OR_GREATER
+        _tiering = null;
+#endif
         _module.ReleaseExecution();
         GC.SuppressFinalize(this);
     }
@@ -1203,6 +1519,9 @@ public sealed unsafe class ExecutionHandle : IDisposable
             _directPtr = 0;
             _fnPtr = 0;
             _batchSimdPtr = 0;
+#if NET8_0_OR_GREATER
+            _tiering = null;
+#endif
             _module.ReleaseExecution();
         }
     }

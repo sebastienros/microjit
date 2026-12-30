@@ -106,6 +106,7 @@ See `samples/MicroJit.NativeAotSmoke` in the repository for a full `PublishAot=t
 - Build trees with C# operators & `CompileDelegate()` in [Expression Trees API](expressions.md)
 - Explore structured branches, loops, and jump tables in [Control Flow](control-flow.md)
 - Learn how the pipeline works in [Architecture](architecture.md)
+- Tune compile speed, runtime throughput, code size, and adaptive tiering in [Optimization Levels & Tiered Compilation](optimization-levels.md)
 - Understand MicroJit's safety model in [Memory Safety & Lifetimes](memory-safety.md)
 - Follow a real frontend walkthrough in [Writing a Frontend (Lowering)](writing-a-frontend.md)
 - Browse the complete [.NET API Reference](/microjit/api/)

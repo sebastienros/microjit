@@ -13,6 +13,7 @@
         - /microjit/guide/memory-safety/
     - label: Performance & Capabilities
       items:
+        - /microjit/guide/optimization-levels/
         - /microjit/guide/buffers-and-windows/
         - /microjit/guide/simd-scanning/
         - /microjit/guide/host-helpers-and-sandboxing/

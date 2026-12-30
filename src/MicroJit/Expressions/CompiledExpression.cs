@@ -61,10 +61,32 @@ public class CompiledExpression : IDisposable
     public bool UsesDirectF64Abi => _function.UsesDirectF64Abi;
 
     /// <summary>
-    /// Gets a value indicating whether this expression compiled a native SIMD batch kernel (AVX2/SSE2 on x64, NEON on ARM64)
-    /// accelerating <c>InvokeBatch</c> calls.
+    /// Gets a value indicating whether this expression currently has a compiled native SIMD batch kernel
+    /// (AVX2/SSE2 on x64, NEON on ARM64) accelerating <c>InvokeBatch</c> calls.
+    /// When <see cref="OptimizationOptions.BatchSimd"/> is <see cref="BatchSimdMode.Lazy"/>, this becomes
+    /// <see langword="true"/> on the first <c>InvokeBatch</c> invocation.
     /// </summary>
     public bool HasSimdBatchKernel => _function.HasSimdBatchKernel;
+
+    /// <summary>
+    /// Gets a value indicating whether this expression has a compiled native SIMD batch kernel or is eligible
+    /// to lazily compile one on the first <c>InvokeBatch</c> invocation.
+    /// </summary>
+    public bool CanCompileSimdBatchKernel => _function.CanCompileSimdBatchKernel;
+
+    /// <summary>
+    /// Gets the current <see cref="OptimizationLevel"/> of the compiled expression.
+    /// </summary>
+    public OptimizationLevel CurrentOptimizationLevel => _function.CurrentOptimizationLevel;
+
+    /// <summary>
+    /// Asynchronously waits for all currently queued or in-progress background tiered-compilation promotions
+    /// on the underlying module to complete.
+    /// </summary>
+    /// <param name="cancellationToken">Optional cancellation token aborting the wait.</param>
+    /// <returns>A task that completes when all pending background tier-ups have finished.</returns>
+    public Task WaitForPendingTierUpsAsync(CancellationToken cancellationToken = default)
+        => _module.WaitForPendingTierUpsAsync(cancellationToken);
 
     internal CompiledExpression(
         CompiledModule module,

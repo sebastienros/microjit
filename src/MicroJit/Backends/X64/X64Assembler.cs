@@ -446,9 +446,23 @@ internal sealed class X64Assembler
         EmitModRmMem((int)dst, baseReg, disp);
     }
 
+    public void Lea32(X64Reg dst, X64Reg baseReg, int disp)
+    {
+        EmitRex(false, (int)dst, 0, (int)baseReg);
+        Emit8(0x8D);
+        EmitModRmMem((int)dst, baseReg, disp);
+    }
+
     public void LeaSib(X64Reg dst, X64Reg baseReg, X64Reg indexReg, int scaleShift = 0, int disp = 0)
     {
         EmitRex(true, (int)dst, (int)indexReg, (int)baseReg);
+        Emit8(0x8D);
+        EmitModRmSib((int)dst, baseReg, indexReg, scaleShift, disp);
+    }
+
+    public void Lea32Sib(X64Reg dst, X64Reg baseReg, X64Reg indexReg, int scaleShift = 0, int disp = 0)
+    {
+        EmitRex(false, (int)dst, (int)indexReg, (int)baseReg);
         Emit8(0x8D);
         EmitModRmSib((int)dst, baseReg, indexReg, scaleShift, disp);
     }
@@ -668,8 +682,29 @@ internal sealed class X64Assembler
 
     // --- Branches & Calls ---
 
+    public bool EnableShortBranches { get; set; }
+
     public void Jmp(int labelId)
     {
+        if (EnableShortBranches)
+        {
+            var entry = _labels[labelId];
+            if (entry.Offset >= 0)
+            {
+                int rel8 = entry.Offset - (_pos + 2);
+                if (rel8 >= sbyte.MinValue && rel8 <= sbyte.MaxValue)
+                {
+                    if (!entry.Referenced)
+                    {
+                        entry.Referenced = true;
+                        _labels[labelId] = entry;
+                    }
+                    Emit8(0xEB);
+                    Emit8((byte)(sbyte)rel8);
+                    return;
+                }
+            }
+        }
         Emit8(0xE9);
         int patchOff = _pos;
         Emit32(0);
@@ -678,6 +713,25 @@ internal sealed class X64Assembler
 
     public void Jcc(X64Cond cond, int labelId)
     {
+        if (EnableShortBranches)
+        {
+            var entry = _labels[labelId];
+            if (entry.Offset >= 0)
+            {
+                int rel8 = entry.Offset - (_pos + 2);
+                if (rel8 >= sbyte.MinValue && rel8 <= sbyte.MaxValue)
+                {
+                    if (!entry.Referenced)
+                    {
+                        entry.Referenced = true;
+                        _labels[labelId] = entry;
+                    }
+                    Emit8((byte)(0x70 + (byte)cond));
+                    Emit8((byte)(sbyte)rel8);
+                    return;
+                }
+            }
+        }
         Emit8(0x0F);
         Emit8((byte)(0x80 + (byte)cond));
         int patchOff = _pos;
@@ -698,6 +752,13 @@ internal sealed class X64Assembler
         EmitRex(false, 0, 0, (int)reg);
         Emit8(0xFF);
         EmitModRmReg(4, (int)reg);
+    }
+
+    public void JmpMem(X64Reg baseReg, int disp)
+    {
+        EmitRex(false, 0, 0, (int)baseReg);
+        Emit8(0xFF);
+        EmitModRmMem(4, baseReg, disp);
     }
 
     public void CallReg(X64Reg reg)

@@ -122,8 +122,11 @@ public static class JitMetrics
     /// <summary>Instrument name for cumulative OS executable bytes unmapped (<c>ObservableCounter&lt;long&gt;</c>).</summary>
     public const string ExecutableTotalUnmappedBytesInstrument = "microjit.memory.executable.total_unmapped_bytes";
 
-    /// <summary>Instrument name for module compilation latency in milliseconds (<c>Histogram&lt;double&gt;</c>, tagged with <c>microjit.backend</c>).</summary>
+    /// <summary>Instrument name for module compilation latency in milliseconds (<c>Histogram&lt;double&gt;</c>, tagged with <c>microjit.backend</c> and <c>microjit.opt_level</c>).</summary>
     public const string CompileDurationInstrument = "microjit.compile.duration";
+
+    /// <summary>Instrument name for cumulative tiered compilation function promotions (<c>Counter&lt;long&gt;</c>, tagged with <c>microjit.from_level</c> and <c>microjit.to_level</c>).</summary>
+    public const string TierPromotionsInstrument = "microjit.tiering.promotions";
 
 #if NET8_0_OR_GREATER
     private static readonly Meter s_meter = CreateMeter();
@@ -199,6 +202,11 @@ public static class JitMetrics
         unit: "ms",
         description: "Duration of MicroJit module verification and compilation in milliseconds.");
 
+    private static readonly Counter<long> s_tierPromotions = s_meter.CreateCounter<long>(
+        TierPromotionsInstrument,
+        unit: "{promotion}",
+        description: "Cumulative count of tiered compilation function promotions.");
+
     private static Meter CreateMeter()
     {
         var version = typeof(JitMetrics).Assembly.GetName().Version?.ToString(3);
@@ -234,16 +242,29 @@ public static class JitMetrics
         _ = s_totalExecBytesMapped;
         _ = s_totalExecBytesUnmapped;
         _ = s_compileDuration;
+        _ = s_tierPromotions;
         s_initialized = true;
     }
 
     internal static bool IsCompileDurationEnabled => s_compileDuration.Enabled;
 
-    internal static void RecordCompileDuration(double elapsedMilliseconds, bool isNative)
+    internal static void RecordCompileDuration(double elapsedMilliseconds, bool isNative, string optLevelTag = "o1")
     {
         s_compileDuration.Record(
             elapsedMilliseconds,
-            new KeyValuePair<string, object?>("microjit.backend", isNative ? "native" : "interpreter"));
+            new KeyValuePair<string, object?>("microjit.backend", isNative ? "native" : "interpreter"),
+            new KeyValuePair<string, object?>("microjit.opt_level", optLevelTag));
+    }
+
+    internal static void RecordTierPromotion(string fromLevelTag, string toLevelTag)
+    {
+        if (s_tierPromotions.Enabled)
+        {
+            s_tierPromotions.Add(
+                1,
+                new KeyValuePair<string, object?>("microjit.from_level", fromLevelTag),
+                new KeyValuePair<string, object?>("microjit.to_level", toLevelTag));
+        }
     }
 #else
     /// <summary>
@@ -254,7 +275,9 @@ public static class JitMetrics
 
     internal static bool IsCompileDurationEnabled => false;
 
-    internal static void RecordCompileDuration(double elapsedMilliseconds, bool isNative) { }
+    internal static void RecordCompileDuration(double elapsedMilliseconds, bool isNative, string optLevelTag = "o1") { }
+
+    internal static void RecordTierPromotion(string fromLevelTag, string toLevelTag) { }
 #endif
 
     /// <summary>
@@ -323,6 +346,23 @@ internal static class JitMemoryTracker
         Interlocked.Decrement(ref s_activeStandaloneBlocks);
         Interlocked.Add(ref s_mappedExecutableBytes, -mappedBytes);
         Interlocked.Add(ref s_totalExecutableBytesUnmapped, mappedBytes);
+    }
+
+    public static void OnCodeBlockAdded(int machineCodeBytes)
+    {
+        if (machineCodeBytes > 0)
+        {
+            Interlocked.Add(ref s_liveMachineCodeBytes, machineCodeBytes);
+            Interlocked.Add(ref s_totalMachineCodeBytesEmitted, machineCodeBytes);
+        }
+    }
+
+    public static void OnCodeBlockFreed(int machineCodeBytes)
+    {
+        if (machineCodeBytes > 0)
+        {
+            Interlocked.Add(ref s_liveMachineCodeBytes, -machineCodeBytes);
+        }
     }
 
     public static void OnModuleCreated(int machineCodeBytes, long unmanagedDataBytes)

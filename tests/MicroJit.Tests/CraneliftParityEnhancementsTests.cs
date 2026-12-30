@@ -589,9 +589,10 @@ public sealed class CraneliftParityEnhancementsTests
 
         var ir = mb.Build();
 
-        // Verify ARM64 & Win64 emit BatchSimdOffsets for functions 0 and 1, and -1 for function 2
-        var armImg = Arm64BaselineCompiler.CompileModule(ir);
-        var winImg = X64BaselineCompiler.CompileModule(ir, forceWindowsAbi: true);
+        // Verify ARM64 & Win64 emit BatchSimdOffsets eagerly at O3 for functions 0 and 1, and -1 for function 2
+        var eagerConfig = new NativeCodegenConfig { Optimization = OptimizationOptions.O3 };
+        var armImg = Arm64BaselineCompiler.CompileModule(ir, config: eagerConfig);
+        var winImg = X64BaselineCompiler.CompileModule(ir, forceWindowsAbi: true, config: eagerConfig);
         Assert.NotNull(armImg.BatchSimdOffsets);
         Assert.True(armImg.BatchSimdOffsets![0] >= 0 && armImg.BatchSimdOffsets[1] >= 0 && armImg.BatchSimdOffsets[2] < 0);
         Assert.NotNull(winImg.BatchSimdOffsets);
@@ -602,8 +603,12 @@ public sealed class CraneliftParityEnhancementsTests
 
         if (JitCompiler.IsNativeJitSupported)
         {
-            Assert.True(nativeMod.GetFunction("simd_f64_4col").HasSimdBatchKernel);
-            Assert.True(nativeMod.GetFunction("simd_f32_2col").HasSimdBatchKernel);
+            // Default O1 compiles SIMD batch kernels lazily on first InvokeBatch
+            Assert.True(nativeMod.GetFunction("simd_f64_4col").CanCompileSimdBatchKernel);
+            Assert.True(nativeMod.GetFunction("simd_f32_2col").CanCompileSimdBatchKernel);
+            Assert.False(nativeMod.GetFunction("non_simd_sin").CanCompileSimdBatchKernel);
+            Assert.False(nativeMod.GetFunction("simd_f64_4col").HasSimdBatchKernel);
+            Assert.False(nativeMod.GetFunction("simd_f32_2col").HasSimdBatchKernel);
             Assert.False(nativeMod.GetFunction("non_simd_sin").HasSimdBatchKernel);
         }
 
@@ -628,14 +633,14 @@ public sealed class CraneliftParityEnhancementsTests
         {
             if (Sse41.IsSupported && Fma.IsSupported)
             {
-                var sse2SimdImg = X64BaselineCompiler.CompileModule(ir, forceAvx2: false);
-                sse2SimdMod = CompiledModule.CreateNative(ir, null, sse2SimdImg, retainIr: true, moduleState: null);
+                var sse2SimdImg = X64BaselineCompiler.CompileModule(ir, forceAvx2: false, config: eagerConfig);
+                sse2SimdMod = CompiledModule.CreateNative(ir, null, sse2SimdImg, retainIr: true, moduleState: null, optimization: OptimizationOptions.O3);
                 Assert.True(sse2SimdMod.GetFunction("simd_f64_4col").HasSimdBatchKernel);
                 Assert.True(sse2SimdMod.GetFunction("simd_f32_2col").HasSimdBatchKernel);
             }
 
-            var sse2ScalarImg = X64BaselineCompiler.CompileModule(ir, forceAvx2: false, forceFma: false, forceSse41: false);
-            sse2ScalarMod = CompiledModule.CreateNative(ir, null, sse2ScalarImg, retainIr: true, moduleState: null);
+            var sse2ScalarImg = X64BaselineCompiler.CompileModule(ir, forceAvx2: false, forceFma: false, forceSse41: false, config: eagerConfig);
+            sse2ScalarMod = CompiledModule.CreateNative(ir, null, sse2ScalarImg, retainIr: true, moduleState: null, optimization: OptimizationOptions.O3);
             Assert.False(sse2ScalarMod.GetFunction("simd_f64_4col").HasSimdBatchKernel);
         }
 
@@ -682,6 +687,14 @@ public sealed class CraneliftParityEnhancementsTests
                     sse2ScalarMod.GetFunction("simd_f32_2col").InvokeBatch(s0.AsSpan(0, len), s1.AsSpan(0, len), sc32);
                     AssertFloatSlicesBitEqual(exp32, sc32);
                 }
+            }
+
+            if (JitCompiler.IsNativeJitSupported)
+            {
+                // Lazy SIMD kernels must now be compiled after InvokeBatch
+                Assert.True(nativeMod.GetFunction("simd_f64_4col").HasSimdBatchKernel);
+                Assert.True(nativeMod.GetFunction("simd_f32_2col").HasSimdBatchKernel);
+                Assert.False(nativeMod.GetFunction("non_simd_sin").HasSimdBatchKernel);
             }
 
             // Fallback batch execution on non-SIMD SinF64
@@ -917,7 +930,7 @@ public sealed class CraneliftParityEnhancementsTests
         fCaller.Return(fCaller.CallLocalF64(new FuncId(0), fCaller.ArgF64(0).AsValue(), fCaller.ConstF64(2.0).AsValue()));
         var ir = mb.Build();
 
-        var img = X64BaselineCompiler.CompileModule(ir);
+        var img = X64BaselineCompiler.CompileModule(ir, config: new NativeCodegenConfig { Optimization = OptimizationOptions.O3 });
         string tempMap = Path.Combine(Path.GetTempPath(), $"microjit_perf_test_{Guid.NewGuid():N}.map");
         try
         {
@@ -972,7 +985,8 @@ public sealed class CraneliftParityEnhancementsTests
             {
                 Assert.True(compiled.UsesDirectAbi);
                 Assert.False(compiled.UsesDirectF64Abi);
-                Assert.True(compiled.HasSimdBatchKernel);
+                Assert.True(compiled.CanCompileSimdBatchKernel);
+                Assert.False(compiled.HasSimdBatchKernel);
             }
 
             Assert.Equal(MathF.FusedMultiplyAdd(4f, 2f, 0.5f), compiled.Delegate(4f, 2f, 0.5f));
@@ -983,6 +997,8 @@ public sealed class CraneliftParityEnhancementsTests
             float[] c2 = [0.5f, 9f, -2f, 16f, 1f, 4f, 0.25f, 25f, 1f];
             float[] dst = new float[c0.Length];
             compiled.InvokeBatch(c0, c1, c2, dst);
+            if (JitCompiler.IsNativeJitSupported)
+                Assert.True(compiled.HasSimdBatchKernel);
             for (int i = 0; i < c0.Length; i++)
                 Assert.Equal(compiled.Delegate(c0[i], c1[i], c2[i]), dst[i]);
         }

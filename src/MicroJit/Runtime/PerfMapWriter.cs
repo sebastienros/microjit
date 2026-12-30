@@ -45,6 +45,24 @@ internal static class PerfMapWriter
         }
     }
 
+    public static void TryEmitSymbol(nint startAddress, int codeLength, string symbolName)
+    {
+        if (codeLength <= 0)
+            return;
+        try
+        {
+            string entry = $"{((ulong)startAddress):x} {((uint)codeLength):x} microjit::{SanitizeSymbolName(symbolName)}\n";
+            string path = $"/tmp/perf-{Environment.ProcessId}.map";
+            WriteRawToPath(path, entry);
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
+    }
+
     internal static void WriteToPath(string path, nint baseAddress, IrModule module, CompiledNativeImage image)
     {
         string formatted = FormatModuleEntries(baseAddress, module, image);

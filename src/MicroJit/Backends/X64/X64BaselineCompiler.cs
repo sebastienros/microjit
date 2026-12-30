@@ -56,6 +56,38 @@ internal sealed class CompiledNativeImage
     }
 }
 
+internal sealed class CompiledSingleFunctionImage
+{
+    public byte[] Buffer { get; }
+    public int Length { get; }
+    public int StandardOffset { get; }
+    public int DirectOffset { get; }
+    public DirectAbiKind DirectKind { get; }
+    public int BatchSimdOffset { get; }
+    public bool HasHardwareFloorCeil { get; }
+    public bool HasHardwareFma { get; }
+
+    public CompiledSingleFunctionImage(
+        byte[] buffer,
+        int length,
+        int standardOffset,
+        int directOffset,
+        DirectAbiKind directKind,
+        int batchSimdOffset,
+        bool hasHardwareFloorCeil,
+        bool hasHardwareFma)
+    {
+        Buffer = buffer;
+        Length = length;
+        StandardOffset = standardOffset;
+        DirectOffset = directOffset;
+        DirectKind = directKind;
+        BatchSimdOffset = batchSimdOffset;
+        HasHardwareFloorCeil = hasHardwareFloorCeil;
+        HasHardwareFma = hasHardwareFma;
+    }
+}
+
 #if NET8_0_OR_GREATER
 internal static class X64CpuFeatures
 {
@@ -140,10 +172,21 @@ internal static class X64BaselineCompiler
         public ValKind Kind;
         public byte Reg;
         public sbyte Slot;
+        public byte GlobalRegPlusOne; // 0 = none, otherwise global LSRA physical reg + 1
         public bool MustHome;
         public int StackDisp;
         public int RemainingUses;
         public long ConstVal;
+    }
+
+    private struct LiveInterval
+    {
+        public int ValId;
+        public int Start;
+        public int End;
+        public long Weight;
+        public bool CrossesCall;
+        public sbyte AssignedReg;
     }
 
     private struct BufLenInfo
@@ -238,11 +281,12 @@ internal static class X64BaselineCompiler
         return true;
     }
 
-    private static void MarkUse(int v, int instrIdx, ValState[] vals, int[] lastUseIndex)
+    private static void MarkUse(int v, int instrIdx, ValState[] vals, int[] lastUseIndex, Span<long> valWeights, long weight)
     {
         if (v < 0) return;
         vals[v].RemainingUses++;
         lastUseIndex[v] = instrIdx;
+        if (!valWeights.IsEmpty) valWeights[v] += weight;
     }
 
     private static void ReleaseGprTracking(
@@ -260,6 +304,41 @@ internal static class X64BaselineCompiler
         }
     }
 
+    private static void ResolveX64Features(
+        bool? forceWindowsAbi,
+        bool? forceSse41,
+        bool? forceLzcnt,
+        bool? forceBmi1,
+        bool? forcePopcnt,
+        bool? forceFma,
+        bool? forceAvx2,
+        out bool isWindows,
+        out bool hasSse41,
+        out bool hasLzcnt,
+        out bool hasTzcnt,
+        out bool hasPopcnt,
+        out bool hasFma,
+        out bool hasAvx2)
+    {
+#if NET8_0_OR_GREATER
+        isWindows = forceWindowsAbi ?? OperatingSystem.IsWindows();
+        hasSse41 = forceSse41 ?? X64CpuFeatures.HasSse41;
+        hasLzcnt = forceLzcnt ?? X64CpuFeatures.HasLzcnt;
+        hasTzcnt = forceBmi1 ?? X64CpuFeatures.HasBmi1;
+        hasPopcnt = forcePopcnt ?? X64CpuFeatures.HasPopcnt;
+        hasFma = forceFma ?? X64CpuFeatures.HasFma;
+        hasAvx2 = forceAvx2 ?? X64CpuFeatures.HasAvx2;
+#else
+        isWindows = forceWindowsAbi ?? RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+        hasSse41 = forceSse41 ?? false;
+        hasLzcnt = forceLzcnt ?? false;
+        hasTzcnt = forceBmi1 ?? false;
+        hasPopcnt = forcePopcnt ?? false;
+        hasFma = forceFma ?? false;
+        hasAvx2 = forceAvx2 ?? false;
+#endif
+    }
+
     public static CompiledNativeImage CompileModule(
         IrModule module,
         bool? forceWindowsAbi = null,
@@ -269,25 +348,13 @@ internal static class X64BaselineCompiler
         bool? forceBmi1 = null,
         bool? forcePopcnt = null,
         bool? forceFma = null,
-        bool? forceAvx2 = null)
+        bool? forceAvx2 = null,
+        NativeCodegenConfig config = default)
     {
-#if NET8_0_OR_GREATER
-        bool isWindows = forceWindowsAbi ?? OperatingSystem.IsWindows();
-        bool hasSse41 = forceSse41 ?? X64CpuFeatures.HasSse41;
-        bool hasLzcnt = forceLzcnt ?? X64CpuFeatures.HasLzcnt;
-        bool hasTzcnt = forceBmi1 ?? X64CpuFeatures.HasBmi1;
-        bool hasPopcnt = forcePopcnt ?? X64CpuFeatures.HasPopcnt;
-        bool hasFma = forceFma ?? X64CpuFeatures.HasFma;
-        bool hasAvx2 = forceAvx2 ?? X64CpuFeatures.HasAvx2;
-#else
-        bool isWindows = forceWindowsAbi ?? RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
-        bool hasSse41 = forceSse41 ?? false;
-        bool hasLzcnt = forceLzcnt ?? false;
-        bool hasTzcnt = forceBmi1 ?? false;
-        bool hasPopcnt = forcePopcnt ?? false;
-        bool hasFma = forceFma ?? false;
-        bool hasAvx2 = forceAvx2 ?? false;
-#endif
+        ResolveX64Features(
+            forceWindowsAbi, forceSse41, forceLzcnt, forceBmi1, forcePopcnt, forceFma, forceAvx2,
+            out bool isWindows, out bool hasSse41, out bool hasLzcnt, out bool hasTzcnt,
+            out bool hasPopcnt, out bool hasFma, out bool hasAvx2);
 
         int fnCount = module.Functions.Length;
         int totalInstrs = 0;
@@ -296,6 +363,7 @@ internal static class X64BaselineCompiler
 
         var asm = new X64Assembler(Math.Max(256, totalInstrs * 8));
         var funcOffsets = new int[fnCount];
+        Array.Fill(funcOffsets, -1);
         int[]? directF64Offsets = null;
         DirectAbiKind[]? directAbiKinds = null;
         int[]? batchSimdOffsets = null;
@@ -307,10 +375,23 @@ internal static class X64BaselineCompiler
 
         for (int i = 0; i < fnCount; i++)
         {
-            var fn = module.Functions[i];
-            bool isCallLocalTarget = callLocalTargets is not null && callLocalTargets[i];
+            if (config.ShouldSkipFunction(i))
+                continue;
 
-            var directKind = DirectF64AbiAnalyzer.Analyze(fn, hasHardwareFloorCeil: hasSse41, out bool hasLibmCalls, hasHardwareFma: hasFma);
+            var fn = module.Functions[i];
+            var fnOpt = config.GetFunctionOptimization(i);
+            nint tierCounter = config.GetTierCounterAddress(i);
+            bool isCallLocalTarget = callLocalTargets is not null && callLocalTargets[i];
+            int fnAlign = fnOpt.AlignFunctions ? 16 : 1;
+            asm.EnableShortBranches = fnOpt.EnableShortBranches;
+
+            // At Oz (ShareTrapStubs) suppress duplicate Standard+Direct bodies when the function is also a CallLocal target.
+            bool allowDirect = fnOpt.EnableDirectAbi && !(fnOpt.ShareTrapStubs && isCallLocalTarget);
+            bool hasLibmCalls = false;
+            var directKind = allowDirect
+                ? DirectF64AbiAnalyzer.Analyze(fn, hasHardwareFloorCeil: hasSse41, out hasLibmCalls, hasHardwareFma: hasFma)
+                : DirectAbiKind.None;
+
             if (directKind != DirectAbiKind.None)
             {
                 if (directF64Offsets is null)
@@ -323,44 +404,260 @@ internal static class X64BaselineCompiler
                 // Only emit a standard (NativeExecContext*, long...) body if another function in the module calls/tail-calls it.
                 if (isCallLocalTarget)
                 {
-                    asm.Align(16);
+                    if (fnAlign > 1) asm.Align(fnAlign);
                     funcOffsets[i] = asm.Position;
                     asm.BindLabel(funcEntryLabels[i]);
-                    CompileFunction(asm, module, fn, funcEntryLabels, isWindows, hasSse41, hasLzcnt, hasTzcnt, hasPopcnt, hasFma, unmanagedHelpers, isCallLocalTarget: true);
-                }
-                else
-                {
-                    funcOffsets[i] = -1;
+                    CompileFunction(
+                        asm, module, fn, funcEntryLabels, isWindows, hasSse41, hasLzcnt, hasTzcnt, hasPopcnt, hasFma,
+                        unmanagedHelpers, isCallLocalTarget: true, fnOpt, config.IndirectCrossFunctionCalls, tierCounter);
                 }
 
-                asm.Align(16);
+                if (fnAlign > 1) asm.Align(fnAlign);
                 directF64Offsets[i] = asm.Position;
                 directAbiKinds![i] = directKind;
-                X64DirectF64Compiler.CompileFunction(asm, fn, directKind, isWindows, hasSse41, hasLzcnt, hasTzcnt, hasPopcnt, hasFma, hasLibmCalls);
-
-                if (BatchSimdAnalyzer.CanVectorize(fn, hasHardwareFloorCeil: hasSse41, hasHardwareFma: hasFma, out var batchElemType))
-                {
-                    if (batchSimdOffsets is null)
-                    {
-                        batchSimdOffsets = new int[fnCount];
-                        Array.Fill(batchSimdOffsets, -1);
-                    }
-                    asm.Align(16);
-                    batchSimdOffsets[i] = asm.Position;
-                    X64BatchSimdCompiler.CompileFunction(asm, fn, batchElemType, isWindows, useAvx2: hasAvx2);
-                }
+                X64DirectF64Compiler.CompileFunction(
+                    asm, fn, directKind, isWindows, hasSse41, hasLzcnt, hasTzcnt, hasPopcnt, hasFma, hasLibmCalls,
+                    fnOpt, tierCounter);
             }
             else
             {
-                asm.Align(16);
+                if (fnAlign > 1) asm.Align(fnAlign);
                 funcOffsets[i] = asm.Position;
                 asm.BindLabel(funcEntryLabels[i]);
-                CompileFunction(asm, module, fn, funcEntryLabels, isWindows, hasSse41, hasLzcnt, hasTzcnt, hasPopcnt, hasFma, unmanagedHelpers, isCallLocalTarget);
+                CompileFunction(
+                    asm, module, fn, funcEntryLabels, isWindows, hasSse41, hasLzcnt, hasTzcnt, hasPopcnt, hasFma,
+                    unmanagedHelpers, isCallLocalTarget, fnOpt, config.IndirectCrossFunctionCalls, tierCounter);
+            }
+
+            if (fnOpt.BatchSimd == BatchSimdMode.Eager
+                && BatchSimdAnalyzer.CanVectorize(fn, hasHardwareFloorCeil: hasSse41, hasHardwareFma: hasFma, out var batchElemType))
+            {
+                if (batchSimdOffsets is null)
+                {
+                    batchSimdOffsets = new int[fnCount];
+                    Array.Fill(batchSimdOffsets, -1);
+                }
+                if (fnAlign > 1) asm.Align(fnAlign);
+                batchSimdOffsets[i] = asm.Position;
+                X64BatchSimdCompiler.CompileFunction(asm, fn, batchElemType, isWindows, useAvx2: hasAvx2);
             }
         }
 
         asm.PatchAllLabels();
         return new CompiledNativeImage(asm.Buffer, asm.Position, funcOffsets, directF64Offsets, directAbiKinds, batchSimdOffsets, hasSse41, hasFma);
+    }
+
+    public static CompiledSingleFunctionImage CompileSingleFunction(
+        IrModule module,
+        int funcIndex,
+        OptimizationOptions opt,
+        bool isCallLocalTarget,
+        nint[]? unmanagedHelpers = null,
+        bool indirectCrossFunctionCalls = true,
+        nint tierCounterAddress = 0,
+        bool? forceWindowsAbi = null,
+        bool? forceSse41 = null,
+        bool? forceLzcnt = null,
+        bool? forceBmi1 = null,
+        bool? forcePopcnt = null,
+        bool? forceFma = null,
+        bool? forceAvx2 = null)
+    {
+        ResolveX64Features(
+            forceWindowsAbi, forceSse41, forceLzcnt, forceBmi1, forcePopcnt, forceFma, forceAvx2,
+            out bool isWindows, out bool hasSse41, out bool hasLzcnt, out bool hasTzcnt,
+            out bool hasPopcnt, out bool hasFma, out bool hasAvx2);
+
+        var fn = module.Functions[funcIndex];
+        var asm = new X64Assembler(Math.Max(256, fn.Instructions.Length * 8));
+        asm.EnableShortBranches = opt.EnableShortBranches;
+
+        var funcEntryLabels = new int[module.Functions.Length];
+        Array.Fill(funcEntryLabels, -1);
+        funcEntryLabels[funcIndex] = asm.CreateLabel();
+
+        int fnAlign = opt.AlignFunctions ? 16 : 1;
+        int stdOffset = -1;
+        int directOffset = -1;
+        int batchSimdOffset = -1;
+
+        bool allowDirect = opt.EnableDirectAbi && !(opt.ShareTrapStubs && isCallLocalTarget);
+        bool hasLibmCalls = false;
+        var directKind = allowDirect
+            ? DirectF64AbiAnalyzer.Analyze(fn, hasHardwareFloorCeil: hasSse41, out hasLibmCalls, hasHardwareFma: hasFma)
+            : DirectAbiKind.None;
+
+        if (directKind != DirectAbiKind.None)
+        {
+            if (isCallLocalTarget)
+            {
+                stdOffset = asm.Position;
+                asm.BindLabel(funcEntryLabels[funcIndex]);
+                CompileFunction(
+                    asm, module, fn, funcEntryLabels, isWindows, hasSse41, hasLzcnt, hasTzcnt, hasPopcnt, hasFma,
+                    unmanagedHelpers, isCallLocalTarget: true, opt, indirectCrossFunctionCalls, tierCounterAddress);
+            }
+
+            if (fnAlign > 1 && asm.Position > 0) asm.Align(fnAlign);
+            directOffset = asm.Position;
+            X64DirectF64Compiler.CompileFunction(
+                asm, fn, directKind, isWindows, hasSse41, hasLzcnt, hasTzcnt, hasPopcnt, hasFma, hasLibmCalls,
+                opt, tierCounterAddress);
+        }
+        else
+        {
+            stdOffset = asm.Position;
+            asm.BindLabel(funcEntryLabels[funcIndex]);
+            CompileFunction(
+                asm, module, fn, funcEntryLabels, isWindows, hasSse41, hasLzcnt, hasTzcnt, hasPopcnt, hasFma,
+                unmanagedHelpers, isCallLocalTarget, opt, indirectCrossFunctionCalls, tierCounterAddress);
+        }
+
+        if (opt.BatchSimd == BatchSimdMode.Eager
+            && BatchSimdAnalyzer.CanVectorize(fn, hasHardwareFloorCeil: hasSse41, hasHardwareFma: hasFma, out var batchElemType))
+        {
+            if (fnAlign > 1 && asm.Position > 0) asm.Align(fnAlign);
+            batchSimdOffset = asm.Position;
+            X64BatchSimdCompiler.CompileFunction(asm, fn, batchElemType, isWindows, useAvx2: hasAvx2);
+        }
+
+        asm.PatchAllLabels();
+        return new CompiledSingleFunctionImage(asm.Buffer, asm.Position, stdOffset, directOffset, directKind, batchSimdOffset, hasSse41, hasFma);
+    }
+
+    public static (byte[] Buffer, int Length) CompileBatchSimdOnly(
+        IrFunction fn,
+        IrType elemType,
+        bool? forceWindowsAbi = null,
+        bool? forceAvx2 = null)
+    {
+#if NET8_0_OR_GREATER
+        bool isWindows = forceWindowsAbi ?? OperatingSystem.IsWindows();
+        bool hasAvx2 = forceAvx2 ?? X64CpuFeatures.HasAvx2;
+#else
+        bool isWindows = forceWindowsAbi ?? RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+        bool hasAvx2 = forceAvx2 ?? false;
+#endif
+        var asm = new X64Assembler(Math.Max(256, fn.Instructions.Length * 12));
+        X64BatchSimdCompiler.CompileFunction(asm, fn, elemType, isWindows, useAvx2: hasAvx2);
+        asm.PatchAllLabels();
+        return (asm.Buffer, asm.Position);
+    }
+
+    private static void RunLinearScan(
+        Span<LiveInterval> intervals,
+        ReadOnlySpan<byte> volatilePool,
+        ReadOnlySpan<byte> calleeSavedPool,
+        long minCalleeSaveWeight,
+        ValState[] vals,
+        ref uint claimedMask)
+    {
+        if (intervals.Length == 0 || (volatilePool.Length == 0 && calleeSavedPool.Length == 0))
+            return;
+
+        // Insertion sort by Start ascending, tie-break Weight descending (SSA def order is already nearly sorted).
+        for (int a = 1; a < intervals.Length; a++)
+        {
+            var cur = intervals[a];
+            int b = a - 1;
+            while (b >= 0 && (intervals[b].Start > cur.Start || (intervals[b].Start == cur.Start && intervals[b].Weight < cur.Weight)))
+            {
+                intervals[b + 1] = intervals[b];
+                b--;
+            }
+            intervals[b + 1] = cur;
+        }
+
+        uint volatileMask = 0;
+        for (int i = 0; i < volatilePool.Length; i++) volatileMask |= 1u << volatilePool[i];
+        uint calleeMask = 0;
+        for (int i = 0; i < calleeSavedPool.Length; i++) calleeMask |= 1u << calleeSavedPool[i];
+        uint freeMask = volatileMask | calleeMask;
+
+        Span<int> active = stackalloc int[32];
+        int activeCount = 0;
+
+        for (int idx = 0; idx < intervals.Length; idx++)
+        {
+            ref var cur = ref intervals[idx];
+            cur.AssignedReg = -1;
+
+            // Expire active intervals strictly before cur.Start to avoid any def/use interference at cur.Start.
+            int write = 0;
+            for (int a = 0; a < activeCount; a++)
+            {
+                int actIdx = active[a];
+                if (intervals[actIdx].End < cur.Start)
+                    freeMask |= 1u << intervals[actIdx].AssignedReg;
+                else
+                    active[write++] = actIdx;
+            }
+            activeCount = write;
+
+            int chosenReg = -1;
+            if (!cur.CrossesCall && (freeMask & volatileMask) != 0)
+            {
+                for (int r = 0; r < volatilePool.Length; r++)
+                {
+                    byte reg = volatilePool[r];
+                    if ((freeMask & (1u << reg)) != 0) { chosenReg = reg; break; }
+                }
+            }
+            if (chosenReg < 0 && cur.Weight >= minCalleeSaveWeight && (freeMask & calleeMask) != 0)
+            {
+                for (int r = 0; r < calleeSavedPool.Length; r++)
+                {
+                    byte reg = calleeSavedPool[r];
+                    if ((freeMask & (1u << reg)) != 0) { chosenReg = reg; break; }
+                }
+            }
+
+            if (chosenReg >= 0)
+            {
+                cur.AssignedReg = (sbyte)chosenReg;
+                freeMask &= ~(1u << chosenReg);
+                active[activeCount++] = idx;
+                continue;
+            }
+
+            // Spill/evict the lowest-weight (tie-break furthest-ending) compatible active interval if cur is strictly hotter.
+            int bestPos = -1;
+            long bestWeight = long.MaxValue;
+            int bestEnd = -1;
+            for (int a = 0; a < activeCount; a++)
+            {
+                ref readonly var act = ref intervals[active[a]];
+                uint bit = 1u << act.AssignedReg;
+                if (cur.CrossesCall && (calleeMask & bit) == 0) continue;
+                if (cur.Weight < minCalleeSaveWeight && (calleeMask & bit) != 0) continue;
+                if (act.Weight < bestWeight || (act.Weight == bestWeight && act.End > bestEnd))
+                {
+                    bestWeight = act.Weight;
+                    bestEnd = act.End;
+                    bestPos = a;
+                }
+            }
+
+            if (bestPos >= 0 && (bestWeight < cur.Weight || (bestWeight == cur.Weight && bestEnd > cur.End)))
+            {
+                sbyte stolenReg = intervals[active[bestPos]].AssignedReg;
+                intervals[active[bestPos]].AssignedReg = -1;
+                cur.AssignedReg = stolenReg;
+                active[bestPos] = idx;
+            }
+        }
+
+        for (int k = 0; k < intervals.Length; k++)
+        {
+            sbyte reg = intervals[k].AssignedReg;
+            if (reg >= 0)
+            {
+                int v = intervals[k].ValId;
+                vals[v].GlobalRegPlusOne = (byte)(reg + 1);
+                vals[v].MustHome = false;
+                claimedMask |= 1u << reg;
+            }
+        }
     }
 
     private static void CompileFunction(
@@ -375,20 +672,32 @@ internal static class X64BaselineCompiler
         bool hasPopcnt,
         bool hasFma,
         nint[]? unmanagedHelpers,
-        bool isCallLocalTarget)
+        bool isCallLocalTarget,
+        OptimizationOptions opt,
+        bool indirectCrossFunctionCalls,
+        nint tierCounterAddress)
     {
+        bool isO0 = opt.RegisterAllocation == RegisterAllocationMode.None;
+        bool isLinearScan = opt.RegisterAllocation == RegisterAllocationMode.LinearScan;
+        bool omitFp = opt.OmitFramePointer;
+        bool enablePeepholes = opt.Level is OptimizationLevel.O2 or OptimizationLevel.O3 or OptimizationLevel.Os or OptimizationLevel.Oz;
+        bool alignHotLoops = opt.AlignHotLoops;
+        bool enableMagicDiv = opt.EnableMagicConstantDivision;
+        BoundsCheckMode bceMode = opt.BoundsCheckElimination;
+
         var instrs = fn.Instructions;
         int valCount = fn.ValueTypes.Length;
         var vals = valCount == 0 ? Array.Empty<ValState>() : new ValState[valCount];
         var lastUseIndex = valCount == 0 ? Array.Empty<int>() : new int[valCount];
         if (valCount > 0) Array.Fill(lastUseIndex, -1);
 
-        // --- Pre-scan label positions and backward-edge loop spans for hot local weighting ---
         int localCount = fn.Locals.Length;
-        Span<int> labelPos = fn.LabelCount <= 128 ? stackalloc int[fn.LabelCount] : new int[fn.LabelCount];
-        labelPos.Fill(-1);
-        if (fn.LabelCount > 0)
+        Span<int> labelPos = ((!isO0 || alignHotLoops) && fn.LabelCount > 0)
+            ? (fn.LabelCount <= 128 ? stackalloc int[fn.LabelCount] : new int[fn.LabelCount])
+            : default;
+        if (!labelPos.IsEmpty)
         {
+            labelPos.Fill(-1);
             for (int i = 0; i < instrs.Length; i++)
             {
                 if (instrs[i].Op == IrOp.Label && (uint)instrs[i].Src0 < (uint)fn.LabelCount)
@@ -396,34 +705,60 @@ internal static class X64BaselineCompiler
             }
         }
 
-        Span<int> loopDelta = fn.LabelCount > 0
+        Span<bool> isLoopHeader = (alignHotLoops && fn.LabelCount > 0)
+            ? (fn.LabelCount <= 128 ? stackalloc bool[fn.LabelCount] : new bool[fn.LabelCount])
+            : default;
+        if (!isLoopHeader.IsEmpty) isLoopHeader.Clear();
+
+        List<(int HeaderPos, int BackEdgePos)>? backEdges = null;
+        Span<int> loopDelta = (!isO0 && fn.LabelCount > 0)
             ? (instrs.Length < 256 ? stackalloc int[instrs.Length + 1] : new int[instrs.Length + 1])
             : default;
-        if (!loopDelta.IsEmpty)
+        if (!loopDelta.IsEmpty || !isLoopHeader.IsEmpty)
         {
-            loopDelta.Clear();
+            if (!loopDelta.IsEmpty) loopDelta.Clear();
             for (int i = 0; i < instrs.Length; i++)
             {
                 ref readonly var ins = ref instrs[i];
                 if (ins.Op == IrOp.Jump)
                 {
                     int lp = labelPos[ins.Src0];
-                    if (lp >= 0 && lp <= i) { loopDelta[lp]++; loopDelta[i + 1]--; }
+                    if (lp >= 0 && lp <= i)
+                    {
+                        if (!loopDelta.IsEmpty) { loopDelta[lp]++; loopDelta[i + 1]--; }
+                        if (!isLoopHeader.IsEmpty) isLoopHeader[ins.Src0] = true;
+                        if (isLinearScan) (backEdges ??= new List<(int, int)>(4)).Add((lp, i));
+                    }
                 }
                 else if (ins.Op is IrOp.BranchIfTrue or IrOp.BranchIfFalse)
                 {
                     int lp = labelPos[ins.Src1];
-                    if (lp >= 0 && lp <= i) { loopDelta[lp]++; loopDelta[i + 1]--; }
+                    if (lp >= 0 && lp <= i)
+                    {
+                        if (!loopDelta.IsEmpty) { loopDelta[lp]++; loopDelta[i + 1]--; }
+                        if (!isLoopHeader.IsEmpty) isLoopHeader[ins.Src1] = true;
+                        if (isLinearScan) (backEdges ??= new List<(int, int)>(4)).Add((lp, i));
+                    }
                 }
                 else if (ins.Op == IrOp.Switch)
                 {
                     var tbl = fn.SwitchTables[ins.Aux];
                     int dlp = labelPos[tbl.DefaultLabel];
-                    if (dlp >= 0 && dlp <= i) { loopDelta[dlp]++; loopDelta[i + 1]--; }
+                    if (dlp >= 0 && dlp <= i)
+                    {
+                        if (!loopDelta.IsEmpty) { loopDelta[dlp]++; loopDelta[i + 1]--; }
+                        if (!isLoopHeader.IsEmpty) isLoopHeader[tbl.DefaultLabel] = true;
+                        if (isLinearScan) (backEdges ??= new List<(int, int)>(4)).Add((dlp, i));
+                    }
                     for (int t = 0; t < tbl.TargetLabels.Length; t++)
                     {
                         int tlp = labelPos[tbl.TargetLabels[t]];
-                        if (tlp >= 0 && tlp <= i) { loopDelta[tlp]++; loopDelta[i + 1]--; }
+                        if (tlp >= 0 && tlp <= i)
+                        {
+                            if (!loopDelta.IsEmpty) { loopDelta[tlp]++; loopDelta[i + 1]--; }
+                            if (!isLoopHeader.IsEmpty) isLoopHeader[tbl.TargetLabels[t]] = true;
+                            if (isLinearScan) (backEdges ??= new List<(int, int)>(4)).Add((tlp, i));
+                        }
                     }
                 }
             }
@@ -431,6 +766,10 @@ internal static class X64BaselineCompiler
 
         Span<long> localWeights = localCount <= 64 ? stackalloc long[localCount] : new long[localCount];
         localWeights.Clear();
+        Span<long> valWeights = (isLinearScan && valCount > 0)
+            ? (valCount <= 256 ? stackalloc long[valCount] : new long[valCount])
+            : default;
+        if (!valWeights.IsEmpty) valWeights.Clear();
         Span<long> bufWeights = stackalloc long[MaxCachedBuffers];
         Span<bool> bufNeedsPtr = stackalloc bool[MaxCachedBuffers];
         Span<bool> bufNeedsLen = stackalloc bool[MaxCachedBuffers];
@@ -451,13 +790,21 @@ internal static class X64BaselineCompiler
         bool inEntryBlock = true;
         int curLoopDepth = 0;
 
-        Span<int> barrierPrefix = instrs.Length < 256 ? stackalloc int[instrs.Length + 1] : new int[instrs.Length + 1];
-        barrierPrefix[0] = 0;
+        Span<int> barrierPrefix = !isO0
+            ? (instrs.Length < 256 ? stackalloc int[instrs.Length + 1] : new int[instrs.Length + 1])
+            : default;
+        if (!barrierPrefix.IsEmpty) barrierPrefix[0] = 0;
+
+        Span<int> callPrefix = isLinearScan
+            ? (instrs.Length < 256 ? stackalloc int[instrs.Length + 1] : new int[instrs.Length + 1])
+            : default;
+        if (!callPrefix.IsEmpty) callPrefix[0] = 0;
 
         for (int i = 0; i < instrs.Length; i++)
         {
             if (!loopDelta.IsEmpty)
                 curLoopDepth += loopDelta[i];
+            long curWeight = !isO0 ? (1L << (Math.Min(Math.Max(curLoopDepth, 0), 7) * 3)) : 1L;
 
             ref readonly var ins = ref instrs[i];
             if (ins.Op == IrOp.CallLocal) hasCallLocal = true;
@@ -469,8 +816,10 @@ internal static class X64BaselineCompiler
 
             if (localCount > 0 && ins.Op is IrOp.LoadLocal or IrOp.StoreLocal)
             {
-                int d = curLoopDepth > 0 ? Math.Min(curLoopDepth, 7) : 0;
-                localWeights[ins.Src0] += 1L << (d * 3);
+                if (isO0)
+                    localWeights[ins.Src0] = 1;
+                else
+                    localWeights[ins.Src0] += curWeight;
             }
 
             bool isUnmanagedHelperCall = ins.Op == IrOp.CallHelper
@@ -488,10 +837,9 @@ internal static class X64BaselineCompiler
                 or IrOp.CheckBufWindow)
             {
                 usesBuffers = true;
-                if ((uint)ins.Aux < MaxCachedBuffers)
+                if (!isO0 && (uint)ins.Aux < MaxCachedBuffers)
                 {
-                    int d = curLoopDepth > 0 ? Math.Min(curLoopDepth, 7) : 0;
-                    bufWeights[ins.Aux] += 1L << (d * 3);
+                    bufWeights[ins.Aux] += curWeight;
                     bufNeedsLen[ins.Aux] = true;
                     if (ins.Op != IrOp.BufLen)
                         bufNeedsPtr[ins.Aux] = true;
@@ -505,11 +853,19 @@ internal static class X64BaselineCompiler
                 || (!hasFma && ins.Op is IrOp.FmaF64 or IrOp.FmaF32);
             if (isCall) isLeafFn = false;
 
-            // Conditional branches (BranchIfTrue/BranchIfFalse) are NOT barriers: any value used at or after a branch
-            // target Label crosses that Label (which IS a barrier) and is still homed, while fallthrough-only values
-            // (such as ValWindow across chained char checks) stay in registers without spilling.
-            bool isBarrier = isCall || ins.Op is IrOp.Label or IrOp.Jump or IrOp.Switch or IrOp.TailCallLocal or IrOp.Return or IrOp.Trap;
-            barrierPrefix[i + 1] = barrierPrefix[i] + (isBarrier ? 1 : 0);
+            if (!barrierPrefix.IsEmpty)
+            {
+                // Conditional branches (BranchIfTrue/BranchIfFalse) are NOT barriers: any value used at or after a branch
+                // target Label crosses that Label (which IS a barrier) and is still homed, while fallthrough-only values
+                // (such as ValWindow across chained char checks) stay in registers without spilling.
+                bool isBarrier = isCall || ins.Op is IrOp.Label or IrOp.Jump or IrOp.Switch or IrOp.TailCallLocal or IrOp.Return or IrOp.Trap;
+                barrierPrefix[i + 1] = barrierPrefix[i] + (isBarrier ? 1 : 0);
+            }
+            if (!callPrefix.IsEmpty)
+            {
+                bool clobbersVolatiles = isCall || ins.Op == IrOp.TailCallLocal;
+                callPrefix[i + 1] = callPrefix[i] + (clobbersVolatiles ? 1 : 0);
+            }
 
             if (inEntryBlock)
             {
@@ -535,7 +891,7 @@ internal static class X64BaselineCompiler
             switch (ins.Op)
             {
                 case IrOp.StoreLocal:
-                    MarkUse(ins.Src1, i, vals, lastUseIndex);
+                    MarkUse(ins.Src1, i, vals, lastUseIndex, valWeights, curWeight);
                     break;
                 case IrOp.CallLocal:
                 case IrOp.TailCallLocal:
@@ -544,7 +900,7 @@ internal static class X64BaselineCompiler
                     var callArgIds = fn.CallArgs[ins.Src0].ArgValueIds;
                     if (callArgIds.Length > maxCallArgs) maxCallArgs = callArgIds.Length;
                     for (int a = 0; a < callArgIds.Length; a++)
-                        MarkUse(callArgIds[a], i, vals, lastUseIndex);
+                        MarkUse(callArgIds[a], i, vals, lastUseIndex, valWeights, curWeight);
                     break;
                 }
                 case IrOp.Arg: case IrOp.LoadLocal: case IrOp.Label: case IrOp.Jump:
@@ -555,26 +911,29 @@ internal static class X64BaselineCompiler
                 case IrOp.CheckBufWindow:
                 case IrOp.WindowLoadU8: case IrOp.WindowLoadU16: case IrOp.WindowLoadI32: case IrOp.WindowLoadI64:
                 case IrOp.WindowLoadF32: case IrOp.WindowLoadF64:
-                    MarkUse(ins.Src0, i, vals, lastUseIndex);
+                    MarkUse(ins.Src0, i, vals, lastUseIndex, valWeights, curWeight);
                     break;
                 case IrOp.WindowStoreU8: case IrOp.WindowStoreU16: case IrOp.WindowStoreI32: case IrOp.WindowStoreI64:
                 case IrOp.WindowStoreF32: case IrOp.WindowStoreF64:
-                    MarkUse(ins.Src0, i, vals, lastUseIndex);
-                    MarkUse(ins.Src1, i, vals, lastUseIndex);
+                    MarkUse(ins.Src0, i, vals, lastUseIndex, valWeights, curWeight);
+                    MarkUse(ins.Src1, i, vals, lastUseIndex, valWeights, curWeight);
                     break;
                 default:
-                    MarkUse(ins.Src0, i, vals, lastUseIndex);
-                    MarkUse(ins.Src1, i, vals, lastUseIndex);
-                    MarkUse(ins.Src2, i, vals, lastUseIndex);
+                    MarkUse(ins.Src0, i, vals, lastUseIndex, valWeights, curWeight);
+                    MarkUse(ins.Src1, i, vals, lastUseIndex, valWeights, curWeight);
+                    MarkUse(ins.Src2, i, vals, lastUseIndex, valWeights, curWeight);
                     break;
             }
         }
 
+        bool localBce = usesBuffers && bceMode != BoundsCheckMode.None;
+        bool fullBce = usesBuffers && bceMode == BoundsCheckMode.Full;
+
         // --- Pass 0b: BufLen derivation tracking & non-negative I32 local induction proof ---
-        var bufLenInfo = usesBuffers && valCount > 0 ? new BufLenInfo[valCount] : Array.Empty<BufLenInfo>();
-        var shlConstInfo = usesBuffers && valCount > 0 ? new ShlConstInfo[valCount] : Array.Empty<ShlConstInfo>();
+        var bufLenInfo = fullBce && valCount > 0 ? new BufLenInfo[valCount] : Array.Empty<BufLenInfo>();
+        var shlConstInfo = fullBce && valCount > 0 ? new ShlConstInfo[valCount] : Array.Empty<ShlConstInfo>();
         ulong nonNegLocalsMask = 0;
-        if (usesBuffers)
+        if (fullBce)
         {
             int trackedLocals = Math.Min(localCount, 64);
             for (int l = 0; l < trackedLocals; l++)
@@ -739,196 +1098,238 @@ internal static class X64BaselineCompiler
 
         bool needsRecursionGuard = hasCallLocal || hasCrossTailCall || isCallLocalTarget;
 
-        // --- Assign Loop-Depth-Weighted Register-Pinned Locals ---
+        // --- Allocate Hot0 Buffer Cache (R14/R13), Pin Locals (reclaiming unused R13/R14/Rsi/Rdi/Rbp), Global LSRA, & Register Cache ---
         var localHomes = localCount == 0 ? Array.Empty<LocalHome>() : new LocalHome[localCount];
-        ReadOnlySpan<X64Reg> pinGprPool = isLeafFn
-            ? [X64Reg.R8, X64Reg.R9, X64Reg.Rbx, X64Reg.R15]
-            : [X64Reg.Rbx, X64Reg.R15];
-        ReadOnlySpan<X64Xmm> pinXmmPool = isLeafFn
-            ? (isWindows
-                ? [X64Xmm.Xmm4, X64Xmm.Xmm5, X64Xmm.Xmm6, X64Xmm.Xmm7, X64Xmm.Xmm8, X64Xmm.Xmm9]
-                : [X64Xmm.Xmm8, X64Xmm.Xmm9, X64Xmm.Xmm10, X64Xmm.Xmm11, X64Xmm.Xmm12, X64Xmm.Xmm13, X64Xmm.Xmm14, X64Xmm.Xmm15])
-            : (isWindows
-                ? [X64Xmm.Xmm6, X64Xmm.Xmm7, X64Xmm.Xmm8, X64Xmm.Xmm9]
-                : []);
-
-        int pinnedGprUsed = 0;
-        int pinnedXmmUsed = 0;
+        var bufPtrReg = (!isO0 && usesBuffers) ? new sbyte[MaxCachedBuffers] : Array.Empty<sbyte>();
+        var bufLenReg = (!isO0 && usesBuffers) ? new sbyte[MaxCachedBuffers] : Array.Empty<sbyte>();
+        bool anyCachedBuf = false;
         uint claimedGprMask = 0;
         uint claimedXmmMask = 0;
+        X64Reg[] cacheGprs;
+        X64Xmm[] cacheXmms;
 
-        if (localCount > 0)
+        if (isO0)
         {
-            Span<int> locOrder = localCount <= 64 ? stackalloc int[localCount] : new int[localCount];
-            for (int l = 0; l < localCount; l++) locOrder[l] = l;
-            for (int a = 1; a < localCount; a++)
+            for (int v = 0; v < valCount; v++)
             {
-                int cur = locOrder[a];
-                long w = localWeights[cur];
-                int b = a - 1;
-                while (b >= 0 && localWeights[locOrder[b]] < w)
+                int defIdx = defIndex[v];
+                if (defIdx >= 0 && vals[v].RemainingUses > 0
+                    && instrs[defIdx].Op is not (IrOp.Arg or IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64))
                 {
-                    locOrder[b + 1] = locOrder[b];
-                    b--;
+                    vals[v].MustHome = true;
                 }
-                locOrder[b + 1] = cur;
+            }
+            cacheGprs = Array.Empty<X64Reg>();
+            cacheXmms = Array.Empty<X64Xmm>();
+        }
+        else
+        {
+            int hot0 = -1, hot1 = -1;
+            if (usesBuffers)
+            {
+                Array.Fill(bufPtrReg, (sbyte)-1);
+                Array.Fill(bufLenReg, (sbyte)-1);
+
+                long w0 = 1, w1 = 1; // require weight >= 2 (multi-access or loop) to justify prologue cache setup
+                for (int b = 0; b < MaxCachedBuffers; b++)
+                {
+                    long wb = bufWeights[b];
+                    if (wb > w0) { hot1 = hot0; w1 = w0; hot0 = b; w0 = wb; }
+                    else if (wb > w1) { hot1 = b; w1 = wb; }
+                }
+
+                if (hot0 >= 0)
+                {
+                    if (bufNeedsPtr[hot0])
+                    {
+                        bufPtrReg[hot0] = (sbyte)X64Reg.R14;
+                        claimedGprMask |= 1u << (int)X64Reg.R14;
+                        anyCachedBuf = true;
+                    }
+                    if (bufNeedsLen[hot0])
+                    {
+                        bufLenReg[hot0] = (sbyte)X64Reg.R13;
+                        claimedGprMask |= 1u << (int)X64Reg.R13;
+                        anyCachedBuf = true;
+                    }
+                }
             }
 
-            for (int idx = 0; idx < localCount; idx++)
+            // Build dynamic pinned GPR pool: volatile regs first in leaf functions, then callee-saved including unclaimed R13/R14/Rbp (and Win64 Rsi/Rdi).
+            Span<X64Reg> pinGprPoolBuf = stackalloc X64Reg[9];
+            int pinGprCount = 0;
+            if (isLeafFn)
             {
-                int loc = locOrder[idx];
-                long weight = localWeights[loc];
-                if (weight == 0)
+                pinGprPoolBuf[pinGprCount++] = X64Reg.R8;
+                pinGprPoolBuf[pinGprCount++] = X64Reg.R9;
+                if (!isWindows)
                 {
-                    localHomes[loc] = new LocalHome { Kind = LocalHomeKind.Stack };
-                    continue;
+                    pinGprPoolBuf[pinGprCount++] = X64Reg.Rsi;
+                    pinGprPoolBuf[pinGprCount++] = X64Reg.Rdi;
+                }
+            }
+            pinGprPoolBuf[pinGprCount++] = X64Reg.Rbx;
+            pinGprPoolBuf[pinGprCount++] = X64Reg.R15;
+            if ((claimedGprMask & (1u << (int)X64Reg.R13)) == 0) pinGprPoolBuf[pinGprCount++] = X64Reg.R13;
+            if ((claimedGprMask & (1u << (int)X64Reg.R14)) == 0) pinGprPoolBuf[pinGprCount++] = X64Reg.R14;
+            if (omitFp) pinGprPoolBuf[pinGprCount++] = X64Reg.Rbp;
+            if (isWindows)
+            {
+                pinGprPoolBuf[pinGprCount++] = X64Reg.Rsi;
+                pinGprPoolBuf[pinGprCount++] = X64Reg.Rdi;
+            }
+            ReadOnlySpan<X64Reg> pinGprPool = pinGprPoolBuf.Slice(0, pinGprCount);
+
+            ReadOnlySpan<X64Xmm> pinXmmPool = isLeafFn
+                ? (isWindows
+                    ? [X64Xmm.Xmm4, X64Xmm.Xmm5, X64Xmm.Xmm6, X64Xmm.Xmm7, X64Xmm.Xmm8, X64Xmm.Xmm9]
+                    : [X64Xmm.Xmm8, X64Xmm.Xmm9, X64Xmm.Xmm10, X64Xmm.Xmm11, X64Xmm.Xmm12, X64Xmm.Xmm13, X64Xmm.Xmm14, X64Xmm.Xmm15])
+                : (isWindows
+                    ? [X64Xmm.Xmm6, X64Xmm.Xmm7, X64Xmm.Xmm8, X64Xmm.Xmm9]
+                    : []);
+
+            int pinnedGprUsed = 0;
+            int pinnedXmmUsed = 0;
+
+            if (localCount > 0)
+            {
+                Span<int> locOrder = localCount <= 64 ? stackalloc int[localCount] : new int[localCount];
+                for (int l = 0; l < localCount; l++) locOrder[l] = l;
+                for (int a = 1; a < localCount; a++)
+                {
+                    int cur = locOrder[a];
+                    long w = localWeights[cur];
+                    int b = a - 1;
+                    while (b >= 0 && localWeights[locOrder[b]] < w)
+                    {
+                        locOrder[b + 1] = locOrder[b];
+                        b--;
+                    }
+                    locOrder[b + 1] = cur;
                 }
 
-                var lt = fn.Locals[loc];
-                if (lt is IrType.I32 or IrType.I64 && pinnedGprUsed < pinGprPool.Length)
+                for (int idx = 0; idx < localCount; idx++)
                 {
-                    var reg = pinGprPool[pinnedGprUsed++];
-                    localHomes[loc] = new LocalHome { Kind = LocalHomeKind.PinnedGpr, Reg = (byte)reg };
-                    claimedGprMask |= 1u << (int)reg;
-                }
-                else if (lt is IrType.F64 or IrType.F32 && pinnedXmmUsed < pinXmmPool.Length)
-                {
-                    var reg = pinXmmPool[pinnedXmmUsed];
-                    // On Windows x64, Xmm6..Xmm9 require a 16-byte save/restore, so only pin hot locals (weight >= 4).
-                    if (isWindows && (int)reg >= 6 && weight < 4)
+                    int loc = locOrder[idx];
+                    long weight = localWeights[loc];
+                    if (weight == 0)
                     {
                         localHomes[loc] = new LocalHome { Kind = LocalHomeKind.Stack };
+                        continue;
+                    }
+
+                    var lt = fn.Locals[loc];
+                    if (lt is IrType.I32 or IrType.I64 && pinnedGprUsed < pinGprPool.Length)
+                    {
+                        var reg = pinGprPool[pinnedGprUsed++];
+                        localHomes[loc] = new LocalHome { Kind = LocalHomeKind.PinnedGpr, Reg = (byte)reg };
+                        claimedGprMask |= 1u << (int)reg;
+                    }
+                    else if (lt is IrType.F64 or IrType.F32 && pinnedXmmUsed < pinXmmPool.Length)
+                    {
+                        var reg = pinXmmPool[pinnedXmmUsed];
+                        // On Windows x64, Xmm6..Xmm9 require a 16-byte save/restore, so only pin hot locals (weight >= 4).
+                        if (isWindows && (int)reg >= 6 && weight < 4)
+                        {
+                            localHomes[loc] = new LocalHome { Kind = LocalHomeKind.Stack };
+                        }
+                        else
+                        {
+                            pinnedXmmUsed++;
+                            localHomes[loc] = new LocalHome { Kind = LocalHomeKind.PinnedXmm, Reg = (byte)reg };
+                            claimedXmmMask |= 1u << (int)reg;
+                        }
                     }
                     else
                     {
-                        pinnedXmmUsed++;
-                        localHomes[loc] = new LocalHome { Kind = LocalHomeKind.PinnedXmm, Reg = (byte)reg };
-                        claimedXmmMask |= 1u << (int)reg;
+                        localHomes[loc] = new LocalHome { Kind = LocalHomeKind.Stack };
                     }
                 }
-                else
-                {
-                    localHomes[loc] = new LocalHome { Kind = LocalHomeKind.Stack };
-                }
             }
-        }
 
-        // Determine MustHome values (strictly crossing an intermediate barrier between defIdx and lastUseIndex)
-        for (int v = 0; v < valCount; v++)
-        {
-            int defIdx = defIndex[v];
-            if (defIdx >= 0 && lastUseIndex[v] > defIdx)
+            // Determine MustHome values (strictly crossing an intermediate barrier between defIdx and lastUseIndex)
+            for (int v = 0; v < valCount; v++)
             {
-                var defOp = instrs[defIdx].Op;
-                if (defOp is IrOp.Arg or IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64)
-                    continue;
-
-                if (barrierPrefix[lastUseIndex[v]] != barrierPrefix[defIdx + 1])
-                    vals[v].MustHome = true;
-            }
-        }
-
-        // Bound peak live cache GPR pressure so we don't save/restore unused callee-saved GPRs!
-        int maxLiveGprs = 0;
-        int curLiveGprs = 0;
-        Span<bool> isTrackedLive = valCount <= 256 ? stackalloc bool[valCount] : new bool[valCount];
-        isTrackedLive.Clear();
-
-        for (int i = 0; i < instrs.Length; i++)
-        {
-            ref readonly var ins = ref instrs[i];
-            if (ins.Dest >= 0 && vals[ins.Dest].RemainingUses > 0 && !vals[ins.Dest].MustHome)
-            {
-                bool needsGprSlot = ins.ResultType is not (IrType.F64 or IrType.F32)
-                    && ins.Op is not (IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64 or IrOp.Arg);
-                if (needsGprSlot)
+                int defIdx = defIndex[v];
+                if (defIdx >= 0 && lastUseIndex[v] > defIdx)
                 {
-                    isTrackedLive[ins.Dest] = true;
-                    curLiveGprs++;
-                    if (curLiveGprs > maxLiveGprs) maxLiveGprs = curLiveGprs;
+                    var defOp = instrs[defIdx].Op;
+                    if (defOp is IrOp.Arg or IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64)
+                        continue;
+
+                    if (barrierPrefix[lastUseIndex[v]] != barrierPrefix[defIdx + 1])
+                        vals[v].MustHome = true;
                 }
             }
 
-            switch (ins.Op)
+            // Bound peak live intra-block cache GPR pressure (MustHome & Arg are already excluded).
+            int maxLiveGprs = 0;
+            int curLiveGprs = 0;
+            Span<bool> isTrackedLive = valCount <= 256 ? stackalloc bool[valCount] : new bool[valCount];
+            isTrackedLive.Clear();
+
+            for (int i = 0; i < instrs.Length; i++)
             {
-                case IrOp.StoreLocal:
-                    ReleaseGprTracking(ins.Src1, i, valCount, isTrackedLive, lastUseIndex, ref curLiveGprs);
-                    break;
-                case IrOp.CallLocal:
-                case IrOp.TailCallLocal:
-                case IrOp.CallHelper:
+                ref readonly var ins = ref instrs[i];
+                if (ins.Dest >= 0 && vals[ins.Dest].RemainingUses > 0 && !vals[ins.Dest].MustHome)
                 {
-                    var callArgIds = fn.CallArgs[ins.Src0].ArgValueIds;
-                    for (int a = 0; a < callArgIds.Length; a++)
-                        ReleaseGprTracking(callArgIds[a], i, valCount, isTrackedLive, lastUseIndex, ref curLiveGprs);
-                    break;
+                    bool needsGprSlot = ins.ResultType is not (IrType.F64 or IrType.F32)
+                        && ins.Op is not (IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64 or IrOp.Arg);
+                    if (needsGprSlot)
+                    {
+                        isTrackedLive[ins.Dest] = true;
+                        curLiveGprs++;
+                        if (curLiveGprs > maxLiveGprs) maxLiveGprs = curLiveGprs;
+                    }
                 }
-                case IrOp.Arg: case IrOp.LoadLocal: case IrOp.Label: case IrOp.Jump:
-                case IrOp.ConstI32: case IrOp.ConstI64: case IrOp.ConstF32: case IrOp.ConstF64:
-                case IrOp.BufLen: case IrOp.DataLen: case IrOp.CheckFuel: case IrOp.Trap: case IrOp.Nop:
-                    break;
-                case IrOp.BranchIfTrue: case IrOp.BranchIfFalse: case IrOp.Switch: case IrOp.Return:
-                case IrOp.CheckBufWindow:
-                case IrOp.WindowLoadU8: case IrOp.WindowLoadU16: case IrOp.WindowLoadI32: case IrOp.WindowLoadI64:
-                case IrOp.WindowLoadF32: case IrOp.WindowLoadF64:
-                    ReleaseGprTracking(ins.Src0, i, valCount, isTrackedLive, lastUseIndex, ref curLiveGprs);
-                    break;
-                case IrOp.WindowStoreU8: case IrOp.WindowStoreU16: case IrOp.WindowStoreI32: case IrOp.WindowStoreI64:
-                case IrOp.WindowStoreF32: case IrOp.WindowStoreF64:
-                    ReleaseGprTracking(ins.Src0, i, valCount, isTrackedLive, lastUseIndex, ref curLiveGprs);
-                    ReleaseGprTracking(ins.Src1, i, valCount, isTrackedLive, lastUseIndex, ref curLiveGprs);
-                    break;
-                default:
-                    ReleaseGprTracking(ins.Src0, i, valCount, isTrackedLive, lastUseIndex, ref curLiveGprs);
-                    ReleaseGprTracking(ins.Src1, i, valCount, isTrackedLive, lastUseIndex, ref curLiveGprs);
-                    ReleaseGprTracking(ins.Src2, i, valCount, isTrackedLive, lastUseIndex, ref curLiveGprs);
-                    break;
-            }
-        }
 
-        // --- Allocate Cached Buffer Base Pointer & ByteLength Registers ---
-        var bufPtrReg = usesBuffers ? new sbyte[MaxCachedBuffers] : Array.Empty<sbyte>();
-        var bufLenReg = usesBuffers ? new sbyte[MaxCachedBuffers] : Array.Empty<sbyte>();
-        bool anyCachedBuf = false;
-        if (usesBuffers)
-        {
-            Array.Fill(bufPtrReg, (sbyte)-1);
-            Array.Fill(bufLenReg, (sbyte)-1);
-
-            int hot0 = -1, hot1 = -1;
-            long w0 = 1, w1 = 1; // require weight >= 2 (multi-access or loop) to justify prologue cache setup
-            for (int b = 0; b < MaxCachedBuffers; b++)
-            {
-                long wb = bufWeights[b];
-                if (wb > w0) { hot1 = hot0; w1 = w0; hot0 = b; w0 = wb; }
-                else if (wb > w1) { hot1 = b; w1 = wb; }
-            }
-
-            if (hot0 >= 0)
-            {
-                if (bufNeedsPtr[hot0])
+                switch (ins.Op)
                 {
-                    bufPtrReg[hot0] = (sbyte)X64Reg.R14;
-                    claimedGprMask |= 1u << (int)X64Reg.R14;
-                    anyCachedBuf = true;
-                }
-                if (bufNeedsLen[hot0])
-                {
-                    bufLenReg[hot0] = (sbyte)X64Reg.R13;
-                    claimedGprMask |= 1u << (int)X64Reg.R13;
-                    anyCachedBuf = true;
+                    case IrOp.StoreLocal:
+                        ReleaseGprTracking(ins.Src1, i, valCount, isTrackedLive, lastUseIndex, ref curLiveGprs);
+                        break;
+                    case IrOp.CallLocal:
+                    case IrOp.TailCallLocal:
+                    case IrOp.CallHelper:
+                    {
+                        var callArgIds = fn.CallArgs[ins.Src0].ArgValueIds;
+                        for (int a = 0; a < callArgIds.Length; a++)
+                            ReleaseGprTracking(callArgIds[a], i, valCount, isTrackedLive, lastUseIndex, ref curLiveGprs);
+                        break;
+                    }
+                    case IrOp.Arg: case IrOp.LoadLocal: case IrOp.Label: case IrOp.Jump:
+                    case IrOp.ConstI32: case IrOp.ConstI64: case IrOp.ConstF32: case IrOp.ConstF64:
+                    case IrOp.BufLen: case IrOp.DataLen: case IrOp.CheckFuel: case IrOp.Trap: case IrOp.Nop:
+                        break;
+                    case IrOp.BranchIfTrue: case IrOp.BranchIfFalse: case IrOp.Switch: case IrOp.Return:
+                    case IrOp.CheckBufWindow:
+                    case IrOp.WindowLoadU8: case IrOp.WindowLoadU16: case IrOp.WindowLoadI32: case IrOp.WindowLoadI64:
+                    case IrOp.WindowLoadF32: case IrOp.WindowLoadF64:
+                        ReleaseGprTracking(ins.Src0, i, valCount, isTrackedLive, lastUseIndex, ref curLiveGprs);
+                        break;
+                    case IrOp.WindowStoreU8: case IrOp.WindowStoreU16: case IrOp.WindowStoreI32: case IrOp.WindowStoreI64:
+                    case IrOp.WindowStoreF32: case IrOp.WindowStoreF64:
+                        ReleaseGprTracking(ins.Src0, i, valCount, isTrackedLive, lastUseIndex, ref curLiveGprs);
+                        ReleaseGprTracking(ins.Src1, i, valCount, isTrackedLive, lastUseIndex, ref curLiveGprs);
+                        break;
+                    default:
+                        ReleaseGprTracking(ins.Src0, i, valCount, isTrackedLive, lastUseIndex, ref curLiveGprs);
+                        ReleaseGprTracking(ins.Src1, i, valCount, isTrackedLive, lastUseIndex, ref curLiveGprs);
+                        ReleaseGprTracking(ins.Src2, i, valCount, isTrackedLive, lastUseIndex, ref curLiveGprs);
+                        break;
                 }
             }
 
-            int unclaimedForHot1 = 0;
-            for (int r = 0; r < AllAllocatableGprs.Length; r++)
+            // Reserve hot1 buffer cache BEFORE LSRA so hot buffer bases/lengths stay pinned in registers.
+            if (usesBuffers && hot1 >= 0)
             {
-                if ((claimedGprMask & (1u << (int)AllAllocatableGprs[r])) == 0)
-                    unclaimedForHot1++;
-            }
+                int unclaimedForHot1 = 0;
+                for (int r = 0; r < AllAllocatableGprs.Length; r++)
+                {
+                    if ((claimedGprMask & (1u << (int)AllAllocatableGprs[r])) == 0)
+                        unclaimedForHot1++;
+                }
 
-            if (hot1 >= 0)
-            {
                 ReadOnlySpan<X64Reg> bufSparePool = isLeafFn
                     ? (isWindows
                         ? [X64Reg.R8, X64Reg.R9, X64Reg.Rbx, X64Reg.R15, X64Reg.Rsi, X64Reg.Rdi]
@@ -969,60 +1370,217 @@ internal static class X64BaselineCompiler
                     }
                 }
             }
-        }
 
-        int unclaimedAllocGprs = 0;
-        for (int r = 0; r < AllAllocatableGprs.Length; r++)
-        {
-            if ((claimedGprMask & (1u << (int)AllAllocatableGprs[r])) == 0)
-                unclaimedAllocGprs++;
-        }
+            // --- Hybrid Global Linear-Scan Register Allocator (O2/O3/Os/Oz) ---
+            if (isLinearScan && valCount > 0)
+            {
+                int gprCandCount = 0;
+                int xmmCandCount = 0;
+                for (int v = 0; v < valCount; v++)
+                {
+                    int defIdx = defIndex[v];
+                    if (defIdx < 0 || lastUseIndex[v] <= defIdx) continue;
+                    bool isHotArg = instrs[defIdx].Op == IrOp.Arg && valWeights[v] >= 8;
+                    if (!vals[v].MustHome && !isHotArg) continue;
+                    if (fn.ValueTypes[v] is IrType.F64 or IrType.F32) xmmCandCount++;
+                    else gprCandCount++;
+                }
 
-        int availGprCount = Math.Min(unclaimedAllocGprs, maxLiveGprs);
-        X64Reg[] cacheGprs;
-        if (availGprCount == 0)
-        {
-            cacheGprs = Array.Empty<X64Reg>();
-        }
-        else if (unclaimedAllocGprs == AllAllocatableGprs.Length && availGprCount == AllAllocatableGprs.Length)
-        {
-            cacheGprs = AllAllocatableGprs;
-        }
-        else
-        {
-            cacheGprs = new X64Reg[availGprCount];
-            int cgIdx = 0;
-            for (int r = 0; r < AllAllocatableGprs.Length && cgIdx < availGprCount; r++)
+                if (gprCandCount > 0 || xmmCandCount > 0)
+                {
+                    // Reserve up to min(maxLiveGprs, 2) unclaimed registers from AllAllocatableGprs for intra-block cache.
+                    uint reservedCacheGprMask = 0;
+                    int reserveTarget = Math.Min(maxLiveGprs, 2);
+                    int reservedCount = 0;
+                    for (int r = 0; r < AllAllocatableGprs.Length && reservedCount < reserveTarget; r++)
+                    {
+                        uint bit = 1u << (int)AllAllocatableGprs[r];
+                        if ((claimedGprMask & bit) == 0)
+                        {
+                            reservedCacheGprMask |= bit;
+                            reservedCount++;
+                        }
+                    }
+                    uint blockedGprMask = claimedGprMask | reservedCacheGprMask;
+
+                    int ExtendEndForLoops(int start, int end)
+                    {
+                        if (backEdges is null) return end;
+                        bool changed = true;
+                        while (changed)
+                        {
+                            changed = false;
+                            for (int e = 0; e < backEdges.Count; e++)
+                            {
+                                var (lp, be) = backEdges[e];
+                                if (start <= be && end >= lp && be > end)
+                                {
+                                    end = be;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        return end;
+                    }
+
+                    if (gprCandCount > 0)
+                    {
+                        Span<byte> volGpr = stackalloc byte[4];
+                        int volGprCount = 0;
+                        if ((blockedGprMask & (1u << (int)X64Reg.R8)) == 0) volGpr[volGprCount++] = (byte)X64Reg.R8;
+                        if ((blockedGprMask & (1u << (int)X64Reg.R9)) == 0) volGpr[volGprCount++] = (byte)X64Reg.R9;
+                        if (!isWindows)
+                        {
+                            if ((blockedGprMask & (1u << (int)X64Reg.Rsi)) == 0) volGpr[volGprCount++] = (byte)X64Reg.Rsi;
+                            if ((blockedGprMask & (1u << (int)X64Reg.Rdi)) == 0) volGpr[volGprCount++] = (byte)X64Reg.Rdi;
+                        }
+
+                        Span<byte> csGpr = stackalloc byte[7];
+                        int csGprCount = 0;
+                        if ((blockedGprMask & (1u << (int)X64Reg.Rbx)) == 0) csGpr[csGprCount++] = (byte)X64Reg.Rbx;
+                        if ((blockedGprMask & (1u << (int)X64Reg.R15)) == 0) csGpr[csGprCount++] = (byte)X64Reg.R15;
+                        if ((blockedGprMask & (1u << (int)X64Reg.R13)) == 0) csGpr[csGprCount++] = (byte)X64Reg.R13;
+                        if ((blockedGprMask & (1u << (int)X64Reg.R14)) == 0) csGpr[csGprCount++] = (byte)X64Reg.R14;
+                        if (omitFp && (blockedGprMask & (1u << (int)X64Reg.Rbp)) == 0) csGpr[csGprCount++] = (byte)X64Reg.Rbp;
+                        if (isWindows)
+                        {
+                            if ((blockedGprMask & (1u << (int)X64Reg.Rsi)) == 0) csGpr[csGprCount++] = (byte)X64Reg.Rsi;
+                            if ((blockedGprMask & (1u << (int)X64Reg.Rdi)) == 0) csGpr[csGprCount++] = (byte)X64Reg.Rdi;
+                        }
+
+                        if (volGprCount > 0 || csGprCount > 0)
+                        {
+                            Span<LiveInterval> gprIntervals = gprCandCount <= 64 ? stackalloc LiveInterval[gprCandCount] : new LiveInterval[gprCandCount];
+                            int gi = 0;
+                            for (int v = 0; v < valCount; v++)
+                            {
+                                int defIdx = defIndex[v];
+                                if (defIdx < 0 || lastUseIndex[v] <= defIdx) continue;
+                                bool isHotArg = instrs[defIdx].Op == IrOp.Arg && valWeights[v] >= 8;
+                                if (!vals[v].MustHome && !isHotArg) continue;
+                                if (fn.ValueTypes[v] is IrType.F64 or IrType.F32) continue;
+
+                                int extEnd = ExtendEndForLoops(defIdx, lastUseIndex[v]);
+                                bool crossesCall = callPrefix[extEnd] != callPrefix[defIdx + 1];
+                                gprIntervals[gi++] = new LiveInterval
+                                {
+                                    ValId = v,
+                                    Start = defIdx,
+                                    End = extEnd,
+                                    Weight = valWeights[v],
+                                    CrossesCall = crossesCall,
+                                    AssignedReg = -1,
+                                };
+                            }
+                            RunLinearScan(gprIntervals.Slice(0, gi), volGpr.Slice(0, volGprCount), csGpr.Slice(0, csGprCount), minCalleeSaveWeight: 2, vals, ref claimedGprMask);
+                        }
+                    }
+
+                    if (xmmCandCount > 0)
+                    {
+                        Span<byte> volXmm = stackalloc byte[8];
+                        int volXmmCount = 0;
+                        Span<byte> csXmm = stackalloc byte[4];
+                        int csXmmCount = 0;
+
+                        if (isWindows)
+                        {
+                            if ((claimedXmmMask & (1u << (int)X64Xmm.Xmm4)) == 0) volXmm[volXmmCount++] = (byte)X64Xmm.Xmm4;
+                            if ((claimedXmmMask & (1u << (int)X64Xmm.Xmm5)) == 0) volXmm[volXmmCount++] = (byte)X64Xmm.Xmm5;
+                            for (int r = 6; r <= 9; r++)
+                            {
+                                if ((claimedXmmMask & (1u << r)) == 0) csXmm[csXmmCount++] = (byte)r;
+                            }
+                        }
+                        else
+                        {
+                            for (int r = 8; r <= 15; r++)
+                            {
+                                if ((claimedXmmMask & (1u << r)) == 0) volXmm[volXmmCount++] = (byte)r;
+                            }
+                        }
+
+                        if (volXmmCount > 0 || csXmmCount > 0)
+                        {
+                            Span<LiveInterval> xmmIntervals = xmmCandCount <= 64 ? stackalloc LiveInterval[xmmCandCount] : new LiveInterval[xmmCandCount];
+                            int xi = 0;
+                            for (int v = 0; v < valCount; v++)
+                            {
+                                int defIdx = defIndex[v];
+                                if (defIdx < 0 || lastUseIndex[v] <= defIdx) continue;
+                                bool isHotArg = instrs[defIdx].Op == IrOp.Arg && valWeights[v] >= 8;
+                                if (!vals[v].MustHome && !isHotArg) continue;
+                                if (fn.ValueTypes[v] is not (IrType.F64 or IrType.F32)) continue;
+
+                                int extEnd = ExtendEndForLoops(defIdx, lastUseIndex[v]);
+                                bool crossesCall = callPrefix[extEnd] != callPrefix[defIdx + 1];
+                                xmmIntervals[xi++] = new LiveInterval
+                                {
+                                    ValId = v,
+                                    Start = defIdx,
+                                    End = extEnd,
+                                    Weight = valWeights[v],
+                                    CrossesCall = crossesCall,
+                                    AssignedReg = -1,
+                                };
+                            }
+                            RunLinearScan(xmmIntervals.Slice(0, xi), volXmm.Slice(0, volXmmCount), csXmm.Slice(0, csXmmCount), minCalleeSaveWeight: 4, vals, ref claimedXmmMask);
+                        }
+                    }
+                }
+            }
+
+            int unclaimedAllocGprs = 0;
+            for (int r = 0; r < AllAllocatableGprs.Length; r++)
             {
                 if ((claimedGprMask & (1u << (int)AllAllocatableGprs[r])) == 0)
-                    cacheGprs[cgIdx++] = AllAllocatableGprs[r];
+                    unclaimedAllocGprs++;
             }
-        }
 
-        var allXmms = isWindows ? WinAllocatableXmms : SysVAllocatableXmms;
-        int claimedFromCacheXmms = 0;
-        if (claimedXmmMask != 0)
-        {
-            for (int r = 0; r < allXmms.Length; r++)
+            int availGprCount = Math.Min(unclaimedAllocGprs, maxLiveGprs);
+            if (availGprCount == 0)
             {
-                if ((claimedXmmMask & (1u << (int)allXmms[r])) != 0)
-                    claimedFromCacheXmms++;
+                cacheGprs = Array.Empty<X64Reg>();
             }
-        }
-
-        X64Xmm[] cacheXmms;
-        if (claimedFromCacheXmms == 0)
-        {
-            cacheXmms = allXmms;
-        }
-        else
-        {
-            cacheXmms = new X64Xmm[allXmms.Length - claimedFromCacheXmms];
-            int cxIdx = 0;
-            for (int r = 0; r < allXmms.Length; r++)
+            else if (unclaimedAllocGprs == AllAllocatableGprs.Length && availGprCount == AllAllocatableGprs.Length)
             {
-                if ((claimedXmmMask & (1u << (int)allXmms[r])) == 0)
-                    cacheXmms[cxIdx++] = allXmms[r];
+                cacheGprs = AllAllocatableGprs;
+            }
+            else
+            {
+                cacheGprs = new X64Reg[availGprCount];
+                int cgIdx = 0;
+                for (int r = 0; r < AllAllocatableGprs.Length && cgIdx < availGprCount; r++)
+                {
+                    if ((claimedGprMask & (1u << (int)AllAllocatableGprs[r])) == 0)
+                        cacheGprs[cgIdx++] = AllAllocatableGprs[r];
+                }
+            }
+
+            var allXmms = isWindows ? WinAllocatableXmms : SysVAllocatableXmms;
+            int claimedFromCacheXmms = 0;
+            if (claimedXmmMask != 0)
+            {
+                for (int r = 0; r < allXmms.Length; r++)
+                {
+                    if ((claimedXmmMask & (1u << (int)allXmms[r])) != 0)
+                        claimedFromCacheXmms++;
+                }
+            }
+
+            if (claimedFromCacheXmms == 0)
+            {
+                cacheXmms = allXmms;
+            }
+            else
+            {
+                cacheXmms = new X64Xmm[allXmms.Length - claimedFromCacheXmms];
+                int cxIdx = 0;
+                for (int r = 0; r < allXmms.Length; r++)
+                {
+                    if ((claimedXmmMask & (1u << (int)allXmms[r])) == 0)
+                        cacheXmms[cxIdx++] = allXmms[r];
+                }
             }
         }
 
@@ -1031,6 +1589,7 @@ internal static class X64BaselineCompiler
         for (int r = 0; r < cacheGprs.Length; r++)
             usedGprMask |= 1u << (int)cacheGprs[r];
 
+        bool saveRbp = omitFp && (usedGprMask & (1u << (int)X64Reg.Rbp)) != 0;
         bool saveRbx = (usedGprMask & (1u << (int)X64Reg.Rbx)) != 0;
         bool saveR13 = (usedGprMask & (1u << (int)X64Reg.R13)) != 0;
         bool saveR14 = (usedGprMask & (1u << (int)X64Reg.R14)) != 0;
@@ -1040,6 +1599,7 @@ internal static class X64BaselineCompiler
         uint savedWinXmmMask = isWindows ? (claimedXmmMask & 0x3C0u) : 0u; // Xmm6..Xmm9
 
         int savedCount = 1 // R12 (RegCtx)
+            + (saveRbp ? 1 : 0)
             + (saveRbx ? 1 : 0)
             + (saveR13 ? 1 : 0)
             + (saveR14 ? 1 : 0)
@@ -1085,20 +1645,24 @@ internal static class X64BaselineCompiler
             }
         }
 
-        for (int v = 0; v < valCount; v++)
+        if (!isO0)
         {
-            int defIdx = defIndex[v];
-            if (!vals[v].MustHome && vals[v].RemainingUses > 0
-                && (defIdx < 0 || instrs[defIdx].Op is not (IrOp.Arg or IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64)))
+            for (int v = 0; v < valCount; v++)
             {
-                vals[v].StackDisp = nextSlotDisp;
-                nextSlotDisp -= 8;
+                int defIdx = defIndex[v];
+                if (!vals[v].MustHome && vals[v].GlobalRegPlusOne == 0 && vals[v].RemainingUses > 0
+                    && (defIdx < 0 || instrs[defIdx].Op is not (IrOp.Arg or IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64)))
+                {
+                    vals[v].StackDisp = nextSlotDisp;
+                    nextSlotDisp -= 8;
+                }
             }
         }
 
         int usedSlotsBytes = argsBaseDisp - nextSlotDisp;
         bool needsCallScratch = !isLeafFn || hasSelfTailCall || hasCrossTailCall;
         int outgoingAreaBytes = !needsCallScratch ? 0 : (maxCallArgs > 4 ? 96 : 64);
+        int frameAnchorBytes = omitFp ? 8 : 0; // 8-byte return address when RBP is not pushed as frame anchor
         int subRsp;
         if (!needsCallScratch && usedSlotsBytes == 0)
         {
@@ -1106,8 +1670,34 @@ internal static class X64BaselineCompiler
         }
         else
         {
-            int totalFromRbp = (savedRegsBytes + usedSlotsBytes + outgoingAreaBytes + 15) & ~15;
-            subRsp = totalFromRbp - savedRegsBytes;
+            int totalAligned = (frameAnchorBytes + savedRegsBytes + usedSlotsBytes + outgoingAreaBytes + 15) & ~15;
+            subRsp = totalAligned - frameAnchorBytes - savedRegsBytes;
+        }
+
+        X64Reg frameBase = omitFp ? X64Reg.Rsp : X64Reg.Rbp;
+        int winArg3Disp = omitFp ? (subRsp + savedRegsBytes + 40) : 48;
+        if (omitFp)
+        {
+            int rspDelta = subRsp + savedRegsBytes;
+            argsBaseDisp += rspDelta;
+            if (winXmmSaveDisp is not null)
+            {
+                for (int r = 0; r < 4; r++)
+                {
+                    if ((savedWinXmmMask & (1u << (r + 6))) != 0)
+                        winXmmSaveDisp[r] += rspDelta;
+                }
+            }
+            for (int loc = 0; loc < localHomes.Length; loc++)
+            {
+                if (localHomes[loc].Kind == LocalHomeKind.Stack && localWeights[loc] > 0)
+                    localHomes[loc].StackDisp += rspDelta;
+            }
+            for (int v = 0; v < valCount; v++)
+            {
+                if (vals[v].StackDisp != 0)
+                    vals[v].StackDisp += rspDelta;
+            }
         }
 
         // Labels & lazy constant/switch pools
@@ -1193,8 +1783,15 @@ internal static class X64BaselineCompiler
         List<(int TableLabel, int[] TargetIrLabels)>? pendingSwitchTables = null;
 
         // --- Prologue ---
-        asm.Push(X64Reg.Rbp);
-        asm.Mov64(X64Reg.Rbp, X64Reg.Rsp);
+        if (!omitFp)
+        {
+            asm.Push(X64Reg.Rbp);
+            asm.Mov64(X64Reg.Rbp, X64Reg.Rsp);
+        }
+        else if (saveRbp)
+        {
+            asm.Push(X64Reg.Rbp);
+        }
         if (saveRbx) asm.Push(X64Reg.Rbx);
         asm.Push(X64Reg.R12);
         if (saveR13) asm.Push(X64Reg.R13);
@@ -1210,25 +1807,31 @@ internal static class X64BaselineCompiler
             for (int r = 6; r <= 9; r++)
             {
                 if ((savedWinXmmMask & (1u << r)) != 0)
-                    asm.MovupsStore(X64Reg.Rbp, winXmmSaveDisp![r - 6], (X64Xmm)r);
+                    asm.MovupsStore(frameBase, winXmmSaveDisp![r - 6], (X64Xmm)r);
             }
         }
 
         if (isWindows)
         {
             asm.Mov64(RegCtx, X64Reg.Rcx);
-            if ((argUsedMask & 1u) != 0) asm.MovStore64(X64Reg.Rbp, argsBaseDisp, X64Reg.Rdx);
-            if ((argUsedMask & 2u) != 0) asm.MovStore64(X64Reg.Rbp, argsBaseDisp - 8, X64Reg.R8);
-            if ((argUsedMask & 4u) != 0) asm.MovStore64(X64Reg.Rbp, argsBaseDisp - 16, X64Reg.R9);
-            if ((argUsedMask & 8u) != 0) { asm.MovLoad64(Tmp0, X64Reg.Rbp, 48); asm.MovStore64(X64Reg.Rbp, argsBaseDisp - 24, Tmp0); }
+            if ((argUsedMask & 1u) != 0) asm.MovStore64(frameBase, argsBaseDisp, X64Reg.Rdx);
+            if ((argUsedMask & 2u) != 0) asm.MovStore64(frameBase, argsBaseDisp - 8, X64Reg.R8);
+            if ((argUsedMask & 4u) != 0) asm.MovStore64(frameBase, argsBaseDisp - 16, X64Reg.R9);
+            if ((argUsedMask & 8u) != 0) { asm.MovLoad64(Tmp0, frameBase, winArg3Disp); asm.MovStore64(frameBase, argsBaseDisp - 24, Tmp0); }
         }
         else
         {
             asm.Mov64(RegCtx, X64Reg.Rdi);
-            if ((argUsedMask & 1u) != 0) asm.MovStore64(X64Reg.Rbp, argsBaseDisp, X64Reg.Rsi);
-            if ((argUsedMask & 2u) != 0) asm.MovStore64(X64Reg.Rbp, argsBaseDisp - 8, X64Reg.Rdx);
-            if ((argUsedMask & 4u) != 0) asm.MovStore64(X64Reg.Rbp, argsBaseDisp - 16, X64Reg.Rcx);
-            if ((argUsedMask & 8u) != 0) asm.MovStore64(X64Reg.Rbp, argsBaseDisp - 24, X64Reg.R8);
+            if ((argUsedMask & 1u) != 0) asm.MovStore64(frameBase, argsBaseDisp, X64Reg.Rsi);
+            if ((argUsedMask & 2u) != 0) asm.MovStore64(frameBase, argsBaseDisp - 8, X64Reg.Rdx);
+            if ((argUsedMask & 4u) != 0) asm.MovStore64(frameBase, argsBaseDisp - 16, X64Reg.Rcx);
+            if ((argUsedMask & 8u) != 0) asm.MovStore64(frameBase, argsBaseDisp - 24, X64Reg.R8);
+        }
+
+        if (tierCounterAddress != 0)
+        {
+            asm.MovImm64(Tmp0, tierCounterAddress);
+            asm.SubMem64Imm(Tmp0, 0, 1);
         }
 
         if ((argUsedMask & 0xF0u) != 0)
@@ -1238,7 +1841,7 @@ internal static class X64BaselineCompiler
                 if ((argUsedMask & (1u << a)) != 0)
                 {
                     asm.MovLoad64(Tmp0, RegCtx, NativeExecContext.OffsetExtraArgs + (a - 4) * 8);
-                    asm.MovStore64(X64Reg.Rbp, argsBaseDisp - a * 8, Tmp0);
+                    asm.MovStore64(frameBase, argsBaseDisp - a * 8, Tmp0);
                 }
             }
         }
@@ -1274,7 +1877,10 @@ internal static class X64BaselineCompiler
         }
 
         if (hasSelfTailCall)
+        {
+            if (alignHotLoops) asm.Align(16);
             asm.BindLabel(lblSelfTailEntry);
+        }
 
         // Zero-initialize locals that are not unconditionally overwritten in the entry block before any read
         bool zeroedTmp0 = false;
@@ -1293,7 +1899,7 @@ internal static class X64BaselineCompiler
             else
             {
                 if (!zeroedTmp0) { asm.Xor32(Tmp0, Tmp0); zeroedTmp0 = true; }
-                asm.MovStore64(X64Reg.Rbp, lh.StackDisp, Tmp0);
+                asm.MovStore64(frameBase, lh.StackDisp, Tmp0);
             }
         }
 
@@ -1327,7 +1933,7 @@ internal static class X64BaselineCompiler
                 {
                     if (vals[v].RemainingUses > 0 && vals[v].Kind == ValKind.Gpr)
                     {
-                        asm.MovStore64(X64Reg.Rbp, vals[v].StackDisp, cacheGprs[s]);
+                        asm.MovStore64(frameBase, vals[v].StackDisp, cacheGprs[s]);
                         vals[v].Kind = ValKind.Stack;
                     }
                     gprOwner[s] = -1;
@@ -1341,9 +1947,9 @@ internal static class X64BaselineCompiler
                     if (vals[v].RemainingUses > 0 && vals[v].Kind == ValKind.Xmm)
                     {
                         if (fn.ValueTypes[v] == IrType.F32)
-                            asm.MovssStore(X64Reg.Rbp, vals[v].StackDisp, cacheXmms[s]);
+                            asm.MovssStore(frameBase, vals[v].StackDisp, cacheXmms[s]);
                         else
-                            asm.MovsdStore(X64Reg.Rbp, vals[v].StackDisp, cacheXmms[s]);
+                            asm.MovsdStore(frameBase, vals[v].StackDisp, cacheXmms[s]);
                         vals[v].Kind = ValKind.Stack;
                     }
                     xmmOwner[s] = -1;
@@ -1390,14 +1996,14 @@ internal static class X64BaselineCompiler
         void DefineConstI32(int dest, int imm)
         {
             if (dest < 0 || vals[dest].RemainingUses == 0) return;
-            if (vals[dest].MustHome) { asm.MovImm32(Tmp0, imm); DefineGprResult(dest, Tmp0, false); }
+            if (vals[dest].MustHome || vals[dest].GlobalRegPlusOne != 0) { asm.MovImm32(Tmp0, imm); DefineGprResult(dest, Tmp0, false); }
             else { vals[dest].Kind = ValKind.ConstI32; vals[dest].ConstVal = imm; }
         }
 
         void DefineConstI64(int dest, long imm)
         {
             if (dest < 0 || vals[dest].RemainingUses == 0) return;
-            if (vals[dest].MustHome) { asm.MovImm64(Tmp0, imm); DefineGprResult(dest, Tmp0, true); }
+            if (vals[dest].MustHome || vals[dest].GlobalRegPlusOne != 0) { asm.MovImm64(Tmp0, imm); DefineGprResult(dest, Tmp0, true); }
             else { vals[dest].Kind = ValKind.ConstI64; vals[dest].ConstVal = imm; }
         }
 
@@ -1413,7 +2019,7 @@ internal static class X64BaselineCompiler
         {
             if (dest < 0 || vals[dest].RemainingUses == 0) return;
             int bits = BitConverter.SingleToInt32Bits(imm);
-            if (vals[dest].MustHome) { EmitLoadF32Const(FpTmp0, bits); DefineXmmResult(dest, FpTmp0); }
+            if (vals[dest].MustHome || vals[dest].GlobalRegPlusOne != 0) { EmitLoadF32Const(FpTmp0, bits); DefineXmmResult(dest, FpTmp0); }
             else { vals[dest].Kind = ValKind.ConstF32; vals[dest].ConstVal = (uint)bits; }
         }
 
@@ -1429,7 +2035,7 @@ internal static class X64BaselineCompiler
         {
             if (dest < 0 || vals[dest].RemainingUses == 0) return;
             long bits = BitConverter.DoubleToInt64Bits(imm);
-            if (vals[dest].MustHome) { EmitLoadF64Const(FpTmp0, bits); DefineXmmResult(dest, FpTmp0); }
+            if (vals[dest].MustHome || vals[dest].GlobalRegPlusOne != 0) { EmitLoadF64Const(FpTmp0, bits); DefineXmmResult(dest, FpTmp0); }
             else { vals[dest].Kind = ValKind.ConstF64; vals[dest].ConstVal = bits; }
         }
 
@@ -1449,8 +2055,8 @@ internal static class X64BaselineCompiler
                     }
                     break;
                 case ValKind.Stack:
-                    if (is64) asm.MovLoad64(target, X64Reg.Rbp, st.StackDisp);
-                    else asm.MovLoad32(target, X64Reg.Rbp, st.StackDisp);
+                    if (is64) asm.MovLoad64(target, frameBase, st.StackDisp);
+                    else asm.MovLoad32(target, frameBase, st.StackDisp);
                     break;
                 default:
                     throw new InvalidOperationException($"Value v{v} invalid kind {st.Kind}.");
@@ -1489,9 +2095,9 @@ internal static class X64BaselineCompiler
                     break;
                 case ValKind.Stack:
                     if (fn.ValueTypes[v] == IrType.F32)
-                        asm.MovssLoad(target, X64Reg.Rbp, st.StackDisp);
+                        asm.MovssLoad(target, frameBase, st.StackDisp);
                     else
-                        asm.MovsdLoad(target, X64Reg.Rbp, st.StackDisp);
+                        asm.MovsdLoad(target, frameBase, st.StackDisp);
                     break;
                 default:
                     throw new InvalidOperationException($"Value v{v} invalid FP kind {st.Kind}.");
@@ -1521,6 +2127,18 @@ internal static class X64BaselineCompiler
             int avoidReg = -1;
             if (rhsVal >= 0 && rhsVal != lhsVal && vals[rhsVal].Kind is ValKind.Gpr or ValKind.FixedGpr)
                 avoidReg = vals[rhsVal].Reg;
+
+            // 0. Global LSRA physical register target (zero spill/reload across blocks & loops).
+            if (vals[dest].GlobalRegPlusOne != 0)
+            {
+                int gReg = vals[dest].GlobalRegPlusOne - 1;
+                if (avoidReg != gReg)
+                {
+                    isDirectFixed = true;
+                    return (X64Reg)gReg;
+                }
+                return Tmp0;
+            }
 
             // 1. Target Return (Rax) or pinned StoreLocal directly when next instruction consumes this single-use value.
             if (vals[dest].RemainingUses == 1 && curIdx + 1 < instrs.Length)
@@ -1573,6 +2191,12 @@ internal static class X64BaselineCompiler
                 return;
             }
 
+            if (vals[dest].GlobalRegPlusOne != 0)
+            {
+                DefineGprResult(dest, dstReg, is64);
+                return;
+            }
+
             if (!vals[dest].MustHome)
             {
                 for (int s = 0; s < cacheGprs.Length; s++)
@@ -1600,6 +2224,18 @@ internal static class X64BaselineCompiler
             int avoidReg = -1;
             if (rhsVal >= 0 && rhsVal != lhsVal && vals[rhsVal].Kind is ValKind.Xmm or ValKind.FixedXmm)
                 avoidReg = vals[rhsVal].Reg;
+
+            // 0. Global LSRA physical XMM register target.
+            if (vals[dest].GlobalRegPlusOne != 0)
+            {
+                int gReg = vals[dest].GlobalRegPlusOne - 1;
+                if (avoidReg != gReg)
+                {
+                    isDirectFixed = true;
+                    return (X64Xmm)gReg;
+                }
+                return FpTmp0;
+            }
 
             // 1. Target Return (Xmm0 -> Rax) or pinned StoreLocal directly when next instruction consumes this single-use value.
             if (vals[dest].RemainingUses == 1 && curIdx + 1 < instrs.Length)
@@ -1652,6 +2288,12 @@ internal static class X64BaselineCompiler
                 return;
             }
 
+            if (vals[dest].GlobalRegPlusOne != 0)
+            {
+                DefineXmmResult(dest, dstReg);
+                return;
+            }
+
             if (!vals[dest].MustHome)
             {
                 for (int s = 0; s < cacheXmms.Length; s++)
@@ -1672,7 +2314,7 @@ internal static class X64BaselineCompiler
 
         bool CanAliasPinnedLocal(int defIdx, int localIdx, int lastUse)
         {
-            if (lastUse <= defIdx) return false;
+            if (lastUse <= defIdx || lastUse - defIdx > 32) return false;
             for (int k = defIdx + 1; k <= lastUse; k++)
             {
                 var op = instrs[k].Op;
@@ -1694,10 +2336,23 @@ internal static class X64BaselineCompiler
         {
             if (dest < 0 || vals[dest].RemainingUses == 0) return;
 
+            if (vals[dest].GlobalRegPlusOne != 0)
+            {
+                var gReg = (X64Reg)(vals[dest].GlobalRegPlusOne - 1);
+                if (gReg != srcReg)
+                {
+                    if (is64) asm.Mov64(gReg, srcReg);
+                    else asm.Mov32(gReg, srcReg);
+                }
+                vals[dest].Kind = ValKind.FixedGpr;
+                vals[dest].Reg = (byte)gReg;
+                return;
+            }
+
             if (vals[dest].MustHome)
             {
-                if (is64) asm.MovStore64(X64Reg.Rbp, vals[dest].StackDisp, srcReg);
-                else { asm.Movsxd(Tmp4, srcReg); asm.MovStore64(X64Reg.Rbp, vals[dest].StackDisp, Tmp4); }
+                if (is64) asm.MovStore64(frameBase, vals[dest].StackDisp, srcReg);
+                else { asm.Movsxd(Tmp4, srcReg); asm.MovStore64(frameBase, vals[dest].StackDisp, Tmp4); }
                 vals[dest].Kind = ValKind.Stack;
                 return;
             }
@@ -1719,7 +2374,7 @@ internal static class X64BaselineCompiler
                 }
             }
 
-            asm.MovStore64(X64Reg.Rbp, vals[dest].StackDisp, srcReg);
+            asm.MovStore64(frameBase, vals[dest].StackDisp, srcReg);
             vals[dest].Kind = ValKind.Stack;
         }
 
@@ -1728,10 +2383,20 @@ internal static class X64BaselineCompiler
             if (dest < 0 || vals[dest].RemainingUses == 0) return;
             bool isF32 = fn.ValueTypes[dest] == IrType.F32;
 
+            if (vals[dest].GlobalRegPlusOne != 0)
+            {
+                var gXmm = (X64Xmm)(vals[dest].GlobalRegPlusOne - 1);
+                if (gXmm != srcXmm)
+                    asm.Movsd(gXmm, srcXmm);
+                vals[dest].Kind = ValKind.FixedXmm;
+                vals[dest].Reg = (byte)gXmm;
+                return;
+            }
+
             if (vals[dest].MustHome)
             {
-                if (isF32) asm.MovssStore(X64Reg.Rbp, vals[dest].StackDisp, srcXmm);
-                else asm.MovsdStore(X64Reg.Rbp, vals[dest].StackDisp, srcXmm);
+                if (isF32) asm.MovssStore(frameBase, vals[dest].StackDisp, srcXmm);
+                else asm.MovsdStore(frameBase, vals[dest].StackDisp, srcXmm);
                 vals[dest].Kind = ValKind.Stack;
                 return;
             }
@@ -1750,8 +2415,8 @@ internal static class X64BaselineCompiler
                 }
             }
 
-            if (isF32) asm.MovssStore(X64Reg.Rbp, vals[dest].StackDisp, srcXmm);
-            else asm.MovsdStore(X64Reg.Rbp, vals[dest].StackDisp, srcXmm);
+            if (isF32) asm.MovssStore(frameBase, vals[dest].StackDisp, srcXmm);
+            else asm.MovsdStore(frameBase, vals[dest].StackDisp, srcXmm);
             vals[dest].Kind = ValKind.Stack;
         }
 
@@ -1762,11 +2427,11 @@ internal static class X64BaselineCompiler
         ulong curWritableBufMask = 0;
         bool stillInDominatingEntry = true;
 
-        var entryMinByteLen = usesBuffers ? new int[MaxCachedBuffers] : Array.Empty<int>();
-        var curMinByteLen = usesBuffers ? new int[MaxCachedBuffers] : Array.Empty<int>();
-        var curCheckedDyn = usesBuffers ? new CheckedDynEntry[4] : Array.Empty<CheckedDynEntry>();
+        var entryMinByteLen = localBce ? new int[MaxCachedBuffers] : Array.Empty<int>();
+        var curMinByteLen = localBce ? new int[MaxCachedBuffers] : Array.Empty<int>();
+        var curCheckedDyn = localBce ? new CheckedDynEntry[4] : Array.Empty<CheckedDynEntry>();
         int curCheckedDynCount = 0;
-        var curBoundedVals = usesBuffers ? new BoundedValEntry[8] : Array.Empty<BoundedValEntry>();
+        var curBoundedVals = fullBce ? new BoundedValEntry[8] : Array.Empty<BoundedValEntry>();
         int curBoundedCount = 0;
         int fusedShlDest = -1;
         int fusedShlIdxVal = -1;
@@ -1808,7 +2473,7 @@ internal static class X64BaselineCompiler
 
         void RecordBoundsFromBranchFallthrough(IrOp cmpOp, int src0, int src1, bool branchIfTrue, ReadOnlySpan<int> defIdxSpan)
         {
-            if (!usesBuffers) return;
+            if (!fullBce) return;
             if (!TryDecodeBufBound(cmpOp, src0, src1, branchIfTrue, bufLenInfo,
                 out int bVal, out int bBuf, out byte bShift, out int bSub, out bool bStrictLt, out bool bUnsigned))
                 return;
@@ -1843,7 +2508,7 @@ internal static class X64BaselineCompiler
 
         void EmitCheckedBufferExistence(int bufId)
         {
-            ulong bit = (uint)bufId < 64 ? (1UL << bufId) : 0UL;
+            ulong bit = localBce && (uint)bufId < 64 ? (1UL << bufId) : 0UL;
             if (bit == 0 || (curValidBufMask & bit) == 0)
             {
                 asm.CmpMem32Imm(RegCtx, NativeExecContext.OffsetBufferCount, bufId);
@@ -1894,7 +2559,7 @@ internal static class X64BaselineCompiler
             void EmitWritabilityCheckIfNeeded()
             {
                 if (!isWrite) return;
-                ulong bit = (uint)bufId < 64 ? (1UL << bufId) : 0UL;
+                ulong bit = localBce && (uint)bufId < 64 ? (1UL << bufId) : 0UL;
                 if (bit == 0 || (curWritableBufMask & bit) == 0)
                 {
                     EnsureDescLoaded();
@@ -1930,10 +2595,10 @@ internal static class X64BaselineCompiler
                 }
 
                 int reqLen = (int)endOff;
-                bool checkElided = (uint)bufId < MaxCachedBuffers && curMinByteLen[bufId] >= reqLen;
+                bool checkElided = (uint)bufId < (uint)curMinByteLen.Length && curMinByteLen[bufId] >= reqLen;
                 if (!checkElided)
                 {
-                    if ((uint)bufId < MaxCachedBuffers && bufLenReg[bufId] >= 0)
+                    if ((uint)bufId < (uint)bufLenReg.Length && bufLenReg[bufId] >= 0)
                     {
                         asm.CmpImm32((X64Reg)bufLenReg[bufId], reqLen);
                         asm.Jcc(X64Cond.B, lblTrapBufOob);
@@ -1945,14 +2610,14 @@ internal static class X64BaselineCompiler
                         asm.Jcc(X64Cond.B, lblTrapBufOob);
                     }
 
-                    if ((uint)bufId < MaxCachedBuffers)
+                    if ((uint)bufId < (uint)curMinByteLen.Length)
                     {
                         if (reqLen > curMinByteLen[bufId]) curMinByteLen[bufId] = reqLen;
                         if (stillInDominatingEntry && reqLen > entryMinByteLen[bufId]) entryMinByteLen[bufId] = reqLen;
                     }
                 }
 
-                if ((uint)bufId < MaxCachedBuffers && bufPtrReg[bufId] >= 0)
+                if ((uint)bufId < (uint)bufPtrReg.Length && bufPtrReg[bufId] >= 0)
                 {
                     baseReg = (X64Reg)bufPtrReg[bufId];
                 }
@@ -2034,7 +2699,7 @@ internal static class X64BaselineCompiler
                 // Single-branch 64-bit unsigned check: (ulong)(uint)offset32 + (ulong)width > (ulong)ByteLength
                 // Catches both negative offset32 (>= 0x8000_0000) and 32-bit signed overflow without wrapping!
                 asm.Lea(Tmp0, idxReg, width);
-                if ((uint)bufId < MaxCachedBuffers && bufLenReg[bufId] >= 0)
+                if ((uint)bufId < (uint)bufLenReg.Length && bufLenReg[bufId] >= 0)
                 {
                     asm.Cmp64(Tmp0, (X64Reg)bufLenReg[bufId]);
                 }
@@ -2046,24 +2711,27 @@ internal static class X64BaselineCompiler
                 }
                 asm.Jcc(X64Cond.A, lblTrapBufOob);
 
-                bool updatedDyn = false;
-                for (int k = 0; k < curCheckedDynCount; k++)
+                if (curCheckedDyn.Length > 0)
                 {
-                    if (curCheckedDyn[k].BufId == bufId && curCheckedDyn[k].OffsetValId == idxValId)
+                    bool updatedDyn = false;
+                    for (int k = 0; k < curCheckedDynCount; k++)
                     {
-                        if (width > curCheckedDyn[k].Width) curCheckedDyn[k].Width = width;
-                        updatedDyn = true;
-                        break;
+                        if (curCheckedDyn[k].BufId == bufId && curCheckedDyn[k].OffsetValId == idxValId)
+                        {
+                            if (width > curCheckedDyn[k].Width) curCheckedDyn[k].Width = width;
+                            updatedDyn = true;
+                            break;
+                        }
                     }
-                }
-                if (!updatedDyn)
-                {
-                    int slot = curCheckedDynCount < curCheckedDyn.Length ? curCheckedDynCount++ : curCheckedDyn.Length - 1;
-                    curCheckedDyn[slot] = new CheckedDynEntry { BufId = bufId, OffsetValId = idxValId, Width = width };
+                    if (!updatedDyn)
+                    {
+                        int slot = curCheckedDynCount < curCheckedDyn.Length ? curCheckedDynCount++ : curCheckedDyn.Length - 1;
+                        curCheckedDyn[slot] = new CheckedDynEntry { BufId = bufId, OffsetValId = idxValId, Width = width };
+                    }
                 }
             }
 
-            if ((uint)bufId < MaxCachedBuffers && bufPtrReg[bufId] >= 0)
+            if ((uint)bufId < (uint)bufPtrReg.Length && bufPtrReg[bufId] >= 0)
             {
                 baseReg = (X64Reg)bufPtrReg[bufId];
             }
@@ -2250,11 +2918,14 @@ internal static class X64BaselineCompiler
                 for (int r = 6; r <= 9; r++)
                 {
                     if ((savedWinXmmMask & (1u << r)) != 0)
-                        asm.MovupsLoad((X64Xmm)r, X64Reg.Rbp, winXmmSaveDisp![r - 6]);
+                        asm.MovupsLoad((X64Xmm)r, frameBase, winXmmSaveDisp![r - 6]);
                 }
             }
             if (subRsp > 0)
-                asm.Lea(X64Reg.Rsp, X64Reg.Rbp, -savedRegsBytes);
+            {
+                if (omitFp) asm.AddImm64(X64Reg.Rsp, subRsp);
+                else asm.Lea(X64Reg.Rsp, X64Reg.Rbp, -savedRegsBytes);
+            }
             if (saveRdi) asm.Pop(X64Reg.Rdi);
             if (saveRsi) asm.Pop(X64Reg.Rsi);
             if (saveR15) asm.Pop(X64Reg.R15);
@@ -2262,7 +2933,7 @@ internal static class X64BaselineCompiler
             if (saveR13) asm.Pop(X64Reg.R13);
             asm.Pop(X64Reg.R12);
             if (saveRbx) asm.Pop(X64Reg.Rbx);
-            asm.Pop(X64Reg.Rbp);
+            if (!omitFp || saveRbp) asm.Pop(X64Reg.Rbp);
         }
 
         static X64Reg GetCallArgReg(bool win, int idx) => win
@@ -2289,8 +2960,37 @@ internal static class X64BaselineCompiler
                 {
                     if (ins.Dest >= 0 && vals[ins.Dest].RemainingUses > 0)
                     {
-                        vals[ins.Dest].Kind = ValKind.Stack;
-                        vals[ins.Dest].StackDisp = argsBaseDisp - ins.Src0 * 8;
+                        int argDisp = argsBaseDisp - ins.Src0 * 8;
+                        if (vals[ins.Dest].GlobalRegPlusOne != 0)
+                        {
+                            byte gReg = (byte)(vals[ins.Dest].GlobalRegPlusOne - 1);
+                            if (ins.ResultType == IrType.F64)
+                            {
+                                asm.MovsdLoad((X64Xmm)gReg, frameBase, argDisp);
+                                vals[ins.Dest].Kind = ValKind.FixedXmm;
+                            }
+                            else if (ins.ResultType == IrType.F32)
+                            {
+                                asm.MovssLoad((X64Xmm)gReg, frameBase, argDisp);
+                                vals[ins.Dest].Kind = ValKind.FixedXmm;
+                            }
+                            else if (ins.ResultType == IrType.I64)
+                            {
+                                asm.MovLoad64((X64Reg)gReg, frameBase, argDisp);
+                                vals[ins.Dest].Kind = ValKind.FixedGpr;
+                            }
+                            else
+                            {
+                                asm.MovLoad32((X64Reg)gReg, frameBase, argDisp);
+                                vals[ins.Dest].Kind = ValKind.FixedGpr;
+                            }
+                            vals[ins.Dest].Reg = gReg;
+                        }
+                        else
+                        {
+                            vals[ins.Dest].Kind = ValKind.Stack;
+                            vals[ins.Dest].StackDisp = argDisp;
+                        }
                     }
                     break;
                 }
@@ -2300,7 +3000,7 @@ internal static class X64BaselineCompiler
                     ref readonly var lh = ref localHomes[ins.Src0];
                     if (lh.Kind == LocalHomeKind.PinnedGpr)
                     {
-                        if (ins.Dest >= 0 && vals[ins.Dest].RemainingUses > 0 && CanAliasPinnedLocal(i, ins.Src0, lastUseIndex[ins.Dest]))
+                        if (ins.Dest >= 0 && vals[ins.Dest].RemainingUses > 0 && vals[ins.Dest].GlobalRegPlusOne == 0 && CanAliasPinnedLocal(i, ins.Src0, lastUseIndex[ins.Dest]))
                         {
                             vals[ins.Dest].Kind = ValKind.FixedGpr;
                             vals[ins.Dest].Reg = lh.Reg;
@@ -2312,7 +3012,7 @@ internal static class X64BaselineCompiler
                     }
                     else if (lh.Kind == LocalHomeKind.PinnedXmm)
                     {
-                        if (ins.Dest >= 0 && vals[ins.Dest].RemainingUses > 0 && CanAliasPinnedLocal(i, ins.Src0, lastUseIndex[ins.Dest]))
+                        if (ins.Dest >= 0 && vals[ins.Dest].RemainingUses > 0 && vals[ins.Dest].GlobalRegPlusOne == 0 && CanAliasPinnedLocal(i, ins.Src0, lastUseIndex[ins.Dest]))
                         {
                             vals[ins.Dest].Kind = ValKind.FixedXmm;
                             vals[ins.Dest].Reg = lh.Reg;
@@ -2325,25 +3025,25 @@ internal static class X64BaselineCompiler
                     else if (ins.ResultType == IrType.F64)
                     {
                         var dst = PrepareXmmDest(ins.Dest, i, -1, -1, out bool df);
-                        asm.MovsdLoad(dst, X64Reg.Rbp, lh.StackDisp);
+                        asm.MovsdLoad(dst, frameBase, lh.StackDisp);
                         CommitXmmDest(ins.Dest, dst, df);
                     }
                     else if (ins.ResultType == IrType.F32)
                     {
                         var dst = PrepareXmmDest(ins.Dest, i, -1, -1, out bool df);
-                        asm.MovssLoad(dst, X64Reg.Rbp, lh.StackDisp);
+                        asm.MovssLoad(dst, frameBase, lh.StackDisp);
                         CommitXmmDest(ins.Dest, dst, df);
                     }
                     else if (ins.ResultType == IrType.I64)
                     {
                         var dst = PrepareGprDest(ins.Dest, i, -1, -1, out bool df);
-                        asm.MovLoad64(dst, X64Reg.Rbp, lh.StackDisp);
+                        asm.MovLoad64(dst, frameBase, lh.StackDisp);
                         CommitGprDest(ins.Dest, dst, df, true);
                     }
                     else
                     {
                         var dst = PrepareGprDest(ins.Dest, i, -1, -1, out bool df);
-                        asm.MovLoad32(dst, X64Reg.Rbp, lh.StackDisp);
+                        asm.MovLoad32(dst, frameBase, lh.StackDisp);
                         CommitGprDest(ins.Dest, dst, df, false);
                     }
                     break;
@@ -2357,24 +3057,50 @@ internal static class X64BaselineCompiler
                         LoadGprInto(ins.Src1, (X64Reg)lh.Reg, locType == IrType.I64);
                     else if (lh.Kind == LocalHomeKind.PinnedXmm)
                         LoadXmmInto(ins.Src1, (X64Xmm)lh.Reg);
-                    else if (locType == IrType.F64) { var src = GetXmmOrLoad(ins.Src1, FpTmp0); asm.MovsdStore(X64Reg.Rbp, lh.StackDisp, src); }
-                    else if (locType == IrType.F32) { var src = GetXmmOrLoad(ins.Src1, FpTmp0); asm.MovssStore(X64Reg.Rbp, lh.StackDisp, src); }
-                    else if (locType == IrType.I64) { var src = GetGprOrLoad(ins.Src1, Tmp0, true); asm.MovStore64(X64Reg.Rbp, lh.StackDisp, src); }
-                    else if (IsConstI32(ins.Src1, out int storeImm)) { FreeValueIfDead(ins.Src1); asm.MovStoreMemImm32(X64Reg.Rbp, lh.StackDisp, storeImm); }
-                    else { var src = GetGprOrLoad(ins.Src1, Tmp0, false); asm.MovStore32(X64Reg.Rbp, lh.StackDisp, src); }
+                    else if (locType == IrType.F64) { var src = GetXmmOrLoad(ins.Src1, FpTmp0); asm.MovsdStore(frameBase, lh.StackDisp, src); }
+                    else if (locType == IrType.F32) { var src = GetXmmOrLoad(ins.Src1, FpTmp0); asm.MovssStore(frameBase, lh.StackDisp, src); }
+                    else if (locType == IrType.I64) { var src = GetGprOrLoad(ins.Src1, Tmp0, true); asm.MovStore64(frameBase, lh.StackDisp, src); }
+                    else if (IsConstI32(ins.Src1, out int storeImm)) { FreeValueIfDead(ins.Src1); asm.MovStoreMemImm32(frameBase, lh.StackDisp, storeImm); }
+                    else { var src = GetGprOrLoad(ins.Src1, Tmp0, false); asm.MovStore32(frameBase, lh.StackDisp, src); }
                     break;
                 }
 
-                // --- I32 ALU (compute-in-place dest + constant folding + immediate ops) ---
+                // --- I32 ALU (compute-in-place dest + constant folding + immediate ops + O2/O3 LEA peepholes) ---
                 case IrOp.AddI32:
                     if (IsConstI32(ins.Src0, out int ca32) && IsConstI32(ins.Src1, out int cb32))
                     { FreeValueIfDead(ins.Src0); FreeValueIfDead(ins.Src1); DefineConstI32(ins.Dest, unchecked(ca32 + cb32)); }
                     else if (IsConstI32(ins.Src1, out int immR))
-                    { var dst = PrepareGprDest(ins.Dest, i, ins.Src0, -1, out bool df); LoadGprInto(ins.Src0, dst, false); FreeValueIfDead(ins.Src1); asm.AddImm32(dst, immR); CommitGprDest(ins.Dest, dst, df, false); }
+                    {
+                        var dst = PrepareGprDest(ins.Dest, i, ins.Src0, -1, out bool df);
+                        if (enablePeepholes && vals[ins.Src0].Kind is ValKind.Gpr or ValKind.FixedGpr && (X64Reg)vals[ins.Src0].Reg != dst)
+                        { var lhs = GetGprOrLoad(ins.Src0, dst, false); FreeValueIfDead(ins.Src1); asm.Lea32(dst, lhs, immR); }
+                        else
+                        { LoadGprInto(ins.Src0, dst, false); FreeValueIfDead(ins.Src1); asm.AddImm32(dst, immR); }
+                        CommitGprDest(ins.Dest, dst, df, false);
+                    }
                     else if (IsConstI32(ins.Src0, out int immL))
-                    { var dst = PrepareGprDest(ins.Dest, i, ins.Src1, -1, out bool df); FreeValueIfDead(ins.Src0); LoadGprInto(ins.Src1, dst, false); asm.AddImm32(dst, immL); CommitGprDest(ins.Dest, dst, df, false); }
+                    {
+                        var dst = PrepareGprDest(ins.Dest, i, ins.Src1, -1, out bool df);
+                        FreeValueIfDead(ins.Src0);
+                        if (enablePeepholes && vals[ins.Src1].Kind is ValKind.Gpr or ValKind.FixedGpr && (X64Reg)vals[ins.Src1].Reg != dst)
+                        { var rhs = GetGprOrLoad(ins.Src1, dst, false); asm.Lea32(dst, rhs, immL); }
+                        else
+                        { LoadGprInto(ins.Src1, dst, false); asm.AddImm32(dst, immL); }
+                        CommitGprDest(ins.Dest, dst, df, false);
+                    }
                     else
-                    { var dst = PrepareGprDest(ins.Dest, i, ins.Src0, ins.Src1, out bool df); LoadGprInto(ins.Src0, dst, false); var rhs = GetGprOrLoad(ins.Src1, Tmp1, false); asm.Add32(dst, rhs); CommitGprDest(ins.Dest, dst, df, false); }
+                    {
+                        var dst = PrepareGprDest(ins.Dest, i, ins.Src0, ins.Src1, out bool df);
+                        if (enablePeepholes
+                            && vals[ins.Src0].Kind is ValKind.Gpr or ValKind.FixedGpr
+                            && vals[ins.Src1].Kind is ValKind.Gpr or ValKind.FixedGpr
+                            && (X64Reg)vals[ins.Src0].Reg != dst
+                            && (X64Reg)vals[ins.Src1].Reg != dst)
+                        { var lhs = GetGprOrLoad(ins.Src0, dst, false); var rhs = GetGprOrLoad(ins.Src1, Tmp1, false); asm.Lea32Sib(dst, lhs, rhs); }
+                        else
+                        { LoadGprInto(ins.Src0, dst, false); var rhs = GetGprOrLoad(ins.Src1, Tmp1, false); asm.Add32(dst, rhs); }
+                        CommitGprDest(ins.Dest, dst, df, false);
+                    }
                     break;
 
                 case IrOp.SubI32:
@@ -2387,7 +3113,7 @@ internal static class X64BaselineCompiler
                         FreeValueIfDead(ins.Src1);
                         asm.SubImm32(dst, subImm);
                         CommitGprDest(ins.Dest, dst, df, false);
-                        if (usesBuffers && subImm >= 0 && ins.Dest >= 0 && bufLenInfo[ins.Dest].BufIdPlusOne == 0 && bufLenInfo[ins.Src0].BufIdPlusOne != 0)
+                        if (fullBce && subImm >= 0 && ins.Dest >= 0 && bufLenInfo[ins.Dest].BufIdPlusOne == 0 && bufLenInfo[ins.Src0].BufIdPlusOne != 0)
                         {
                             long newSub = (long)bufLenInfo[ins.Src0].SubConst + subImm;
                             if (newSub <= 0x3FFF_FFFF)
@@ -2402,9 +3128,27 @@ internal static class X64BaselineCompiler
                     if (IsConstI32(ins.Src0, out int ma32) && IsConstI32(ins.Src1, out int mb32))
                     { FreeValueIfDead(ins.Src0); FreeValueIfDead(ins.Src1); DefineConstI32(ins.Dest, unchecked(ma32 * mb32)); }
                     else if (IsConstI32(ins.Src1, out int mulImmR))
-                    { var dst = PrepareGprDest(ins.Dest, i, ins.Src0, -1, out bool df); var lhs = GetGprOrLoad(ins.Src0, dst, false); FreeValueIfDead(ins.Src1); asm.ImulImm32(dst, lhs, mulImmR); CommitGprDest(ins.Dest, dst, df, false); }
+                    {
+                        var dst = PrepareGprDest(ins.Dest, i, ins.Src0, -1, out bool df);
+                        var lhs = GetGprOrLoad(ins.Src0, dst, false);
+                        FreeValueIfDead(ins.Src1);
+                        if (enablePeepholes && mulImmR is 3 or 5 or 9)
+                            asm.Lea32Sib(dst, lhs, lhs, mulImmR == 3 ? 1 : (mulImmR == 5 ? 2 : 3));
+                        else
+                            asm.ImulImm32(dst, lhs, mulImmR);
+                        CommitGprDest(ins.Dest, dst, df, false);
+                    }
                     else if (IsConstI32(ins.Src0, out int mulImmL))
-                    { var dst = PrepareGprDest(ins.Dest, i, ins.Src1, -1, out bool df); FreeValueIfDead(ins.Src0); var rhs = GetGprOrLoad(ins.Src1, dst, false); asm.ImulImm32(dst, rhs, mulImmL); CommitGprDest(ins.Dest, dst, df, false); }
+                    {
+                        var dst = PrepareGprDest(ins.Dest, i, ins.Src1, -1, out bool df);
+                        FreeValueIfDead(ins.Src0);
+                        var rhs = GetGprOrLoad(ins.Src1, dst, false);
+                        if (enablePeepholes && mulImmL is 3 or 5 or 9)
+                            asm.Lea32Sib(dst, rhs, rhs, mulImmL == 3 ? 1 : (mulImmL == 5 ? 2 : 3));
+                        else
+                            asm.ImulImm32(dst, rhs, mulImmL);
+                        CommitGprDest(ins.Dest, dst, df, false);
+                    }
                     else
                     { var dst = PrepareGprDest(ins.Dest, i, ins.Src0, ins.Src1, out bool df); LoadGprInto(ins.Src0, dst, false); var rhs = GetGprOrLoad(ins.Src1, Tmp1, false); asm.Imul32(dst, rhs); CommitGprDest(ins.Dest, dst, df, false); }
                     break;
@@ -2464,10 +3208,10 @@ internal static class X64BaselineCompiler
                         else
                         {
                             uint ad = (uint)(constDiv < 0 ? -constDiv : constDiv);
-                            LoadGprInto(ins.Src0, Tmp3, false);
                             if ((ad & (ad - 1)) == 0)
                             {
                                 int k = BitOperations.TrailingZeroCount(ad);
+                                LoadGprInto(ins.Src0, Tmp3, false);
                                 asm.Mov32(Tmp0, Tmp3);
                                 asm.Sar32Imm(Tmp0, 31);
                                 asm.Shr32Imm(Tmp0, (byte)(32 - k));
@@ -2485,9 +3229,10 @@ internal static class X64BaselineCompiler
                                     DefineGprResult(ins.Dest, Tmp0, false);
                                 }
                             }
-                            else
+                            else if (enableMagicDiv)
                             {
                                 long m = (long)(ulong.MaxValue / ad + 1);
+                                LoadGprInto(ins.Src0, Tmp3, false);
                                 asm.Movsxd(X64Reg.Rax, Tmp3);
                                 asm.MovImm64(Tmp1, m);
                                 asm.ImulOne64(Tmp1);
@@ -2505,6 +3250,14 @@ internal static class X64BaselineCompiler
                                     if (constDiv < 0) asm.Neg32(X64Reg.Rdx);
                                     DefineGprResult(ins.Dest, X64Reg.Rdx, false);
                                 }
+                            }
+                            else
+                            {
+                                LoadGprInto(ins.Src0, X64Reg.Rax, false);
+                                asm.Cdq();
+                                asm.MovImm32(Tmp1, constDiv);
+                                asm.Idiv32(Tmp1);
+                                DefineGprResult(ins.Dest, isRem ? X64Reg.Rdx : X64Reg.Rax, false);
                             }
                         }
                     }
@@ -2562,7 +3315,7 @@ internal static class X64BaselineCompiler
                             else asm.Shr32Imm(dst, (byte)k);
                             CommitGprDest(ins.Dest, dst, df, false);
                         }
-                        else
+                        else if (enableMagicDiv)
                         {
                             ulong m = ulong.MaxValue / ud + 1;
                             LoadGprInto(ins.Src0, Tmp3, false);
@@ -2579,6 +3332,14 @@ internal static class X64BaselineCompiler
                             {
                                 DefineGprResult(ins.Dest, X64Reg.Rdx, false);
                             }
+                        }
+                        else
+                        {
+                            LoadGprInto(ins.Src0, X64Reg.Rax, false);
+                            asm.Xor32(X64Reg.Rdx, X64Reg.Rdx);
+                            asm.MovImm32(Tmp1, (int)ud);
+                            asm.Div32(Tmp1);
+                            DefineGprResult(ins.Dest, isRem ? X64Reg.Rdx : X64Reg.Rax, false);
                         }
                     }
                     else
@@ -2625,7 +3386,7 @@ internal static class X64BaselineCompiler
                     {
                         int sh = shlImm & 31;
                         bool canFuse = false;
-                        if (usesBuffers && sh is >= 1 and <= 3 && ins.Dest >= 0
+                        if (fullBce && sh is >= 1 and <= 3 && ins.Dest >= 0
                             && vals[ins.Dest].RemainingUses == 1 && !vals[ins.Dest].MustHome
                             && i + 1 < instrs.Length)
                         {
@@ -2669,7 +3430,7 @@ internal static class X64BaselineCompiler
                             FreeValueIfDead(ins.Src1);
                             asm.Shl32Imm(dst, (byte)sh);
                             CommitGprDest(ins.Dest, dst, df, false);
-                            if (usesBuffers && sh is >= 1 and <= 3 && ins.Dest >= 0)
+                            if (fullBce && sh is >= 1 and <= 3 && ins.Dest >= 0)
                                 shlConstInfo[ins.Dest] = new ShlConstInfo { IdxVal = ins.Src0, Shift = (byte)sh };
                         }
                     }
@@ -2692,7 +3453,7 @@ internal static class X64BaselineCompiler
                         FreeValueIfDead(ins.Src1);
                         asm.Shr32Imm(dst, (byte)(shrImm & 31));
                         CommitGprDest(ins.Dest, dst, df, false);
-                        if (usesBuffers && ins.Dest >= 0 && bufLenInfo[ins.Dest].BufIdPlusOne == 0
+                        if (fullBce && ins.Dest >= 0 && bufLenInfo[ins.Dest].BufIdPlusOne == 0
                             && bufLenInfo[ins.Src0].BufIdPlusOne != 0 && bufLenInfo[ins.Src0].SubConst == 0)
                         {
                             int totalShift = bufLenInfo[ins.Src0].Shift + (shrImm & 31);
@@ -2764,11 +3525,37 @@ internal static class X64BaselineCompiler
                     if (IsConstI64(ins.Src0, out long ca64) && IsConstI64(ins.Src1, out long cb64))
                     { FreeValueIfDead(ins.Src0); FreeValueIfDead(ins.Src1); DefineConstI64(ins.Dest, unchecked(ca64 + cb64)); }
                     else if (IsConstI64(ins.Src1, out long a64Imm) && a64Imm >= int.MinValue && a64Imm <= int.MaxValue)
-                    { var dst = PrepareGprDest(ins.Dest, i, ins.Src0, -1, out bool df); LoadGprInto(ins.Src0, dst, true); FreeValueIfDead(ins.Src1); asm.AddImm64(dst, (int)a64Imm); CommitGprDest(ins.Dest, dst, df, true); }
+                    {
+                        var dst = PrepareGprDest(ins.Dest, i, ins.Src0, -1, out bool df);
+                        if (enablePeepholes && vals[ins.Src0].Kind is ValKind.Gpr or ValKind.FixedGpr && (X64Reg)vals[ins.Src0].Reg != dst)
+                        { var lhs = GetGprOrLoad(ins.Src0, dst, true); FreeValueIfDead(ins.Src1); asm.Lea(dst, lhs, (int)a64Imm); }
+                        else
+                        { LoadGprInto(ins.Src0, dst, true); FreeValueIfDead(ins.Src1); asm.AddImm64(dst, (int)a64Imm); }
+                        CommitGprDest(ins.Dest, dst, df, true);
+                    }
                     else if (IsConstI64(ins.Src0, out long a64ImmL) && a64ImmL >= int.MinValue && a64ImmL <= int.MaxValue)
-                    { var dst = PrepareGprDest(ins.Dest, i, ins.Src1, -1, out bool df); FreeValueIfDead(ins.Src0); LoadGprInto(ins.Src1, dst, true); asm.AddImm64(dst, (int)a64ImmL); CommitGprDest(ins.Dest, dst, df, true); }
+                    {
+                        var dst = PrepareGprDest(ins.Dest, i, ins.Src1, -1, out bool df);
+                        FreeValueIfDead(ins.Src0);
+                        if (enablePeepholes && vals[ins.Src1].Kind is ValKind.Gpr or ValKind.FixedGpr && (X64Reg)vals[ins.Src1].Reg != dst)
+                        { var rhs = GetGprOrLoad(ins.Src1, dst, true); asm.Lea(dst, rhs, (int)a64ImmL); }
+                        else
+                        { LoadGprInto(ins.Src1, dst, true); asm.AddImm64(dst, (int)a64ImmL); }
+                        CommitGprDest(ins.Dest, dst, df, true);
+                    }
                     else
-                    { var dst = PrepareGprDest(ins.Dest, i, ins.Src0, ins.Src1, out bool df); LoadGprInto(ins.Src0, dst, true); var rhs = GetGprOrLoad(ins.Src1, Tmp1, true); asm.Add64(dst, rhs); CommitGprDest(ins.Dest, dst, df, true); }
+                    {
+                        var dst = PrepareGprDest(ins.Dest, i, ins.Src0, ins.Src1, out bool df);
+                        if (enablePeepholes
+                            && vals[ins.Src0].Kind is ValKind.Gpr or ValKind.FixedGpr
+                            && vals[ins.Src1].Kind is ValKind.Gpr or ValKind.FixedGpr
+                            && (X64Reg)vals[ins.Src0].Reg != dst
+                            && (X64Reg)vals[ins.Src1].Reg != dst)
+                        { var lhs = GetGprOrLoad(ins.Src0, dst, true); var rhs = GetGprOrLoad(ins.Src1, Tmp1, true); asm.LeaSib(dst, lhs, rhs); }
+                        else
+                        { LoadGprInto(ins.Src0, dst, true); var rhs = GetGprOrLoad(ins.Src1, Tmp1, true); asm.Add64(dst, rhs); }
+                        CommitGprDest(ins.Dest, dst, df, true);
+                    }
                     break;
                 case IrOp.SubI64:
                     if (IsConstI64(ins.Src0, out long sa64) && IsConstI64(ins.Src1, out long sb64))
@@ -2782,9 +3569,27 @@ internal static class X64BaselineCompiler
                     if (IsConstI64(ins.Src0, out long ma64) && IsConstI64(ins.Src1, out long mb64))
                     { FreeValueIfDead(ins.Src0); FreeValueIfDead(ins.Src1); DefineConstI64(ins.Dest, unchecked(ma64 * mb64)); }
                     else if (IsConstI64(ins.Src1, out long m64ImmR) && m64ImmR >= int.MinValue && m64ImmR <= int.MaxValue)
-                    { var dst = PrepareGprDest(ins.Dest, i, ins.Src0, -1, out bool df); var lhs = GetGprOrLoad(ins.Src0, dst, true); FreeValueIfDead(ins.Src1); asm.ImulImm64(dst, lhs, (int)m64ImmR); CommitGprDest(ins.Dest, dst, df, true); }
+                    {
+                        var dst = PrepareGprDest(ins.Dest, i, ins.Src0, -1, out bool df);
+                        var lhs = GetGprOrLoad(ins.Src0, dst, true);
+                        FreeValueIfDead(ins.Src1);
+                        if (enablePeepholes && m64ImmR is 3 or 5 or 9)
+                            asm.LeaSib(dst, lhs, lhs, m64ImmR == 3 ? 1 : (m64ImmR == 5 ? 2 : 3));
+                        else
+                            asm.ImulImm64(dst, lhs, (int)m64ImmR);
+                        CommitGprDest(ins.Dest, dst, df, true);
+                    }
                     else if (IsConstI64(ins.Src0, out long m64ImmL) && m64ImmL >= int.MinValue && m64ImmL <= int.MaxValue)
-                    { var dst = PrepareGprDest(ins.Dest, i, ins.Src1, -1, out bool df); FreeValueIfDead(ins.Src0); var rhs = GetGprOrLoad(ins.Src1, dst, true); asm.ImulImm64(dst, rhs, (int)m64ImmL); CommitGprDest(ins.Dest, dst, df, true); }
+                    {
+                        var dst = PrepareGprDest(ins.Dest, i, ins.Src1, -1, out bool df);
+                        FreeValueIfDead(ins.Src0);
+                        var rhs = GetGprOrLoad(ins.Src1, dst, true);
+                        if (enablePeepholes && m64ImmL is 3 or 5 or 9)
+                            asm.LeaSib(dst, rhs, rhs, m64ImmL == 3 ? 1 : (m64ImmL == 5 ? 2 : 3));
+                        else
+                            asm.ImulImm64(dst, rhs, (int)m64ImmL);
+                        CommitGprDest(ins.Dest, dst, df, true);
+                    }
                     else
                     { var dst = PrepareGprDest(ins.Dest, i, ins.Src0, ins.Src1, out bool df); LoadGprInto(ins.Src0, dst, true); var rhs = GetGprOrLoad(ins.Src1, Tmp1, true); asm.Imul64(dst, rhs); CommitGprDest(ins.Dest, dst, df, true); }
                     break;
@@ -3253,7 +4058,7 @@ internal static class X64BaselineCompiler
                         {
                             int disp = addSt.StackDisp;
                             FreeValueIfDead(ins.Src2);
-                            asm.Vfmadd213ssMem(FpTmp0, mulReg, X64Reg.Rbp, disp);
+                            asm.Vfmadd213ssMem(FpTmp0, mulReg, frameBase, disp);
                         }
                         DefineXmmResult(ins.Dest, FpTmp0);
                     }
@@ -3381,7 +4186,7 @@ internal static class X64BaselineCompiler
                         {
                             int disp = addSt.StackDisp;
                             FreeValueIfDead(ins.Src2);
-                            asm.Vfmadd213sdMem(FpTmp0, mulReg, X64Reg.Rbp, disp);
+                            asm.Vfmadd213sdMem(FpTmp0, mulReg, frameBase, disp);
                         }
                         DefineXmmResult(ins.Dest, FpTmp0);
                     }
@@ -3850,7 +4655,7 @@ internal static class X64BaselineCompiler
                     if (ins.Dest >= 0 && vals[ins.Dest].RemainingUses > 0)
                     {
                         var dst = PrepareGprDest(ins.Dest, i, -1, -1, out bool df);
-                        if ((uint)ins.Aux < MaxCachedBuffers && bufLenReg[ins.Aux] >= 0)
+                        if ((uint)ins.Aux < (uint)bufLenReg.Length && bufLenReg[ins.Aux] >= 0)
                         {
                             var lenReg = (X64Reg)bufLenReg[ins.Aux];
                             if (dst != lenReg)
@@ -4211,6 +5016,8 @@ internal static class X64BaselineCompiler
                     stillInDominatingEntry = false;
                     ResetBlockBufferState(restoreEntryMetadata: true);
                     SpillAllLiveRegs();
+                    if (alignHotLoops && !isLoopHeader.IsEmpty && isLoopHeader[ins.Src0])
+                        asm.Align(16);
                     asm.BindLabel(irLabels[ins.Src0]);
                     break;
                 case IrOp.Jump:
@@ -4376,7 +5183,15 @@ internal static class X64BaselineCompiler
                         }
                     }
 
-                    asm.CallLabel(funcEntryLabels[ins.Aux]);
+                    if (indirectCrossFunctionCalls && ins.Aux != fn.Id)
+                    {
+                        asm.MovLoad64(Tmp0, RegCtx, NativeExecContext.OffsetLocalFunctions);
+                        asm.CallMem(Tmp0, ins.Aux * 8);
+                    }
+                    else
+                    {
+                        asm.CallLabel(funcEntryLabels[ins.Aux]);
+                    }
                     asm.CmpMem32Imm(RegCtx, NativeExecContext.OffsetTrapCode, 0);
                     asm.Jcc(X64Cond.NE, lblEpilogueDec);
 
@@ -4430,7 +5245,7 @@ internal static class X64BaselineCompiler
                             if ((argUsedMask & (1u << a)) != 0)
                             {
                                 asm.MovLoad64(Tmp0, X64Reg.Rsp, 32 + a * 8);
-                                asm.MovStore64(X64Reg.Rbp, argsBaseDisp - a * 8, Tmp0);
+                                asm.MovStore64(frameBase, argsBaseDisp - a * 8, Tmp0);
                             }
                         }
                         asm.Jmp(lblSelfTailEntry);
@@ -4454,7 +5269,7 @@ internal static class X64BaselineCompiler
                             if (argIds.Length > 0) asm.MovLoad64(X64Reg.Rdx, X64Reg.Rsp, 32);
                             if (argIds.Length > 1) asm.MovLoad64(X64Reg.R8, X64Reg.Rsp, 40);
                             if (argIds.Length > 2) asm.MovLoad64(X64Reg.R9, X64Reg.Rsp, 48);
-                            if (argIds.Length > 3) { asm.MovLoad64(Tmp0, X64Reg.Rsp, 56); asm.MovStore64(X64Reg.Rbp, 48, Tmp0); }
+                            if (argIds.Length > 3) { asm.MovLoad64(Tmp0, X64Reg.Rsp, 56); asm.MovStore64(frameBase, winArg3Disp, Tmp0); }
                         }
                         else
                         {
@@ -4468,8 +5283,17 @@ internal static class X64BaselineCompiler
                         if (needsRecursionGuard)
                             asm.AddMem32Imm(RegCtx, NativeExecContext.OffsetRecursionDepth, -1);
 
+                        if (indirectCrossFunctionCalls)
+                        {
+                            asm.MovLoad64(Tmp0, RegCtx, NativeExecContext.OffsetLocalFunctions);
+                            asm.MovLoad64(Tmp0, Tmp0, ins.Aux * 8);
+                        }
+
                         EmitRestoreFrameAndPop();
-                        asm.Jmp(funcEntryLabels[ins.Aux]);
+                        if (indirectCrossFunctionCalls)
+                            asm.JmpReg(Tmp0);
+                        else
+                            asm.Jmp(funcEntryLabels[ins.Aux]);
                     }
                     break;
                 }
@@ -4592,13 +5416,50 @@ internal static class X64BaselineCompiler
         }
 
         EmitTrapStub(lblTrapStackOverflow, TrapKind.StackOverflow, false);
-        EmitTrapStub(lblTrapDivZero, TrapKind.DivideByZero, true);
-        EmitTrapStub(lblTrapIntOverflow, TrapKind.IntegerOverflow, true);
-        EmitTrapStub(lblTrapInvalidBuf, TrapKind.InvalidBufferId, true);
-        EmitTrapStub(lblTrapReadOnlyBuf, TrapKind.ReadOnlyBuffer, true);
-        EmitTrapStub(lblTrapBufOob, TrapKind.BufferOutOfBounds, true);
-        EmitTrapStub(lblTrapDataOob, TrapKind.DataOutOfBounds, true);
-        EmitTrapStub(lblTrapFuel, TrapKind.FuelExhausted, true);
+
+        int referencedDecTraps =
+            (asm.IsLabelReferenced(lblTrapDivZero) ? 1 : 0)
+            + (asm.IsLabelReferenced(lblTrapIntOverflow) ? 1 : 0)
+            + (asm.IsLabelReferenced(lblTrapInvalidBuf) ? 1 : 0)
+            + (asm.IsLabelReferenced(lblTrapReadOnlyBuf) ? 1 : 0)
+            + (asm.IsLabelReferenced(lblTrapBufOob) ? 1 : 0)
+            + (asm.IsLabelReferenced(lblTrapDataOob) ? 1 : 0)
+            + (asm.IsLabelReferenced(lblTrapFuel) ? 1 : 0);
+
+        if (opt.ShareTrapStubs && referencedDecTraps >= 2)
+        {
+            int lblTrapShared = asm.CreateLabel();
+            asm.BindLabel(lblTrapShared);
+            asm.MovStore32(RegCtx, NativeExecContext.OffsetTrapCode, X64Reg.Rax);
+            asm.Xor32(X64Reg.Rax, X64Reg.Rax);
+            asm.Jmp(lblEpilogueDec);
+
+            void EmitCompactTrapStub(int lbl, TrapKind kind)
+            {
+                if (!asm.IsLabelReferenced(lbl)) return;
+                asm.BindLabel(lbl);
+                asm.MovImm32(X64Reg.Rax, (int)kind);
+                asm.Jmp(lblTrapShared);
+            }
+
+            EmitCompactTrapStub(lblTrapDivZero, TrapKind.DivideByZero);
+            EmitCompactTrapStub(lblTrapIntOverflow, TrapKind.IntegerOverflow);
+            EmitCompactTrapStub(lblTrapInvalidBuf, TrapKind.InvalidBufferId);
+            EmitCompactTrapStub(lblTrapReadOnlyBuf, TrapKind.ReadOnlyBuffer);
+            EmitCompactTrapStub(lblTrapBufOob, TrapKind.BufferOutOfBounds);
+            EmitCompactTrapStub(lblTrapDataOob, TrapKind.DataOutOfBounds);
+            EmitCompactTrapStub(lblTrapFuel, TrapKind.FuelExhausted);
+        }
+        else
+        {
+            EmitTrapStub(lblTrapDivZero, TrapKind.DivideByZero, true);
+            EmitTrapStub(lblTrapIntOverflow, TrapKind.IntegerOverflow, true);
+            EmitTrapStub(lblTrapInvalidBuf, TrapKind.InvalidBufferId, true);
+            EmitTrapStub(lblTrapReadOnlyBuf, TrapKind.ReadOnlyBuffer, true);
+            EmitTrapStub(lblTrapBufOob, TrapKind.BufferOutOfBounds, true);
+            EmitTrapStub(lblTrapDataOob, TrapKind.DataOutOfBounds, true);
+            EmitTrapStub(lblTrapFuel, TrapKind.FuelExhausted, true);
+        }
 
         // --- 16-Byte Aligned Vector Sign Masks (for Andpd/Xorpd/Andps/Xorps Abs/Neg) ---
         if (absMaskLabel >= 0 || negMaskLabel >= 0 || absMaskF32Label >= 0 || negMaskF32Label >= 0)

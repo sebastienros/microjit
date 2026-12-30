@@ -474,8 +474,14 @@ internal sealed class Arm64Assembler
     public void Add(bool is64, Arm64Reg d, Arm64Reg n, Arm64Reg m)
         => EmitU32((is64 ? 0x8B00_0000u : 0x0B00_0000u) | ((uint)m << 16) | ((uint)n << 5) | (uint)d);
 
+    public void AddShifted(bool is64, Arm64Reg d, Arm64Reg n, Arm64Reg m, int shiftType, int shift)
+        => EmitU32((is64 ? 0x8B00_0000u : 0x0B00_0000u) | ((uint)(shiftType & 3) << 22) | ((uint)m << 16) | ((uint)(shift & (is64 ? 63 : 31)) << 10) | ((uint)n << 5) | (uint)d);
+
     public void Sub(bool is64, Arm64Reg d, Arm64Reg n, Arm64Reg m)
         => EmitU32((is64 ? 0xCB00_0000u : 0x4B00_0000u) | ((uint)m << 16) | ((uint)n << 5) | (uint)d);
+
+    public void SubShifted(bool is64, Arm64Reg d, Arm64Reg n, Arm64Reg m, int shiftType, int shift)
+        => EmitU32((is64 ? 0xCB00_0000u : 0x4B00_0000u) | ((uint)(shiftType & 3) << 22) | ((uint)m << 16) | ((uint)(shift & (is64 ? 63 : 31)) << 10) | ((uint)n << 5) | (uint)d);
 
     public void Cmp(bool is64, Arm64Reg n, Arm64Reg m)
         => EmitU32((is64 ? 0xEB00_0000u : 0x6B00_0000u) | ((uint)m << 16) | ((uint)n << 5) | (uint)Arm64Reg.Xzr);
@@ -483,11 +489,20 @@ internal sealed class Arm64Assembler
     public void And(bool is64, Arm64Reg d, Arm64Reg n, Arm64Reg m)
         => EmitU32((is64 ? 0x8A00_0000u : 0x0A00_0000u) | ((uint)m << 16) | ((uint)n << 5) | (uint)d);
 
+    public void AndShifted(bool is64, Arm64Reg d, Arm64Reg n, Arm64Reg m, int shiftType, int shift)
+        => EmitU32((is64 ? 0x8A00_0000u : 0x0A00_0000u) | ((uint)(shiftType & 3) << 22) | ((uint)m << 16) | ((uint)(shift & (is64 ? 63 : 31)) << 10) | ((uint)n << 5) | (uint)d);
+
     public void Orr(bool is64, Arm64Reg d, Arm64Reg n, Arm64Reg m)
         => EmitU32((is64 ? 0xAA00_0000u : 0x2A00_0000u) | ((uint)m << 16) | ((uint)n << 5) | (uint)d);
 
+    public void OrrShifted(bool is64, Arm64Reg d, Arm64Reg n, Arm64Reg m, int shiftType, int shift)
+        => EmitU32((is64 ? 0xAA00_0000u : 0x2A00_0000u) | ((uint)(shiftType & 3) << 22) | ((uint)m << 16) | ((uint)(shift & (is64 ? 63 : 31)) << 10) | ((uint)n << 5) | (uint)d);
+
     public void Eor(bool is64, Arm64Reg d, Arm64Reg n, Arm64Reg m)
         => EmitU32((is64 ? 0xCA00_0000u : 0x4A00_0000u) | ((uint)m << 16) | ((uint)n << 5) | (uint)d);
+
+    public void EorShifted(bool is64, Arm64Reg d, Arm64Reg n, Arm64Reg m, int shiftType, int shift)
+        => EmitU32((is64 ? 0xCA00_0000u : 0x4A00_0000u) | ((uint)(shiftType & 3) << 22) | ((uint)m << 16) | ((uint)(shift & (is64 ? 63 : 31)) << 10) | ((uint)n << 5) | (uint)d);
 
     public void Tst(bool is64, Arm64Reg n, Arm64Reg m)
         => EmitU32((is64 ? 0xEA00_0000u : 0x6A00_0000u) | ((uint)m << 16) | ((uint)n << 5) | (uint)Arm64Reg.Xzr);
@@ -500,6 +515,9 @@ internal sealed class Arm64Assembler
 
     public void Umulh(Arm64Reg d, Arm64Reg n, Arm64Reg m)
         => EmitU32(0x9BC0_7C00u | ((uint)m << 16) | ((uint)n << 5) | (uint)d);
+
+    public void Madd(bool is64, Arm64Reg d, Arm64Reg n, Arm64Reg m, Arm64Reg a)
+        => EmitU32((is64 ? 0x9B00_0000u : 0x1B00_0000u) | ((uint)m << 16) | ((uint)a << 10) | ((uint)n << 5) | (uint)d);
 
     public void Msub(bool is64, Arm64Reg d, Arm64Reg n, Arm64Reg m, Arm64Reg a)
         => EmitU32((is64 ? 0x9B00_8000u : 0x1B00_8000u) | ((uint)m << 16) | ((uint)a << 10) | ((uint)n << 5) | (uint)d);

@@ -157,6 +157,19 @@ public readonly struct CompilationOptions
     /// Also enabled automatically when <c>MICROJIT_PERF_MAP=1</c> or <c>PERF_BUILDID_DIR</c> is set in the environment.
     /// </summary>
     public bool EmitPerfMap { get; init; }
+
+    /// <summary>
+    /// Gets or sets the optimization preset or custom <see cref="OptimizationOptions"/> controlling compile-time,
+    /// runtime-speed, and code-size trade-offs (<see cref="OptimizationLevel.O1"/> by default).
+    /// </summary>
+    public OptimizationOptions Optimization { get; init; }
+
+    /// <summary>
+    /// Gets or sets optional per-function adaptive tiered compilation settings (<see cref="TieringOptions.Disabled"/> by default).
+    /// When enabled, functions begin at <see cref="TieringOptions.InitialTier"/> (or <see cref="TieringOptions.LoopInitialTier"/>
+    /// for functions containing loops) and automatically recompile at higher optimization levels as they become hot.
+    /// </summary>
+    public TieringOptions Tiering { get; init; }
 }
 
 /// <summary>

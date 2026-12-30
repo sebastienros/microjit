@@ -274,7 +274,7 @@ static void Require(bool condition, string message)
     listener.RecordObservableInstruments();
 
     var stats = JitCompiler.GetMemoryStats();
-    Require(publishedCount == 12, $"Expected 12 published MicroJit instruments, got {publishedCount}");
+    Require(publishedCount == 13, $"Expected 13 published MicroJit instruments, got {publishedCount}");
     Require(observedCompiled == stats.TotalModulesCompiled && stats.TotalModulesCompiled >= 7,
         $"Expected TotalModulesCompiled >= 7 matching meter, got stats={stats.TotalModulesCompiled}, meter={observedCompiled}");
     Require(stats.MappedExecutableBytes > 0, $"Expected MappedExecutableBytes > 0, got {stats.MappedExecutableBytes}");
@@ -352,9 +352,9 @@ static void Require(bool condition, string message)
     Console.WriteLine($"  [PASS] Trap-free direct-F64 ABI + direct libm transcendentals in NativeAOT: {actualSess:F6}");
 }
 
-// 11. F32 + FMA + Select + Auto-Vectorized InvokeBatch SIMD + 8-arg Expressions + TailCall + RegisterUnmanaged in NativeAOT
+// 11. F32 + FMA + Select + Lazy Auto-Vectorized InvokeBatch SIMD + 8-arg Expressions + TailCall + RegisterUnmanaged in NativeAOT
 {
-    // (a) Single (float) + Fma + Select + Auto-vectorized SIMD batch execution (InvokeBatch)
+    // (a) Single (float) + Fma + Select + Lazy Auto-vectorized SIMD batch execution (InvokeBatch)
     var fx = JitExpression.Parameter<float>("fx");
     var fy = JitExpression.Parameter<float>("fy");
     var fz = JitExpression.Parameter<float>("fz");
@@ -367,13 +367,14 @@ static void Require(bool condition, string message)
 
     using var compiledF32 = f32Expr.Compile();
     Require(compiledF32.UsesDirectAbi && !compiledF32.UsesDirectF64Abi, "Expected DirectAbiKind.F32 in NativeAOT!");
-    Require(compiledF32.HasSimdBatchKernel, "Expected auto-vectorized SIMD batch kernel for F32 DAG in NativeAOT!");
+    Require(compiledF32.CanCompileSimdBatchKernel && !compiledF32.HasSimdBatchKernel, "Expected lazy SIMD batch kernel eligibility at O1 before first InvokeBatch!");
 
     float[] c0 = [4f, -1.5f, 3f, -8f, 2.5f, 0.25f, 10f, -0.5f, 6f, 1.25f, -3.5f];
     float[] c1 = [2f, 2f, 1f, 0f, 4f, 1f, 3f, 2f, 6f, 0.5f, 1.0f];
     float[] c2 = [0.5f, 9f, -2f, 16f, 1f, 4f, 0.25f, 25f, 1f, 2.0f, 49.0f];
     float[] dst = new float[c0.Length];
     compiledF32.InvokeBatch(c0, c1, c2, dst);
+    Require(compiledF32.HasSimdBatchKernel, "Expected lazy SIMD batch kernel to compile on first InvokeBatch in NativeAOT!");
     for (int i = 0; i < c0.Length; i++)
         Require(dst[i] == compiledF32.Delegate(c0[i], c1[i], c2[i]), $"SIMD batch mismatch at index {i}");
 
@@ -438,7 +439,52 @@ static void Require(bool condition, string message)
         Require(Math.Abs(hVal - 13.0) < 1e-12, $"Expected native hypot(5, 12) == 13.0, got {hVal}");
     }
 
-    Console.WriteLine($"  [PASS] F32 + FMA + Select + Auto-Vectorized InvokeBatch + 8-arg + 100k TailCall + RegisterUnmanaged");
+    Console.WriteLine($"  [PASS] F32 + FMA + Select + Lazy Auto-Vectorized InvokeBatch + 8-arg + 100k TailCall + RegisterUnmanaged");
+}
+
+// 12. All 6 Optimization Presets (O0, O1, O2, O3, Os, Oz) + Adaptive Tiered Compilation in NativeAOT
+{
+    var mb = new IrModuleBuilder();
+    var fn = mb.DefineFunction("poly_sum", IrType.I64, IrType.I32);
+    var locI = fn.DeclareLocalI32();
+    var locS = fn.DeclareLocalI64();
+    fn.StoreLocal(locI, fn.ConstI32(0));
+    fn.StoreLocal(locS, fn.ConstI64(0));
+    var lblH = fn.DefineLabel();
+    var lblD = fn.DefineLabel();
+    fn.MarkLabel(lblH);
+    fn.CheckFuel(1);
+    var iv = fn.LoadLocal(locI);
+    fn.BranchIfTrue(fn.GeS(iv, fn.ArgI32(0)), lblD);
+    var v64 = fn.ToI64(iv);
+    fn.StoreLocal(locS, fn.Add(fn.LoadLocal(locS), fn.Add(fn.Mul(v64, fn.ConstI64(3)), fn.ConstI64(1))));
+    fn.StoreLocal(locI, fn.Add(iv, fn.ConstI32(1)));
+    fn.Jump(lblH);
+    fn.MarkLabel(lblD);
+    fn.Return(fn.LoadLocal(locS));
+
+    var ir = mb.Build();
+    long expected = 0;
+    for (int i = 0; i < 100; i++) expected += i * 3L + 1L;
+
+    foreach (var level in new[] { OptimizationLevel.O0, OptimizationLevel.O1, OptimizationLevel.O2, OptimizationLevel.O3, OptimizationLevel.Os, OptimizationLevel.Oz })
+    {
+        using var m = JitCompiler.Compile(ir, new CompilationOptions { Backend = JitBackendKind.NativeJit, Optimization = level });
+        Require(m.GetFunction("poly_sum").InvokeI64(100) == expected, $"Preset {level} result mismatch");
+    }
+
+    using var tieredMod = JitCompiler.Compile(ir, new CompilationOptions
+    {
+        Backend = JitBackendKind.NativeJit,
+        Tiering = TieringOptions.Default with { HotThreshold = 8, BackgroundCompilation = true },
+    });
+    var tieredFn = tieredMod.GetFunction("poly_sum");
+    Require(tieredFn.CurrentOptimizationLevel == OptimizationLevel.O1, "Expected loop function to start at O1");
+    for (int i = 0; i < 16; i++)
+        Require(tieredFn.InvokeI64(100) == expected, "Tiered invocation result mismatch");
+    tieredMod.WaitForPendingTierUpsAsync().GetAwaiter().GetResult();
+    Require(tieredFn.CurrentOptimizationLevel == OptimizationLevel.O2, "Expected loop function to promote to O2 in NativeAOT");
+    Console.WriteLine("  [PASS] All 6 optimization presets (O0..Oz) + background tiered compilation in NativeAOT");
 }
 
 Console.WriteLine("=== ALL NATIVEAOT CHECKS PASSED! ===");

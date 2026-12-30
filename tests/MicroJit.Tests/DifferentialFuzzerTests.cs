@@ -203,7 +203,8 @@ public sealed class DifferentialFuzzerTests
                 var fi = interp.GetFunction(new FuncId(0));
                 var fnat = native.GetFunction(new FuncId(0));
                 Assert.True(fnat.UsesDirectAbi);
-                Assert.True(fnat.HasSimdBatchKernel);
+                Assert.True(fnat.CanCompileSimdBatchKernel);
+                Assert.False(fnat.HasSimdBatchKernel);
 
                 int n = 19; // exercises full AVX2/SSE2/NEON vectors + remainder tail!
                 var c0 = new float[n]; var c1 = new float[n]; var c2 = new float[n]; var c3 = new float[n];
@@ -219,6 +220,7 @@ public sealed class DifferentialFuzzerTests
                 var outN = new float[n];
                 fi.InvokeBatch(c0, c1, c2, c3, outI);
                 fnat.InvokeBatch(c0, c1, c2, c3, outN);
+                Assert.True(fnat.HasSimdBatchKernel);
 
                 for (int i = 0; i < n; i++)
                 {

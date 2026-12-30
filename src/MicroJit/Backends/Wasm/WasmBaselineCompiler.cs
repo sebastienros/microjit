@@ -149,7 +149,7 @@ internal static class WasmBaselineCompiler
         _ => throw new ArgumentOutOfRangeException(nameof(kind)),
     };
 
-    public static CompiledWasmImage CompileModule(IrModule module)
+    public static CompiledWasmImage CompileModule(IrModule module, OptimizationOptions optimization = default)
     {
         int fnCount = module.Functions.Length;
         bool[]? callLocalTargets = DirectF64AbiAnalyzer.FindCallLocalTargets(module);
@@ -169,7 +169,11 @@ internal static class WasmBaselineCompiler
         for (int i = 0; i < fnCount; i++)
         {
             var fn = module.Functions[i];
-            var kind = DirectF64AbiAnalyzer.Analyze(fn, hasHardwareFloorCeil: true, out _, allowAllTranscendentals: true, hasHardwareFma: true);
+            bool isCallTarget = callLocalTargets[i];
+            bool allowDirect = optimization.EnableDirectAbi && !(optimization.ShareTrapStubs && isCallTarget);
+            var kind = allowDirect
+                ? DirectF64AbiAnalyzer.Analyze(fn, hasHardwareFloorCeil: true, out _, allowAllTranscendentals: true, hasHardwareFma: true)
+                : DirectAbiKind.None;
             if (kind != DirectAbiKind.None)
             {
                 directKinds ??= new DirectAbiKind[fnCount];
@@ -177,7 +181,6 @@ internal static class WasmBaselineCompiler
                 anyDirect = true;
             }
 
-            bool isCallTarget = callLocalTargets[i];
             emitStandard[i] = kind == DirectAbiKind.None || isCallTarget;
             if (emitStandard[i]) anyStandard = true;
 
@@ -299,11 +302,11 @@ internal static class WasmBaselineCompiler
             if (emitStandard[i])
             {
                 bool isCallTarget = callLocalTargets[i];
-                wasm.SetDefinedFuncBody(stdFuncIndices[i], CompileFunction(fn, DirectAbiKind.None, isCallTarget, helpers));
+                wasm.SetDefinedFuncBody(stdFuncIndices[i], CompileFunction(fn, DirectAbiKind.None, isCallTarget, helpers, optimization));
             }
             if (directKinds is not null && directKinds[i] != DirectAbiKind.None)
             {
-                wasm.SetDefinedFuncBody(directFuncIndices![i], CompileFunction(fn, directKinds[i], isCallLocalTarget: false, helpers));
+                wasm.SetDefinedFuncBody(directFuncIndices![i], CompileFunction(fn, directKinds[i], isCallLocalTarget: false, helpers, optimization));
             }
         }
 
@@ -355,13 +358,85 @@ internal static class WasmBaselineCompiler
         _ => throw new NotSupportedException($"Unsupported Wasm value type: {t}"),
     };
 
+    private static bool CanForwardProducerOnWasmStack(IrOp op) => op is not (
+        IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64
+        or IrOp.CallLocal or IrOp.CallHelper
+        or IrOp.MatchBytes or IrOp.FindCharU16 or IrOp.FindCharRangeU16 or IrOp.FindCharBitmapU16
+        or IrOp.SkipCharRangeU16 or IrOp.SkipCharBitmapU16 or IrOp.FindByteU8);
+
+    private static bool ConsumesAsFirstWasmOperand(in IrInstruction next, int v, bool isDirect, bool needsRecursionGuard)
+    {
+        switch (next.Op)
+        {
+            case IrOp.StoreLocal:
+                return next.Src1 == v;
+            case IrOp.SelectI32:
+            case IrOp.SelectI64:
+            case IrOp.SelectF32:
+            case IrOp.SelectF64:
+                return next.Src1 == v;
+            case IrOp.Return:
+                return (isDirect || !needsRecursionGuard) && next.Src0 == v;
+            case IrOp.AddI32: case IrOp.SubI32: case IrOp.MulI32:
+            case IrOp.AndI32: case IrOp.OrI32: case IrOp.XorI32:
+            case IrOp.ShlI32: case IrOp.ShrSI32: case IrOp.ShrUI32:
+            case IrOp.ClzI32: case IrOp.CtzI32: case IrOp.PopcntI32:
+            case IrOp.DivSI32: case IrOp.RemSI32: case IrOp.DivUI32: case IrOp.RemUI32:
+            case IrOp.AddI64: case IrOp.SubI64: case IrOp.MulI64:
+            case IrOp.AndI64: case IrOp.OrI64: case IrOp.XorI64:
+            case IrOp.ShlI64: case IrOp.ShrSI64: case IrOp.ShrUI64:
+            case IrOp.ClzI64: case IrOp.CtzI64: case IrOp.PopcntI64:
+            case IrOp.DivSI64: case IrOp.RemSI64: case IrOp.DivUI64: case IrOp.RemUI64:
+            case IrOp.AddF32: case IrOp.SubF32: case IrOp.MulF32: case IrOp.DivF32:
+            case IrOp.NegF32: case IrOp.SqrtF32: case IrOp.AbsF32: case IrOp.FloorF32: case IrOp.CeilF32:
+            case IrOp.MinF32: case IrOp.MaxF32: case IrOp.FmaF32:
+            case IrOp.AddF64: case IrOp.SubF64: case IrOp.MulF64: case IrOp.DivF64:
+            case IrOp.NegF64: case IrOp.SqrtF64: case IrOp.AbsF64: case IrOp.FloorF64: case IrOp.CeilF64:
+            case IrOp.MinF64: case IrOp.MaxF64: case IrOp.FmaF64:
+            case IrOp.SinF64: case IrOp.CosF64: case IrOp.TanF64:
+            case IrOp.AsinF64: case IrOp.AcosF64: case IrOp.AtanF64:
+            case IrOp.SinhF64: case IrOp.CoshF64: case IrOp.TanhF64:
+            case IrOp.ExpF64: case IrOp.LogF64: case IrOp.Log10F64: case IrOp.Log2F64:
+            case IrOp.PowF64: case IrOp.Atan2F64:
+            case IrOp.I32ToI64: case IrOp.I32ToI64U: case IrOp.I64ToI32:
+            case IrOp.I32ToF32: case IrOp.I64ToF32: case IrOp.F32ToI32: case IrOp.F32ToI64:
+            case IrOp.F32ToF64: case IrOp.F64ToF32: case IrOp.BitCastI32ToF32: case IrOp.BitCastF32ToI32:
+            case IrOp.I32ToF64: case IrOp.I64ToF64: case IrOp.F64ToI32: case IrOp.F64ToI64:
+            case IrOp.BitCastI64ToF64: case IrOp.BitCastF64ToI64:
+            case IrOp.EqI32: case IrOp.NeI32: case IrOp.LtSI32: case IrOp.LeSI32:
+            case IrOp.GtSI32: case IrOp.GeSI32: case IrOp.LtUI32: case IrOp.LeUI32:
+            case IrOp.GtUI32: case IrOp.GeUI32:
+            case IrOp.EqI64: case IrOp.NeI64: case IrOp.LtSI64: case IrOp.LeSI64:
+            case IrOp.GtSI64: case IrOp.GeSI64: case IrOp.LtUI64: case IrOp.LeUI64:
+            case IrOp.GtUI64: case IrOp.GeUI64:
+            case IrOp.EqF32: case IrOp.NeF32: case IrOp.LtF32: case IrOp.LeF32: case IrOp.GtF32: case IrOp.GeF32:
+            case IrOp.EqF64: case IrOp.NeF64: case IrOp.LtF64: case IrOp.LeF64: case IrOp.GtF64: case IrOp.GeF64:
+            case IrOp.BufLoadU8: case IrOp.BufLoadU16: case IrOp.BufLoadI32: case IrOp.BufLoadI64:
+            case IrOp.BufLoadF32: case IrOp.BufLoadF64:
+            case IrOp.BufStoreU8: case IrOp.BufStoreU16: case IrOp.BufStoreI32: case IrOp.BufStoreI64:
+            case IrOp.BufStoreF32: case IrOp.BufStoreF64:
+            case IrOp.CheckBufWindow:
+            case IrOp.WindowLoadU8: case IrOp.WindowLoadU16: case IrOp.WindowLoadI32: case IrOp.WindowLoadI64:
+            case IrOp.WindowLoadF32: case IrOp.WindowLoadF64:
+            case IrOp.WindowStoreU8: case IrOp.WindowStoreU16: case IrOp.WindowStoreI32: case IrOp.WindowStoreI64:
+            case IrOp.WindowStoreF32: case IrOp.WindowStoreF64:
+            case IrOp.DataLoadU8: case IrOp.DataLoadU16: case IrOp.DataLoadI64: case IrOp.DataLoadF32:
+            case IrOp.BranchIfTrue: case IrOp.BranchIfFalse:
+                return next.Src0 == v;
+            default:
+                return false;
+        }
+    }
+
     private static WasmFuncBodyWriter CompileFunction(
         IrFunction fn,
         DirectAbiKind directKind,
         bool isCallLocalTarget,
-        WasmHelperIndices helpers)
+        WasmHelperIndices helpers,
+        OptimizationOptions opt)
     {
         bool isDirect = directKind != DirectAbiKind.None;
+        bool enableStackForwarding = opt.Level != OptimizationLevel.O0;
         var instrs = fn.Instructions;
         var valTypes = fn.ValueTypes;
         int paramCount = isDirect ? 4 : 5; // Direct: (4 params), Standard: (ctx:i32, i64 x4)
@@ -398,8 +473,16 @@ internal static class WasmBaselineCompiler
 
         int blockCount = seenLabels + 1;
         bool hasBackwardEdge = false;
+        bool enableStructuredLoops = opt.Level is OptimizationLevel.O2 or OptimizationLevel.O3 or OptimizationLevel.Os or OptimizationLevel.Oz;
+        bool useStructuredLoops = false;
+        int[]? structuredLoopEnd = null;
+        bool[]? isInnerLoopBlock = null;
+
         if (blockCount > 1)
         {
+            int[]? loopLastBack = enableStructuredLoops ? new int[blockCount] : null;
+            if (loopLastBack is not null) Array.Fill(loopLastBack, -1);
+
             int curBlock = 0;
             for (int i = 0; i < instrs.Length; i++)
             {
@@ -408,26 +491,112 @@ internal static class WasmBaselineCompiler
                 {
                     curBlock = labelToBlock[ins.Src0];
                 }
-                else if (ins.Op == IrOp.Jump && labelToBlock[ins.Src0] <= curBlock)
+                else if (ins.Op == IrOp.Jump)
                 {
-                    hasBackwardEdge = true;
-                    break;
+                    int target = labelToBlock[ins.Src0];
+                    if (target <= curBlock)
+                    {
+                        hasBackwardEdge = true;
+                        if (loopLastBack is null) break;
+                        if (curBlock > loopLastBack[target]) loopLastBack[target] = curBlock;
+                    }
                 }
-                else if (ins.Op is IrOp.BranchIfTrue or IrOp.BranchIfFalse && labelToBlock[ins.Src1] <= curBlock)
+                else if (ins.Op is IrOp.BranchIfTrue or IrOp.BranchIfFalse)
                 {
-                    hasBackwardEdge = true;
-                    break;
+                    int target = labelToBlock[ins.Src1];
+                    if (target <= curBlock)
+                    {
+                        hasBackwardEdge = true;
+                        if (loopLastBack is null) break;
+                        if (curBlock > loopLastBack[target]) loopLastBack[target] = curBlock;
+                    }
                 }
                 else if (ins.Op == IrOp.Switch)
                 {
                     var tbl = fn.SwitchTables[ins.Aux];
-                    if (labelToBlock[tbl.DefaultLabel] <= curBlock) { hasBackwardEdge = true; break; }
+                    int defTarget = labelToBlock[tbl.DefaultLabel];
+                    if (defTarget <= curBlock)
+                    {
+                        hasBackwardEdge = true;
+                        if (loopLastBack is null) break;
+                        if (curBlock > loopLastBack[defTarget]) loopLastBack[defTarget] = curBlock;
+                    }
                     var targets = tbl.TargetLabels;
                     for (int t = 0; t < targets.Length; t++)
                     {
-                        if (labelToBlock[targets[t]] <= curBlock) { hasBackwardEdge = true; break; }
+                        int tgt = labelToBlock[targets[t]];
+                        if (tgt <= curBlock)
+                        {
+                            hasBackwardEdge = true;
+                            if (loopLastBack is null) break;
+                            if (curBlock > loopLastBack[tgt]) loopLastBack[tgt] = curBlock;
+                        }
                     }
-                    if (hasBackwardEdge) break;
+                    if (hasBackwardEdge && loopLastBack is null) break;
+                }
+            }
+
+            if (hasBackwardEdge && loopLastBack is not null)
+            {
+                // Verify all backward edges form disjoint single-header reducible loops [H..L] with no external mid-body entries.
+                bool ok = loopLastBack[0] < 0;
+                var innerFlags = new bool[blockCount];
+                var ownerHeader = new int[blockCount];
+                Array.Fill(ownerHeader, -1);
+
+                for (int h = 1; h < blockCount && ok; h++)
+                {
+                    int end = loopLastBack[h];
+                    if (end < 0) continue;
+                    ownerHeader[h] = h;
+                    for (int b = h + 1; b <= end; b++)
+                    {
+                        if (loopLastBack[b] >= 0) { ok = false; break; } // nested or overlapping loop
+                        innerFlags[b] = true;
+                        ownerHeader[b] = h;
+                    }
+                }
+
+                if (ok)
+                {
+                    curBlock = 0;
+                    for (int i = 0; i < instrs.Length && ok; i++)
+                    {
+                        ref readonly var ins = ref instrs[i];
+                        if (ins.Op == IrOp.Label)
+                        {
+                            curBlock = labelToBlock[ins.Src0];
+                        }
+                        else if (ins.Op == IrOp.Jump)
+                        {
+                            int t = labelToBlock[ins.Src0];
+                            if (t > curBlock && innerFlags[t] && ownerHeader[curBlock] != ownerHeader[t]) ok = false;
+                        }
+                        else if (ins.Op is IrOp.BranchIfTrue or IrOp.BranchIfFalse)
+                        {
+                            int t = labelToBlock[ins.Src1];
+                            if (t > curBlock && innerFlags[t] && ownerHeader[curBlock] != ownerHeader[t]) ok = false;
+                        }
+                        else if (ins.Op == IrOp.Switch)
+                        {
+                            var tbl = fn.SwitchTables[ins.Aux];
+                            int dt = labelToBlock[tbl.DefaultLabel];
+                            if (dt > curBlock && innerFlags[dt] && ownerHeader[curBlock] != ownerHeader[dt]) { ok = false; break; }
+                            var targets = tbl.TargetLabels;
+                            for (int k = 0; k < targets.Length; k++)
+                            {
+                                int t = labelToBlock[targets[k]];
+                                if (t > curBlock && innerFlags[t] && ownerHeader[curBlock] != ownerHeader[t]) { ok = false; break; }
+                            }
+                        }
+                    }
+                }
+
+                if (ok)
+                {
+                    useStructuredLoops = true;
+                    structuredLoopEnd = loopLastBack;
+                    isInnerLoopBlock = innerFlags;
                 }
             }
         }
@@ -452,11 +621,66 @@ internal static class WasmBaselineCompiler
             irLocalIdx[l] = w.DeclareLocal(ToWasmType(fn.Locals[l]));
 
         // Single compact table for SSA values:
-        //   >= 0        -> allocated Wasm local index
-        //   < 0 (> Min) -> ~constDefInstrIdx (constant immediate read directly from instrs[~slot].Imm!)
-        //   int.MinValue-> undefined
+        //   >= 0                  -> allocated Wasm local index
+        //   < 0 (> Min + 1)       -> ~constDefInstrIdx (constant immediate read directly from instrs[~slot].Imm!)
+        //   int.MinValue + 1      -> forwarded directly on top of the Wasm operand stack (zero local!)
+        //   int.MinValue          -> unused/undefined (EmitSetDest emits drop)
+        const int UnusedSlot = int.MinValue;
+        const int StackForwardedSlot = int.MinValue + 1;
+
         var valLocalIdx = valTypes.Length == 0 ? Array.Empty<int>() : new int[valTypes.Length];
-        if (valLocalIdx.Length > 0) Array.Fill(valLocalIdx, int.MinValue);
+        if (valLocalIdx.Length > 0) Array.Fill(valLocalIdx, UnusedSlot);
+
+        Span<int> useCount = (enableStackForwarding && valTypes.Length > 0)
+            ? (valTypes.Length <= 256 ? stackalloc int[valTypes.Length] : new int[valTypes.Length])
+            : default;
+        if (!useCount.IsEmpty)
+        {
+            useCount.Clear();
+            static void IncUse(Span<int> uc, int v)
+            {
+                if ((uint)v < (uint)uc.Length) uc[v]++;
+            }
+            for (int i = 0; i < instrs.Length; i++)
+            {
+                ref readonly var ins = ref instrs[i];
+                switch (ins.Op)
+                {
+                    case IrOp.StoreLocal:
+                        IncUse(useCount, ins.Src1);
+                        break;
+                    case IrOp.CallLocal:
+                    case IrOp.TailCallLocal:
+                    case IrOp.CallHelper:
+                    {
+                        var args = fn.CallArgs[ins.Src0].ArgValueIds;
+                        for (int a = 0; a < args.Length; a++)
+                            IncUse(useCount, args[a]);
+                        break;
+                    }
+                    case IrOp.Arg: case IrOp.LoadLocal: case IrOp.Label: case IrOp.Jump:
+                    case IrOp.ConstI32: case IrOp.ConstI64: case IrOp.ConstF32: case IrOp.ConstF64:
+                    case IrOp.BufLen: case IrOp.DataLen: case IrOp.CheckFuel: case IrOp.Trap: case IrOp.Nop:
+                        break;
+                    case IrOp.BranchIfTrue: case IrOp.BranchIfFalse: case IrOp.Switch: case IrOp.Return:
+                    case IrOp.CheckBufWindow:
+                    case IrOp.WindowLoadU8: case IrOp.WindowLoadU16: case IrOp.WindowLoadI32: case IrOp.WindowLoadI64:
+                    case IrOp.WindowLoadF32: case IrOp.WindowLoadF64:
+                        IncUse(useCount, ins.Src0);
+                        break;
+                    case IrOp.WindowStoreU8: case IrOp.WindowStoreU16: case IrOp.WindowStoreI32: case IrOp.WindowStoreI64:
+                    case IrOp.WindowStoreF32: case IrOp.WindowStoreF64:
+                        IncUse(useCount, ins.Src0);
+                        IncUse(useCount, ins.Src1);
+                        break;
+                    default:
+                        IncUse(useCount, ins.Src0);
+                        IncUse(useCount, ins.Src1);
+                        IncUse(useCount, ins.Src2);
+                        break;
+                }
+            }
+        }
 
         for (int i = 0; i < instrs.Length; i++)
         {
@@ -466,15 +690,35 @@ internal static class WasmBaselineCompiler
             if (ins.Op is IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64)
             {
                 valLocalIdx[ins.Dest] = ~i;
+                continue;
             }
-            else
+
+            if (!useCount.IsEmpty)
             {
-                valLocalIdx[ins.Dest] = w.DeclareLocal(ToWasmType(valTypes[ins.Dest]));
+                int uses = useCount[ins.Dest];
+                if (uses == 0)
+                {
+                    valLocalIdx[ins.Dest] = UnusedSlot;
+                    continue;
+                }
+                if (uses == 1 && CanForwardProducerOnWasmStack(ins.Op))
+                {
+                    int nextIdx = i + 1;
+                    while (nextIdx < instrs.Length && instrs[nextIdx].Op is IrOp.Nop or IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64)
+                        nextIdx++;
+                    if (nextIdx < instrs.Length && ConsumesAsFirstWasmOperand(in instrs[nextIdx], ins.Dest, isDirect, needsRecursionGuard))
+                    {
+                        valLocalIdx[ins.Dest] = StackForwardedSlot;
+                        continue;
+                    }
+                }
             }
+
+            valLocalIdx[ins.Dest] = w.DeclareLocal(ToWasmType(valTypes[ins.Dest]));
         }
 
         // Scratch locals (declared lazily only when needed)
-        int pcLocal = hasBackwardEdge ? w.DeclareLocal(WasmValType.I32) : -1;
+        int pcLocal = (hasBackwardEdge && !useStructuredLoops) ? w.DeclareLocal(WasmValType.I32) : -1;
         int tmpI32A = -1, tmpI32B = -1, tmpI32C = -1;
         int tmpI64A = -1, tmpI64B = -1;
         int tmpF32A = -1, tmpF32B = -1;
@@ -493,7 +737,7 @@ internal static class WasmBaselineCompiler
         bool TryGetConstImm(int v, out long imm)
         {
             int slot = valLocalIdx[v];
-            if (slot < 0 && slot > int.MinValue)
+            if (slot < 0 && slot > StackForwardedSlot)
             {
                 imm = instrs[~slot].Imm;
                 return true;
@@ -506,6 +750,8 @@ internal static class WasmBaselineCompiler
         void EmitGetVal(int v)
         {
             int slot = valLocalIdx[v];
+            if (slot == StackForwardedSlot)
+                return;
             if (slot < 0)
             {
                 long imm = instrs[~slot].Imm;
@@ -551,10 +797,18 @@ internal static class WasmBaselineCompiler
 
         void EmitSetDest(int dest)
         {
-            if (dest >= 0 && valLocalIdx[dest] >= 0)
-                w.LocalSet(valLocalIdx[dest]);
-            else
-                w.Drop();
+            if (dest >= 0)
+            {
+                int slot = valLocalIdx[dest];
+                if (slot == StackForwardedSlot)
+                    return;
+                if (slot >= 0)
+                {
+                    w.LocalSet(slot);
+                    return;
+                }
+            }
+            w.Drop();
         }
 
         void EmitDecRecursionDepth()
@@ -773,7 +1027,21 @@ internal static class WasmBaselineCompiler
         }
 
         // --- Control-Flow Framing ---
-        if (hasBackwardEdge)
+        int[]? scopeTargets = useStructuredLoops ? new int[blockCount * 2 + 4] : null;
+        int scopeTop = 0;
+
+        if (useStructuredLoops)
+        {
+            for (int b = blockCount - 1; b >= 1; b--)
+            {
+                if (!isInnerLoopBlock![b])
+                {
+                    w.Block();
+                    scopeTargets![scopeTop++] = b;
+                }
+            }
+        }
+        else if (hasBackwardEdge)
         {
             w.Loop();
             for (int b = 0; b < blockCount; b++)
@@ -793,8 +1061,25 @@ internal static class WasmBaselineCompiler
 
         int currentBlock = 0;
 
+        uint GetStructuredBranchDepth(int targetBlock)
+        {
+            int key = targetBlock <= currentBlock ? ~targetBlock : targetBlock;
+            for (int d = 0; d < scopeTop; d++)
+            {
+                if (scopeTargets![scopeTop - 1 - d] == key)
+                    return (uint)d;
+            }
+            throw new InvalidOperationException($"Structured Wasm CFG missing scope for target block {targetBlock} from block {currentBlock}.");
+        }
+
         void EmitJumpToBlock(int targetBlock)
         {
+            if (useStructuredLoops)
+            {
+                w.Br(GetStructuredBranchDepth(targetBlock));
+                return;
+            }
+
             if (targetBlock > currentBlock)
             {
                 w.Br((uint)(targetBlock - currentBlock - 1));
@@ -812,6 +1097,12 @@ internal static class WasmBaselineCompiler
         {
             EmitGetVal(condValId);
             if (!branchIfTrue) w.I32Eqz();
+
+            if (useStructuredLoops)
+            {
+                w.BrIf(GetStructuredBranchDepth(targetBlock));
+                return;
+            }
 
             if (targetBlock > currentBlock)
             {
@@ -845,8 +1136,34 @@ internal static class WasmBaselineCompiler
                     stillInDominatingEntry = false;
                     curValidBufMask = entryValidBufMask;
                     curWritableBufMask = entryWritableBufMask;
-                    w.End();
-                    currentBlock = labelToBlock[ins.Src0];
+                    if (useStructuredLoops)
+                    {
+                        int nextBlock = labelToBlock[ins.Src0];
+                        if (scopeTop > 0 && scopeTargets![scopeTop - 1] < 0)
+                        {
+                            w.End(); // closes completed loop $L_H
+                            scopeTop--;
+                        }
+                        w.End(); // closes $B_nextBlock
+                        scopeTop--;
+                        int loopEndBlock = structuredLoopEnd![nextBlock];
+                        if (loopEndBlock >= 0)
+                        {
+                            w.Loop();
+                            scopeTargets![scopeTop++] = ~nextBlock;
+                            for (int b = loopEndBlock; b >= nextBlock + 1; b--)
+                            {
+                                w.Block();
+                                scopeTargets[scopeTop++] = b;
+                            }
+                        }
+                        currentBlock = nextBlock;
+                    }
+                    else
+                    {
+                        w.End();
+                        currentBlock = labelToBlock[ins.Src0];
+                    }
                     break;
 
                 case IrOp.Arg:
@@ -1423,6 +1740,17 @@ internal static class WasmBaselineCompiler
                     var tbl = fn.SwitchTables[ins.Aux];
                     var targets = tbl.TargetLabels;
                     int defBlock = labelToBlock[tbl.DefaultLabel];
+
+                    if (useStructuredLoops)
+                    {
+                        Span<uint> depths = targets.Length <= 128 ? stackalloc uint[targets.Length] : new uint[targets.Length];
+                        for (int k = 0; k < targets.Length; k++)
+                            depths[k] = GetStructuredBranchDepth(labelToBlock[targets[k]]);
+                        EmitGetVal(ins.Src0);
+                        w.BrTable(depths, GetStructuredBranchDepth(defBlock));
+                        break;
+                    }
+
                     bool allForward = defBlock > currentBlock;
                     if (allForward)
                     {
@@ -1626,8 +1954,18 @@ internal static class WasmBaselineCompiler
             }
         }
 
-        if (hasBackwardEdge)
+        if (useStructuredLoops)
+        {
+            while (scopeTop > 0)
+            {
+                w.End();
+                scopeTop--;
+            }
+        }
+        else if (hasBackwardEdge)
+        {
             w.End(); // closes $dispatch loop
+        }
 
         w.Unreachable();
         return w;

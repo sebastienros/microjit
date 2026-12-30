@@ -592,6 +592,17 @@ public sealed class JitCompileOptions
     /// </summary>
     public bool EmitPerfMap { get; set; }
 
+    /// <summary>
+    /// Gets or sets the optimization preset or custom <see cref="OptimizationOptions"/> controlling compile-time,
+    /// runtime-speed, and code-size trade-offs (<see cref="OptimizationLevel.O1"/> by default).
+    /// </summary>
+    public OptimizationOptions Optimization { get; set; } = OptimizationOptions.O1;
+
+    /// <summary>
+    /// Gets or sets optional per-function adaptive tiered compilation settings (<see cref="TieringOptions.Disabled"/> by default).
+    /// </summary>
+    public TieringOptions Tiering { get; set; }
+
     internal CompilationOptions ToCompilationOptions() => new()
     {
         Backend = Backend,
@@ -599,6 +610,8 @@ public sealed class JitCompileOptions
         ModuleState = ModuleState,
         CodeArena = CodeArena,
         EmitPerfMap = EmitPerfMap,
+        Optimization = Optimization,
+        Tiering = Tiering,
     };
 }
 

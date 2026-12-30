@@ -200,14 +200,17 @@ public static class JitCompiler
             _ => throw new ArgumentOutOfRangeException(nameof(options), $"Unknown backend: {options.Backend}"),
         };
 
+        var opt = options.Optimization;
+
         if (!useNative)
         {
             if (!MicroJitFeatureSwitches.IsInterpreterEnabled)
                 throw MicroJitFeatureSwitches.CreateInterpreterDisabledException();
-            var interpreted = CompiledModule.CreateInterpreted(module, helpers, options.ModuleState);
+            var interpExecModule = opt.HasAnyIrOptimizations ? IrOptimizer.OptimizeModule(module, opt) : module;
+            var interpreted = CompiledModule.CreateInterpreted(module, helpers, options.ModuleState, opt, interpExecModule);
 #if NET8_0_OR_GREATER
             if (startTimestamp != 0)
-                JitMetrics.RecordCompileDuration(Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds, isNative: false);
+                JitMetrics.RecordCompileDuration(Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds, isNative: false, opt.MetricTagName);
 #endif
             return interpreted;
         }
@@ -215,16 +218,19 @@ public static class JitCompiler
 #if NET8_0_OR_GREATER
         if (OperatingSystem.IsBrowser())
         {
-            var wasmImage = WasmBaselineCompiler.CompileModule(module);
+            var browserExecModule = opt.HasAnyIrOptimizations ? IrOptimizer.OptimizeModule(module, opt) : module;
+            var wasmImage = WasmBaselineCompiler.CompileModule(browserExecModule, opt);
             var instantiated = WasmBrowserRuntime.InstantiateSync(wasmImage);
             var wasmCompiled = CompiledModule.CreateWasm(
                 module,
                 helpers,
                 instantiated,
                 retainIr: options.RetainIr,
-                moduleState: options.ModuleState);
+                moduleState: options.ModuleState,
+                optimization: opt,
+                optimizedModule: browserExecModule);
             if (startTimestamp != 0)
-                JitMetrics.RecordCompileDuration(Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds, isNative: true);
+                JitMetrics.RecordCompileDuration(Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds, isNative: true, opt.MetricTagName);
             return wasmCompiled;
         }
 
@@ -232,11 +238,25 @@ public static class JitCompiler
             throw new ObjectDisposedException(nameof(CodeArena));
 
         nint[]? unmanagedHelpers = helpers?.TryGetUnmanagedPointers();
+
+        if (options.Tiering.Enabled && module.Functions.Length > 0)
+        {
+            var tieredCompiled = CompileNativeTiered(module, helpers, unmanagedHelpers, options);
+            if (startTimestamp != 0)
+            {
+                string initialTag = tieredCompiled.GetInitialMetricTag();
+                JitMetrics.RecordCompileDuration(Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds, isNative: true, initialTag);
+            }
+            return tieredCompiled;
+        }
+
+        var execModule = opt.HasAnyIrOptimizations ? IrOptimizer.OptimizeModule(module, opt) : module;
+        var codegenConfig = new NativeCodegenConfig { Optimization = opt };
         CompiledNativeImage image;
         if (X86Base.X64.IsSupported)
-            image = X64BaselineCompiler.CompileModule(module, unmanagedHelpers: unmanagedHelpers);
+            image = X64BaselineCompiler.CompileModule(execModule, unmanagedHelpers: unmanagedHelpers, config: codegenConfig);
         else if (ArmBase.Arm64.IsSupported)
-            image = Arm64BaselineCompiler.CompileModule(module, unmanagedHelpers: unmanagedHelpers);
+            image = Arm64BaselineCompiler.CompileModule(execModule, unmanagedHelpers: unmanagedHelpers, config: codegenConfig);
         else
             throw new PlatformNotSupportedException($"Unsupported architecture {RuntimeInformation.ProcessArchitecture}.");
 
@@ -247,13 +267,174 @@ public static class JitCompiler
             retainIr: options.RetainIr,
             moduleState: options.ModuleState,
             arena: options.CodeArena?.Inner,
-            emitPerfMap: options.EmitPerfMap);
+            emitPerfMap: options.EmitPerfMap,
+            optimization: opt,
+            optimizedModule: execModule);
         if (startTimestamp != 0)
-            JitMetrics.RecordCompileDuration(Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds, isNative: true);
+            JitMetrics.RecordCompileDuration(Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds, isNative: true, opt.MetricTagName);
         return compiled;
 #else
         throw new PlatformNotSupportedException("Native JIT is not supported on netstandard2.0.");
 #endif
+    }
+
+#if NET8_0_OR_GREATER
+    private static unsafe CompiledModule CompileNativeTiered(
+        IrModule module,
+        HostHelperRegistry? helpers,
+        nint[]? unmanagedHelpers,
+        CompilationOptions options)
+    {
+        var tiering = options.Tiering;
+        var plans = TieringController.BuildPlans(
+            module,
+            tiering,
+            out bool anyCanPromote,
+            out bool anyStartsNative,
+            out bool anyStartsInterpreted);
+
+        if (anyStartsInterpreted && !MicroJitFeatureSwitches.IsInterpreterEnabled)
+            throw MicroJitFeatureSwitches.CreateInterpreterDisabledException();
+
+        int fnCount = module.Functions.Length;
+        var perFuncOpt = new OptimizationOptions[fnCount];
+        bool[]? skipEmission = anyStartsInterpreted ? new bool[fnCount] : null;
+
+        IrFunction[]? initialOptFuncs = null;
+        for (int i = 0; i < fnCount; i++)
+        {
+            var step0 = plans[i][0];
+            perFuncOpt[i] = step0.Options;
+            if (skipEmission is not null)
+                skipEmission[i] = step0.IsInterpreted;
+
+            if (!step0.IsInterpreted && step0.Options.HasAnyIrOptimizations)
+            {
+                var optFn = IrOptimizer.OptimizeFunction(module, i, step0.Options);
+                if (!ReferenceEquals(optFn, module.Functions[i]))
+                {
+                    if (initialOptFuncs is null)
+                    {
+                        initialOptFuncs = new IrFunction[fnCount];
+                        for (int k = 0; k < fnCount; k++)
+                            initialOptFuncs[k] = module.Functions[k];
+                    }
+                    initialOptFuncs[i] = optFn;
+                }
+            }
+        }
+
+        IrModule initialExecModule = initialOptFuncs is not null
+            ? new IrModule(
+                ImmutableCollectionsMarshal.AsImmutableArray(initialOptFuncs),
+                module.ConstData,
+                module.ExpectedHelpers)
+            : module;
+
+        if (!anyCanPromote && !anyStartsInterpreted)
+        {
+            // Every function is already at its final native target tier; compile statically without tiering overhead.
+            var staticConfig = new NativeCodegenConfig
+            {
+                Optimization = tiering.TargetOptimization,
+                PerFunctionOptimization = perFuncOpt,
+            };
+            CompiledNativeImage staticImage;
+            if (X86Base.X64.IsSupported)
+                staticImage = X64BaselineCompiler.CompileModule(initialExecModule, unmanagedHelpers: unmanagedHelpers, config: staticConfig);
+            else if (ArmBase.Arm64.IsSupported)
+                staticImage = Arm64BaselineCompiler.CompileModule(initialExecModule, unmanagedHelpers: unmanagedHelpers, config: staticConfig);
+            else
+                throw new PlatformNotSupportedException($"Unsupported architecture {RuntimeInformation.ProcessArchitecture}.");
+
+            return CompiledModule.CreateNative(
+                module,
+                helpers,
+                staticImage,
+                retainIr: options.RetainIr,
+                moduleState: options.ModuleState,
+                arena: options.CodeArena?.Inner,
+                emitPerfMap: options.EmitPerfMap,
+                optimization: tiering.TargetOptimization,
+                optimizedModule: initialExecModule);
+        }
+
+        long* tierCounters = (long*)NativeMemory.Alloc((nuint)(fnCount * sizeof(long)));
+        try
+        {
+            var perFuncCounters = new nint[fnCount];
+            for (int i = 0; i < fnCount; i++)
+            {
+                bool canPromote = plans[i].Length > 1;
+                tierCounters[i] = canPromote ? plans[i][0].ThresholdToNext : long.MaxValue;
+                perFuncCounters[i] = (!plans[i][0].IsInterpreted && canPromote)
+                    ? (nint)(tierCounters + i)
+                    : 0;
+            }
+
+            CompiledNativeImage? initialImage = null;
+            if (anyStartsNative)
+            {
+                var config = new NativeCodegenConfig
+                {
+                    Optimization = tiering.TargetOptimization,
+                    PerFunctionOptimization = perFuncOpt,
+                    IndirectCrossFunctionCalls = true,
+                    PerFunctionTierCounters = perFuncCounters,
+                    SkipFunctionEmission = skipEmission,
+                };
+
+                if (X86Base.X64.IsSupported)
+                    initialImage = X64BaselineCompiler.CompileModule(initialExecModule, unmanagedHelpers: unmanagedHelpers, config: config);
+                else if (ArmBase.Arm64.IsSupported)
+                    initialImage = Arm64BaselineCompiler.CompileModule(initialExecModule, unmanagedHelpers: unmanagedHelpers, config: config);
+                else
+                    throw new PlatformNotSupportedException($"Unsupported architecture {RuntimeInformation.ProcessArchitecture}.");
+            }
+
+            return CompiledModule.CreateNativeTiered(
+                module,
+                initialExecModule,
+                helpers,
+                unmanagedHelpers,
+                initialImage,
+                plans,
+                tierCounters,
+                tiering,
+                retainIr: options.RetainIr,
+                moduleState: options.ModuleState,
+                arena: options.CodeArena?.Inner,
+                emitPerfMap: options.EmitPerfMap);
+        }
+        catch
+        {
+            NativeMemory.Free(tierCounters);
+            throw;
+        }
+    }
+#endif
+
+    /// <summary>
+    /// Verifies <paramref name="module"/> and applies MicroJit's target-independent IR optimization pipeline
+    /// according to <paramref name="options"/>, returning the optimized <see cref="IrModule"/> for inspection,
+    /// caching, or ahead-of-time analysis.
+    /// </summary>
+    /// <param name="module">The immutable IR module produced by <see cref="IrModuleBuilder.Build"/>.</param>
+    /// <param name="options">Optimization settings controlling which IR passes run (e.g. <see cref="OptimizationOptions.O2"/>, <see cref="OptimizationOptions.O3"/>, <see cref="OptimizationOptions.Os"/>, or <see cref="OptimizationOptions.Oz"/>).</param>
+    /// <returns>
+    /// The optimized <see cref="IrModule"/>, or <paramref name="module"/> unchanged if no IR optimization passes
+    /// are enabled or no transformations applied.
+    /// </returns>
+    /// <exception cref="IrVerificationException">Thrown if <paramref name="module"/> fails static IR verification.</exception>
+    public static IrModule OptimizeIr(IrModule module, OptimizationOptions options)
+    {
+#if NET8_0_OR_GREATER
+        ArgumentNullException.ThrowIfNull(module);
+#else
+        NetStandardPolyfills.ThrowIfNull(module, nameof(module));
+#endif
+        IrVerifier.Verify(module);
+        return options.HasAnyIrOptimizations ? IrOptimizer.OptimizeModule(module, options) : module;
     }
 
     /// <summary>
@@ -328,6 +509,8 @@ public static class JitCompiler
         if (options.Backend is not (JitBackendKind.Auto or JitBackendKind.NativeJit))
             throw new ArgumentOutOfRangeException(nameof(options), $"Unknown backend: {options.Backend}");
 
+        var opt = options.Optimization;
+        var execModule = opt.HasAnyIrOptimizations ? IrOptimizer.OptimizeModule(module, opt) : module;
         bool ready = WasmBrowserRuntime.IsReady || await WasmBrowserRuntime.InitializeAsync().ConfigureAwait(false);
         if (!ready)
         {
@@ -336,22 +519,24 @@ public static class JitCompiler
 
             if (!MicroJitFeatureSwitches.IsInterpreterEnabled)
                 throw MicroJitFeatureSwitches.CreateInterpreterDisabledException();
-            var interpreted = CompiledModule.CreateInterpreted(module, helpers, options.ModuleState);
+            var interpreted = CompiledModule.CreateInterpreted(module, helpers, options.ModuleState, opt, execModule);
             if (startTimestamp != 0)
-                JitMetrics.RecordCompileDuration(Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds, isNative: false);
+                JitMetrics.RecordCompileDuration(Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds, isNative: false, opt.MetricTagName);
             return interpreted;
         }
 
-        var wasmImage = WasmBaselineCompiler.CompileModule(module);
+        var wasmImage = WasmBaselineCompiler.CompileModule(execModule, opt);
         var instantiated = await WasmBrowserRuntime.InstantiateAsync(wasmImage).ConfigureAwait(false);
         var compiled = CompiledModule.CreateWasm(
             module,
             helpers,
             instantiated,
             retainIr: options.RetainIr,
-            moduleState: options.ModuleState);
+            moduleState: options.ModuleState,
+            optimization: opt,
+            optimizedModule: execModule);
         if (startTimestamp != 0)
-            JitMetrics.RecordCompileDuration(Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds, isNative: true);
+            JitMetrics.RecordCompileDuration(Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds, isNative: true, opt.MetricTagName);
         return compiled;
     }
 #endif
@@ -364,8 +549,9 @@ public static class JitCompiler
     /// Optional ABI override (<see langword="true"/> for Windows x64, <see langword="false"/> for System V AMD64,
     /// or <see langword="null"/> to match the current OS).
     /// </param>
+    /// <param name="optimization">Optional optimization settings; defaults to <see cref="OptimizationOptions.O1"/>.</param>
     /// <returns>The emitted x86-64 machine code bytes for inspection, disassembly, or cross-platform testing.</returns>
-    public static byte[] EmitX64MachineCode(IrModule module, bool? windowsAbi = null)
+    public static byte[] EmitX64MachineCode(IrModule module, bool? windowsAbi = null, OptimizationOptions? optimization = null)
     {
 #if NET8_0_OR_GREATER
         ArgumentNullException.ThrowIfNull(module);
@@ -373,15 +559,18 @@ public static class JitCompiler
         NetStandardPolyfills.ThrowIfNull(module, nameof(module));
 #endif
         IrVerifier.Verify(module);
-        return X64BaselineCompiler.CompileModule(module, forceWindowsAbi: windowsAbi).MachineCode;
+        var opt = optimization ?? OptimizationOptions.O1;
+        var execModule = opt.HasAnyIrOptimizations ? IrOptimizer.OptimizeModule(module, opt) : module;
+        return X64BaselineCompiler.CompileModule(execModule, forceWindowsAbi: windowsAbi, config: new NativeCodegenConfig { Optimization = opt }).MachineCode;
     }
 
     /// <summary>
     /// Verifies and compiles <paramref name="module"/> to raw ARM64 (AArch64) machine code bytes without mapping executable memory.
     /// </summary>
     /// <param name="module">The IR module to compile.</param>
+    /// <param name="optimization">Optional optimization settings; defaults to <see cref="OptimizationOptions.O1"/>.</param>
     /// <returns>The emitted AArch64 machine code bytes for inspection, disassembly, or cross-platform testing.</returns>
-    public static byte[] EmitArm64MachineCode(IrModule module)
+    public static byte[] EmitArm64MachineCode(IrModule module, OptimizationOptions? optimization = null)
     {
 #if NET8_0_OR_GREATER
         ArgumentNullException.ThrowIfNull(module);
@@ -389,7 +578,9 @@ public static class JitCompiler
         NetStandardPolyfills.ThrowIfNull(module, nameof(module));
 #endif
         IrVerifier.Verify(module);
-        return Arm64BaselineCompiler.CompileModule(module).MachineCode;
+        var opt = optimization ?? OptimizationOptions.O1;
+        var execModule = opt.HasAnyIrOptimizations ? IrOptimizer.OptimizeModule(module, opt) : module;
+        return Arm64BaselineCompiler.CompileModule(execModule, config: new NativeCodegenConfig { Optimization = opt }).MachineCode;
     }
 
     /// <summary>
@@ -398,8 +589,9 @@ public static class JitCompiler
     /// in any WebAssembly host (browsers, Node.js, Wasmtime).
     /// </summary>
     /// <param name="module">The IR module to compile.</param>
+    /// <param name="optimization">Optional optimization settings; defaults to <see cref="OptimizationOptions.O1"/>.</param>
     /// <returns>The emitted WebAssembly 2.0 binary module bytes starting with <c>\0asm\x01\0\0\0</c>.</returns>
-    public static byte[] EmitWasmModule(IrModule module)
+    public static byte[] EmitWasmModule(IrModule module, OptimizationOptions? optimization = null)
     {
 #if NET8_0_OR_GREATER
         ArgumentNullException.ThrowIfNull(module);
@@ -407,7 +599,9 @@ public static class JitCompiler
         NetStandardPolyfills.ThrowIfNull(module, nameof(module));
 #endif
         IrVerifier.Verify(module);
-        return WasmBaselineCompiler.CompileModule(module).WasmBytes;
+        var opt = optimization ?? OptimizationOptions.O1;
+        var execModule = opt.HasAnyIrOptimizations ? IrOptimizer.OptimizeModule(module, opt) : module;
+        return WasmBaselineCompiler.CompileModule(execModule, opt).WasmBytes;
     }
 }
 
@@ -432,20 +626,34 @@ public sealed unsafe class CompiledModule : IDisposable
     private const int RefCountMask = 0x7FFF_FFFF;
 
     private readonly IrModule? _irModule;
+    private readonly IrModule? _execIrModule;
     private readonly string[] _functionNames;
     private readonly IrFunctionSignature[] _functionSignatures;
     private readonly int _dataCount;
     private readonly HostHelperRegistry? _helpers;
     private readonly bool _hasManagedHelpers;
     private readonly object? _moduleState;
+    private readonly OptimizationOptions _optimization;
+    private readonly OptimizationLevel[] _funcOptLevels;
 #if NET8_0_OR_GREATER
     private readonly ExecutableCodeBlock? _codeBlock;
+    private readonly ExecutableCodeArena? _codeArena;
+    private readonly bool _emitPerfMap;
+    private readonly object _extraBlockLock = new();
+    private List<ExecutableCodeBlock>? _extraCodeBlocks;
+    private int _liveCodeBytes;
     private readonly WasmModuleHandle? _wasmHandle;
     private readonly int[]? _funcOffsets;
     private readonly nint[]? _directPointers;
     private readonly DirectAbiKind[]? _directAbiKinds;
     private readonly nint[]? _batchSimdPointers;
+    private readonly IrType[]? _batchSimdEligible;
+    private readonly IrFunction?[]? _lazyBatchSimdFunctions;
     private readonly FunctionCallFlags[] _funcCallFlags;
+    private readonly TieringController? _tiering;
+    private readonly bool _isNativeTiered;
+    private readonly string _initialMetricTag;
+    private long* _tierCounters;
 #endif
 
     // Unmanaged pinned storage for constant data & function pointer table (freed ONLY when refcount hits 0!)
@@ -465,9 +673,13 @@ public sealed unsafe class CompiledModule : IDisposable
     private int _reclaimState; // 0 = idle, 1 = draining fast readers, 2 = native resources freed
 
 #if NET8_0_OR_GREATER
-    private bool IsNativeBacked => _codeBlock is not null || _wasmHandle is not null;
+    private bool IsNativeBacked => _codeBlock is not null || _wasmHandle is not null || _isNativeTiered;
+    internal string GetInitialMetricTag() => _initialMetricTag;
+    internal bool HasTierSourceIr => _tiering?.HasSourceIr == true;
+    internal object ExtraBlockLock => _extraBlockLock;
 #else
     private bool IsNativeBacked => false;
+    internal bool HasTierSourceIr => false;
 #endif
 
     /// <summary>
@@ -476,11 +688,17 @@ public sealed unsafe class CompiledModule : IDisposable
     public JitBackendKind ActiveBackend => IsNativeBacked ? JitBackendKind.NativeJit : JitBackendKind.Interpreter;
 
     /// <summary>
+    /// Gets the <see cref="OptimizationOptions"/> configured when compiling this module.
+    /// </summary>
+    public OptimizationOptions Optimization => _optimization;
+
+    /// <summary>
     /// Gets the total size of the emitted native machine code (or WebAssembly module) in bytes, or <c>0</c> when running in interpreter mode.
+    /// Includes any lazily compiled SIMD batch kernels and dynamically tiered function bodies.
     /// </summary>
     public int MachineCodeBytes =>
 #if NET8_0_OR_GREATER
-        _codeBlock?.CodeLength ?? _wasmHandle?.WasmByteLength ?? 0;
+        Volatile.Read(ref _liveCodeBytes);
 #else
         0;
 #endif
@@ -515,6 +733,13 @@ public sealed unsafe class CompiledModule : IDisposable
     /// </summary>
     public bool HasRetainedIr => _irModule is not null;
 
+    internal IrModule ExecIrModule =>
+#if NET8_0_OR_GREATER
+        _execIrModule ?? _irModule ?? _tiering?.SourceIr!;
+#else
+        _execIrModule ?? _irModule!;
+#endif
+
     /// <summary>
     /// Gets the verified <see cref="Ir.IrModule"/> from which this compiled module was produced.
     /// </summary>
@@ -540,6 +765,22 @@ public sealed unsafe class CompiledModule : IDisposable
     /// Gets the optional immutable per-module state supplied via <see cref="CompilationOptions.ModuleState"/>.
     /// </summary>
     public object? ModuleState => _moduleState;
+
+    /// <summary>
+    /// Asynchronously waits for all currently queued or in-progress background tiered-compilation promotions
+    /// on this module to complete. Returns <see cref="Task.CompletedTask"/> immediately when tiering is disabled
+    /// or no promotions are pending.
+    /// </summary>
+    /// <param name="cancellationToken">Optional cancellation token aborting the wait (does not cancel in-flight compilation).</param>
+    /// <returns>A task that completes when all pending background tier-ups have finished.</returns>
+    public Task WaitForPendingTierUpsAsync(CancellationToken cancellationToken = default)
+    {
+#if NET8_0_OR_GREATER
+        if (_tiering is not null)
+            return _tiering.WaitForPendingAsync(cancellationToken);
+#endif
+        return Task.CompletedTask;
+    }
 
     internal IrFunctionSignature GetFunctionSignature(int funcIndex) => _functionSignatures[funcIndex];
 
@@ -672,70 +913,193 @@ public sealed unsafe class CompiledModule : IDisposable
         nint[]? wasmDirectPtrs,
         bool retainIr,
         object? moduleState,
+        OptimizationOptions optimization,
+        ExecutableCodeArena? codeArena = null,
+        bool emitPerfMap = false,
         bool? imageHardwareFloorCeil = null,
-        bool? imageHardwareFma = null)
+        bool? imageHardwareFma = null,
+        IrModule? optimizedModule = null,
+        TierStep[][]? tierPlans = null,
+        long* tierCounters = null,
+        TieringOptions tieringOptions = default,
+        nint[]? unmanagedHelpers = null)
     {
+        var execIr = optimizedModule ?? irModule;
         int fnCount = irModule.Functions.Length;
+        _isNativeTiered = tierPlans is not null;
+        _tierCounters = tierCounters;
         _functionNames = new string[fnCount];
         _functionSignatures = new IrFunctionSignature[fnCount];
+        _funcOptLevels = new OptimizationLevel[fnCount];
         for (int i = 0; i < fnCount; i++)
         {
             _functionNames[i] = irModule.Functions[i].Name;
             _functionSignatures[i] = irModule.Functions[i].Signature;
+            _funcOptLevels[i] = tierPlans is not null ? tierPlans[i][0].ReportedLevel : optimization.Level;
         }
         _dataCount = irModule.ConstData.Length;
 
         _helpers = helpers;
-        _hasManagedHelpers = helpers is not null && (codeBlock is not null ? helpers.HasAnyManagedHelpers : helpers.Count > 0);
+        bool hasNativeCodeCapable = codeBlock is not null || _isNativeTiered;
+        _hasManagedHelpers = helpers is not null && (hasNativeCodeCapable ? helpers.HasAnyManagedHelpers : helpers.Count > 0);
         _moduleState = moduleState;
+        _optimization = optimization;
+        _initialMetricTag = tierPlans is not null && fnCount > 0 ? tierPlans[0][0].MetricTag : optimization.MetricTagName;
         _codeBlock = codeBlock;
+        _codeArena = codeArena;
+        _emitPerfMap = emitPerfMap;
         _wasmHandle = wasmHandle;
         _funcOffsets = funcOffsets;
-        _funcCallFlags = ComputeFunctionCallFlags(irModule, codeBlock is not null, directOffsets, wasmDirectPtrs, imageHardwareFloorCeil, imageHardwareFma);
+        _liveCodeBytes = codeBlock?.CodeLength ?? wasmHandle?.WasmByteLength ?? 0;
 
-        if (codeBlock is not null && directOffsets is not null)
+        bool hasHardwareFloorCeil = imageHardwareFloorCeil ?? (!X86Base.X64.IsSupported || X64CpuFeatures.HasSse41);
+        bool hasHardwareFma = imageHardwareFma ?? (!X86Base.X64.IsSupported || X64CpuFeatures.HasFma);
+
+        _funcCallFlags = ComputeFunctionCallFlags(
+            execIr,
+            hasNativeCodeCapable,
+            directOffsets,
+            wasmDirectPtrs,
+            hasHardwareFloorCeil,
+            hasHardwareFma,
+            optimization);
+
+        if (_isNativeTiered)
         {
-            nint baseAddr = codeBlock.BaseAddress;
-            _directPointers = new nint[directOffsets.Length];
-            _directAbiKinds = directAbiKinds;
-            for (int i = 0; i < directOffsets.Length; i++)
+            _directPointers = new nint[fnCount];
+            _directAbiKinds = new DirectAbiKind[fnCount];
+            if (codeBlock is not null && directOffsets is not null && directAbiKinds is not null)
             {
-                if (directOffsets[i] >= 0)
-                    _directPointers[i] = baseAddr + directOffsets[i];
+                nint baseAddr = codeBlock.BaseAddress;
+                for (int i = 0; i < directOffsets.Length; i++)
+                {
+                    if (directOffsets[i] >= 0)
+                    {
+                        _directAbiKinds[i] = directAbiKinds[i];
+                        _directPointers[i] = baseAddr + directOffsets[i];
+                    }
+                }
+            }
+
+            _batchSimdPointers = new nint[fnCount];
+            _batchSimdEligible = new IrType[fnCount];
+            _lazyBatchSimdFunctions = new IrFunction?[fnCount];
+            if (codeBlock is not null && batchSimdOffsets is not null)
+            {
+                nint baseAddr = codeBlock.BaseAddress;
+                for (int i = 0; i < batchSimdOffsets.Length; i++)
+                {
+                    if (batchSimdOffsets[i] >= 0)
+                        _batchSimdPointers[i] = baseAddr + batchSimdOffsets[i];
+                }
+            }
+
+            for (int i = 0; i < fnCount; i++)
+            {
+                var step0 = tierPlans![i][0];
+                if (!step0.IsInterpreted
+                    && _batchSimdPointers[i] == 0
+                    && step0.Options.BatchSimd == BatchSimdMode.Lazy
+                    && BatchSimdAnalyzer.CanVectorize(execIr.Functions[i], hasHardwareFloorCeil, hasHardwareFma, out var elemType))
+                {
+                    _batchSimdEligible[i] = elemType;
+                    _lazyBatchSimdFunctions[i] = execIr.Functions[i];
+                }
             }
         }
-        else if (wasmDirectPtrs is not null)
+        else
         {
-            _directPointers = wasmDirectPtrs;
-            _directAbiKinds = directAbiKinds;
-        }
-
-        if (codeBlock is not null && batchSimdOffsets is not null)
-        {
-            nint baseAddr = codeBlock.BaseAddress;
-            _batchSimdPointers = new nint[batchSimdOffsets.Length];
-            for (int i = 0; i < batchSimdOffsets.Length; i++)
+            if (codeBlock is not null && directOffsets is not null)
             {
-                if (batchSimdOffsets[i] >= 0)
-                    _batchSimdPointers[i] = baseAddr + batchSimdOffsets[i];
+                nint baseAddr = codeBlock.BaseAddress;
+                _directPointers = new nint[directOffsets.Length];
+                _directAbiKinds = directAbiKinds;
+                for (int i = 0; i < directOffsets.Length; i++)
+                {
+                    if (directOffsets[i] >= 0)
+                        _directPointers[i] = baseAddr + directOffsets[i];
+                }
+            }
+            else if (wasmDirectPtrs is not null)
+            {
+                _directPointers = wasmDirectPtrs;
+                _directAbiKinds = directAbiKinds;
+            }
+
+            if (codeBlock is not null && batchSimdOffsets is not null)
+            {
+                nint baseAddr = codeBlock.BaseAddress;
+                _batchSimdPointers = new nint[batchSimdOffsets.Length];
+                for (int i = 0; i < batchSimdOffsets.Length; i++)
+                {
+                    if (batchSimdOffsets[i] >= 0)
+                        _batchSimdPointers[i] = baseAddr + batchSimdOffsets[i];
+                }
+            }
+            else if (codeBlock is not null && optimization.BatchSimd == BatchSimdMode.Lazy && fnCount > 0)
+            {
+                IrType[]? eligible = null;
+                IrFunction?[]? lazyFns = null;
+                for (int i = 0; i < fnCount; i++)
+                {
+                    var fn = execIr.Functions[i];
+                    if (BatchSimdAnalyzer.CanVectorize(fn, hasHardwareFloorCeil, hasHardwareFma, out var elemType))
+                    {
+                        eligible ??= new IrType[fnCount];
+                        lazyFns ??= new IrFunction?[fnCount];
+                        eligible[i] = elemType;
+                        lazyFns[i] = fn;
+                    }
+                }
+                if (eligible is not null)
+                {
+                    _batchSimdPointers = new nint[fnCount];
+                    _batchSimdEligible = eligible;
+                    _lazyBatchSimdFunctions = lazyFns;
+                }
             }
         }
 
         AllocateUnmanagedTables(irModule, wasmStandardPtrs);
 
+        if (_isNativeTiered)
+        {
+            _tiering = new TieringController(
+                this,
+                irModule,
+                tieringOptions,
+                tierPlans!,
+                tierCounters,
+                unmanagedHelpers,
+                retainIr,
+                _nativeFuncPointers,
+                _directPointers!,
+                _directAbiKinds!,
+                _funcCallFlags);
+        }
+
         // Interpreter always needs the IR at runtime; native/Wasm modules can drop the IR graph to save GC heap.
         _irModule = (!IsNativeBacked || retainIr) ? irModule : null;
+        _execIrModule = !IsNativeBacked ? execIr : null;
 
-        JitMemoryTracker.OnModuleCreated(MachineCodeBytes, _unmanagedBytesAllocated);
+        JitMemoryTracker.OnModuleCreated(_liveCodeBytes, _unmanagedBytesAllocated);
         _statsTracked = 1;
     }
 
-    internal FunctionCallFlags GetCallFlags(int funcIndex) => _funcCallFlags[funcIndex];
+    internal FunctionCallFlags GetCallFlags(int funcIndex)
+        => (FunctionCallFlags)Volatile.Read(ref Unsafe.As<FunctionCallFlags, byte>(ref _funcCallFlags[funcIndex]));
+
+    internal OptimizationLevel GetCurrentOptimizationLevel(int funcIndex)
+        => (OptimizationLevel)Volatile.Read(ref Unsafe.As<OptimizationLevel, byte>(ref _funcOptLevels[funcIndex]));
 
     internal DirectAbiKind GetDirectAbiKind(int funcIndex)
-        => _directPointers is not null && _directPointers[funcIndex] != 0
+    {
+        if (_tiering is not null)
+            return _tiering.GetSlot(funcIndex).DirectKind;
+        return _directPointers is not null && Volatile.Read(ref _directPointers[funcIndex]) != 0
             ? (_directAbiKinds is not null ? _directAbiKinds[funcIndex] : DirectAbiKind.F64)
             : DirectAbiKind.None;
+    }
 
     internal bool HasDirectF64FastPath(int funcIndex)
         => GetDirectAbiKind(funcIndex) == DirectAbiKind.F64;
@@ -744,21 +1108,214 @@ public sealed unsafe class CompiledModule : IDisposable
         => GetDirectAbiKind(funcIndex) != DirectAbiKind.None;
 
     internal bool HasBatchSimdFastPath(int funcIndex)
-        => _batchSimdPointers is not null && _batchSimdPointers[funcIndex] != 0;
+        => _batchSimdPointers is not null && Volatile.Read(ref _batchSimdPointers[funcIndex]) != 0;
+
+    internal bool CanCompileBatchSimd(int funcIndex)
+        => HasBatchSimdFastPath(funcIndex)
+            || (_lazyBatchSimdFunctions is not null && Volatile.Read(ref _lazyBatchSimdFunctions[funcIndex]) is not null);
 
     internal nint GetBatchSimdPointer(int funcIndex)
-        => _batchSimdPointers is not null ? _batchSimdPointers[funcIndex] : 0;
+        => _batchSimdPointers is not null ? Volatile.Read(ref _batchSimdPointers[funcIndex]) : 0;
+
+    internal nint GetNativeFuncPointer(int funcIndex)
+        => _nativeFuncPointers is not null ? Volatile.Read(ref _nativeFuncPointers[funcIndex]) : 0;
+
+    internal ExecutableCodeBlock? TryAllocateTierCodeBlock(ReadOnlySpan<byte> codeSpan)
+    {
+        try
+        {
+            return ExecutableCodeBlock.AllocateAndSeal(codeSpan, _codeArena);
+        }
+        catch (ObjectDisposedException)
+        {
+            // Scoped CodeArena was disposed; leave function running at its existing tier.
+            return null;
+        }
+    }
+
+    internal void InstallTierCodeBlockAndNativePointerLocked(
+        int funcIndex,
+        string functionName,
+        OptimizationLevel level,
+        CompiledSingleFunctionImage image,
+        ExecutableCodeBlock block,
+        ExecutableCodeBlock? upgradedBatchBlock)
+    {
+        _extraCodeBlocks ??= new List<ExecutableCodeBlock>();
+        _extraCodeBlocks.Add(block);
+        Interlocked.Add(ref _liveCodeBytes, block.CodeLength);
+        JitMemoryTracker.OnCodeBlockAdded(block.CodeLength);
+
+        if (upgradedBatchBlock is not null)
+        {
+            _extraCodeBlocks.Add(upgradedBatchBlock);
+            Interlocked.Add(ref _liveCodeBytes, upgradedBatchBlock.CodeLength);
+            JitMemoryTracker.OnCodeBlockAdded(upgradedBatchBlock.CodeLength);
+        }
+
+        if (PerfMapWriter.IsEnabled(_emitPerfMap))
+        {
+            PerfMapWriter.TryEmitSymbol(block.BaseAddress, block.CodeLength, $"{functionName}$tier_{level}");
+            if (upgradedBatchBlock is not null)
+                PerfMapWriter.TryEmitSymbol(upgradedBatchBlock.BaseAddress, upgradedBatchBlock.CodeLength, $"{functionName}$batch_simd_{level}");
+        }
+
+        if (image.StandardOffset >= 0 && _nativeFuncPointers is not null)
+            Volatile.Write(ref _nativeFuncPointers[funcIndex], block.BaseAddress + image.StandardOffset);
+    }
+
+    internal void PublishTierMetadataLocked(
+        int funcIndex,
+        IrFunction compiledFn,
+        OptimizationOptions opt,
+        CompiledSingleFunctionImage image,
+        ExecutableCodeBlock block,
+        ExecutableCodeBlock? upgradedBatchBlock,
+        nint directPtr,
+        DirectAbiKind directKind,
+        FunctionCallFlags callFlags)
+    {
+        if (_directAbiKinds is not null && _directPointers is not null)
+        {
+            _directAbiKinds[funcIndex] = directKind;
+            Volatile.Write(ref _directPointers[funcIndex], directPtr);
+        }
+
+        Volatile.Write(ref Unsafe.As<FunctionCallFlags, byte>(ref _funcCallFlags[funcIndex]), (byte)callFlags);
+        Volatile.Write(ref Unsafe.As<OptimizationLevel, byte>(ref _funcOptLevels[funcIndex]), (byte)opt.Level);
+
+        if (_batchSimdPointers is not null)
+        {
+            if (image.BatchSimdOffset >= 0)
+            {
+                Volatile.Write(ref _batchSimdPointers[funcIndex], block.BaseAddress + image.BatchSimdOffset);
+                if (_lazyBatchSimdFunctions is not null)
+                    Volatile.Write(ref _lazyBatchSimdFunctions[funcIndex], null);
+            }
+            else if (upgradedBatchBlock is not null)
+            {
+                Volatile.Write(ref _batchSimdPointers[funcIndex], upgradedBatchBlock.BaseAddress);
+                if (_lazyBatchSimdFunctions is not null)
+                    Volatile.Write(ref _lazyBatchSimdFunctions[funcIndex], null);
+            }
+            else if (opt.BatchSimd == BatchSimdMode.Lazy
+                && Volatile.Read(ref _batchSimdPointers[funcIndex]) == 0
+                && _batchSimdEligible is not null
+                && _lazyBatchSimdFunctions is not null
+                && BatchSimdAnalyzer.CanVectorize(compiledFn, image.HasHardwareFloorCeil, image.HasHardwareFma, out var elemType))
+            {
+                _batchSimdEligible[funcIndex] = elemType;
+                Volatile.Write(ref _lazyBatchSimdFunctions[funcIndex], compiledFn);
+            }
+        }
+    }
+
+    internal bool TryEnsureLazyBatchSimd(int funcIndex, out nint ptr)
+    {
+        if (_batchSimdPointers is null)
+        {
+            ptr = 0;
+            return false;
+        }
+
+        ptr = Volatile.Read(ref _batchSimdPointers[funcIndex]);
+        if (ptr != 0)
+            return true;
+
+        if (_lazyBatchSimdFunctions is null || Volatile.Read(ref _lazyBatchSimdFunctions[funcIndex]) is null)
+            return false;
+
+        return TryCompileLazyBatchSimdSlow(funcIndex, out ptr);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool TryCompileLazyBatchSimdSlow(int funcIndex, out nint ptr)
+    {
+        lock (_extraBlockLock)
+        {
+            ptr = Volatile.Read(ref _batchSimdPointers![funcIndex]);
+            if (ptr != 0)
+                return true;
+
+            var fn = _lazyBatchSimdFunctions![funcIndex];
+            if (fn is null || IsDisposed || (_codeBlock is null && !_isNativeTiered))
+            {
+                ptr = 0;
+                return false;
+            }
+
+            IrType elemType = _batchSimdEligible![funcIndex];
+            if (elemType is not (IrType.F64 or IrType.F32))
+            {
+                Volatile.Write(ref _lazyBatchSimdFunctions[funcIndex], null);
+                ptr = 0;
+                return false;
+            }
+
+            byte[] codeBuf;
+            int codeLen;
+            if (X86Base.X64.IsSupported)
+            {
+                (codeBuf, codeLen) = X64BaselineCompiler.CompileBatchSimdOnly(fn, elemType);
+            }
+            else if (ArmBase.Arm64.IsSupported)
+            {
+                (codeBuf, codeLen) = Arm64BaselineCompiler.CompileBatchSimdOnly(fn, elemType);
+            }
+            else
+            {
+                Volatile.Write(ref _lazyBatchSimdFunctions[funcIndex], null);
+                ptr = 0;
+                return false;
+            }
+
+            ExecutableCodeBlock block;
+            try
+            {
+                block = ExecutableCodeBlock.AllocateAndSeal(codeBuf.AsSpan(0, codeLen), _codeArena);
+            }
+            catch (ObjectDisposedException)
+            {
+                // Scoped CodeArena was disposed before first InvokeBatch; gracefully fall back to scalar execution.
+                Volatile.Write(ref _lazyBatchSimdFunctions[funcIndex], null);
+                ptr = 0;
+                return false;
+            }
+
+            _extraCodeBlocks ??= new List<ExecutableCodeBlock>();
+            _extraCodeBlocks.Add(block);
+            Interlocked.Add(ref _liveCodeBytes, block.CodeLength);
+            JitMemoryTracker.OnCodeBlockAdded(block.CodeLength);
+
+            if (PerfMapWriter.IsEnabled(_emitPerfMap))
+                PerfMapWriter.TryEmitSymbol(block.BaseAddress, block.CodeLength, $"{fn.Name}$batch_simd");
+
+            ptr = block.BaseAddress;
+            Volatile.Write(ref _batchSimdPointers[funcIndex], ptr);
+            Volatile.Write(ref _lazyBatchSimdFunctions[funcIndex], null);
+            return true;
+        }
+    }
 
     private static FunctionCallFlags[] ComputeFunctionCallFlags(
         IrModule module,
         bool hasNativeCodeBlock,
         int[]? directOffsets,
         nint[]? wasmDirectPtrs,
-        bool? imageHardwareFloorCeil,
-        bool? imageHardwareFma)
+        bool hasHardwareFloorCeil,
+        bool hasHardwareFma,
+        OptimizationOptions optimization)
     {
-        bool hasHardwareFloorCeil = imageHardwareFloorCeil ?? (!X86Base.X64.IsSupported || X64CpuFeatures.HasSse41);
-        bool hasHardwareFma = imageHardwareFma ?? (!X86Base.X64.IsSupported || X64CpuFeatures.HasFma);
+        if (optimization.RegisterAllocation == RegisterAllocationMode.None && !optimization.EnableDirectAbi)
+        {
+            return DirectF64AbiAnalyzer.AnalyzeCallFlagsFast(
+                module,
+                hasNativeCodeBlock,
+                hasHardwareFloorCeil,
+                hasHardwareFma,
+                BuiltInRuntimeHelpers.UsingNativeScanStubs);
+        }
+
         return DirectF64AbiAnalyzer.AnalyzeCallFlags(
             module,
             hasNativeCodeBlock,
@@ -769,8 +1326,13 @@ public sealed unsafe class CompiledModule : IDisposable
             wasmDirectPtrs);
     }
 
-    internal static CompiledModule CreateInterpreted(IrModule module, HostHelperRegistry? helpers, object? moduleState = null)
-        => new(module, helpers, null, null, null, null, null, null, null, null, retainIr: true, moduleState);
+    internal static CompiledModule CreateInterpreted(
+        IrModule module,
+        HostHelperRegistry? helpers,
+        object? moduleState = null,
+        OptimizationOptions optimization = default,
+        IrModule? optimizedModule = null)
+        => new(module, helpers, null, null, null, null, null, null, null, null, retainIr: true, moduleState, optimization, optimizedModule: optimizedModule);
 
     internal static CompiledModule CreateNative(
         IrModule module,
@@ -779,7 +1341,9 @@ public sealed unsafe class CompiledModule : IDisposable
         bool retainIr = true,
         object? moduleState = null,
         ExecutableCodeArena? arena = null,
-        bool emitPerfMap = false)
+        bool emitPerfMap = false,
+        OptimizationOptions optimization = default,
+        IrModule? optimizedModule = null)
     {
         var block = ExecutableCodeBlock.AllocateAndSeal(image.CodeSpan, arena);
         try
@@ -797,8 +1361,12 @@ public sealed unsafe class CompiledModule : IDisposable
                 null,
                 retainIr,
                 moduleState,
+                optimization,
+                arena,
+                emitPerfMap,
                 image.HasHardwareFloorCeil,
-                image.HasHardwareFma);
+                image.HasHardwareFma,
+                optimizedModule);
 
             if (PerfMapWriter.IsEnabled(emitPerfMap))
                 PerfMapWriter.TryEmitModule(block.BaseAddress, module, image);
@@ -812,12 +1380,69 @@ public sealed unsafe class CompiledModule : IDisposable
         }
     }
 
+    internal static CompiledModule CreateNativeTiered(
+        IrModule module,
+        IrModule initialExecModule,
+        HostHelperRegistry? helpers,
+        nint[]? unmanagedHelpers,
+        CompiledNativeImage? initialImage,
+        TierStep[][] plans,
+        long* tierCounters,
+        TieringOptions tieringOptions,
+        bool retainIr = true,
+        object? moduleState = null,
+        ExecutableCodeArena? arena = null,
+        bool emitPerfMap = false)
+    {
+        ExecutableCodeBlock? block = initialImage is not null && initialImage.CodeSpan.Length > 0
+            ? ExecutableCodeBlock.AllocateAndSeal(initialImage.CodeSpan, arena)
+            : null;
+        try
+        {
+            var compiled = new CompiledModule(
+                module,
+                helpers,
+                block,
+                wasmHandle: null,
+                funcOffsets: initialImage?.FunctionOffsets,
+                directOffsets: initialImage?.DirectF64Offsets,
+                directAbiKinds: initialImage?.DirectAbiKinds,
+                batchSimdOffsets: initialImage?.BatchSimdOffsets,
+                wasmStandardPtrs: null,
+                wasmDirectPtrs: null,
+                retainIr: retainIr,
+                moduleState: moduleState,
+                optimization: tieringOptions.TargetOptimization,
+                codeArena: arena,
+                emitPerfMap: emitPerfMap,
+                imageHardwareFloorCeil: initialImage?.HasHardwareFloorCeil,
+                imageHardwareFma: initialImage?.HasHardwareFma,
+                optimizedModule: initialExecModule,
+                tierPlans: plans,
+                tierCounters: tierCounters,
+                tieringOptions: tieringOptions,
+                unmanagedHelpers: unmanagedHelpers);
+
+            if (block is not null && initialImage is not null && PerfMapWriter.IsEnabled(emitPerfMap))
+                PerfMapWriter.TryEmitModule(block.BaseAddress, module, initialImage);
+
+            return compiled;
+        }
+        catch
+        {
+            block?.Dispose();
+            throw;
+        }
+    }
+
     internal static CompiledModule CreateWasm(
         IrModule module,
         HostHelperRegistry? helpers,
         WasmInstantiatedModule instantiated,
         bool retainIr = true,
-        object? moduleState = null)
+        object? moduleState = null,
+        OptimizationOptions optimization = default,
+        IrModule? optimizedModule = null)
     {
         try
         {
@@ -833,7 +1458,9 @@ public sealed unsafe class CompiledModule : IDisposable
                 wasmStandardPtrs: instantiated.StandardPointers,
                 wasmDirectPtrs: instantiated.DirectF64Pointers,
                 retainIr: retainIr,
-                moduleState: moduleState);
+                moduleState: moduleState,
+                optimization: optimization,
+                optimizedModule: optimizedModule);
         }
         catch
         {
@@ -856,7 +1483,11 @@ public sealed unsafe class CompiledModule : IDisposable
         }
 
         int funcPtrCount = 0;
-        if (_codeBlock is not null && _funcOffsets is not null && _funcOffsets.Length > 0)
+        if (_isNativeTiered)
+        {
+            funcPtrCount = irModule.Functions.Length;
+        }
+        else if (_codeBlock is not null && _funcOffsets is not null && _funcOffsets.Length > 0)
         {
             for (int i = 0; i < _funcOffsets.Length; i++)
             {
@@ -879,18 +1510,19 @@ public sealed unsafe class CompiledModule : IDisposable
             }
         }
 
+        long tierCounterBytes = _tierCounters is not null ? (long)irModule.Functions.Length * sizeof(long) : 0;
         nuint funcPtrBytes = (nuint)(funcPtrCount * sizeof(nint));
         nuint logicalBytes = arenaBytes + descBytes + funcPtrBytes;
         if (logicalBytes == 0)
         {
-            _unmanagedBytesAllocated = 0;
+            _unmanagedBytesAllocated = tierCounterBytes;
             return;
         }
 
         nuint alignPad = arenaBytes > 0 ? (nuint)15 : 0;
         void* raw = NativeMemory.Alloc(logicalBytes + alignPad);
         _unmanagedAllocation = raw;
-        _unmanagedBytesAllocated = (long)logicalBytes;
+        _unmanagedBytesAllocated = (long)logicalBytes + tierCounterBytes;
 
         byte* ptr = arenaBytes > 0
             ? (byte*)(((nuint)raw + 15) & ~(nuint)15)
@@ -934,24 +1566,37 @@ public sealed unsafe class CompiledModule : IDisposable
                 for (int i = 0; i < funcPtrCount; i++)
                     _nativeFuncPointers[i] = wasmStandardPtrs[i];
             }
+            else
+            {
+                new Span<nint>(_nativeFuncPointers, funcPtrCount).Clear();
+            }
         }
     }
 #else
-    private CompiledModule(IrModule irModule, HostHelperRegistry? helpers, object? moduleState)
+    private CompiledModule(
+        IrModule irModule,
+        HostHelperRegistry? helpers,
+        object? moduleState,
+        OptimizationOptions optimization,
+        IrModule? optimizedModule = null)
     {
         int fnCount = irModule.Functions.Length;
         _functionNames = new string[fnCount];
         _functionSignatures = new IrFunctionSignature[fnCount];
+        _funcOptLevels = new OptimizationLevel[fnCount];
         for (int i = 0; i < fnCount; i++)
         {
             _functionNames[i] = irModule.Functions[i].Name;
             _functionSignatures[i] = irModule.Functions[i].Signature;
+            _funcOptLevels[i] = optimization.Level;
         }
         _dataCount = irModule.ConstData.Length;
         _helpers = helpers;
         _hasManagedHelpers = helpers is not null && helpers.Count > 0;
         _moduleState = moduleState;
+        _optimization = optimization;
         _irModule = irModule;
+        _execIrModule = optimizedModule ?? irModule;
 
         AllocateUnmanagedDataNetStandard(irModule);
 
@@ -960,14 +1605,21 @@ public sealed unsafe class CompiledModule : IDisposable
     }
 
     internal FunctionCallFlags GetCallFlags(int funcIndex) => FunctionCallFlags.None;
+    internal OptimizationLevel GetCurrentOptimizationLevel(int funcIndex) => _funcOptLevels[funcIndex];
     internal DirectAbiKind GetDirectAbiKind(int funcIndex) => DirectAbiKind.None;
     internal bool HasDirectF64FastPath(int funcIndex) => false;
     internal bool HasDirectAbiFastPath(int funcIndex) => false;
     internal bool HasBatchSimdFastPath(int funcIndex) => false;
+    internal bool CanCompileBatchSimd(int funcIndex) => false;
     internal nint GetBatchSimdPointer(int funcIndex) => 0;
 
-    internal static CompiledModule CreateInterpreted(IrModule module, HostHelperRegistry? helpers, object? moduleState = null)
-        => new(module, helpers, moduleState);
+    internal static CompiledModule CreateInterpreted(
+        IrModule module,
+        HostHelperRegistry? helpers,
+        object? moduleState = null,
+        OptimizationOptions optimization = default,
+        IrModule? optimizedModule = null)
+        => new(module, helpers, moduleState, optimization, optimizedModule);
 
     private void AllocateUnmanagedDataNetStandard(IrModule irModule)
     {
@@ -1071,6 +1723,18 @@ public sealed unsafe class CompiledModule : IDisposable
                 ThrowModuleDisposed();
             if (Interlocked.CompareExchange(ref _state, cur + 1, cur) == cur)
                 return;
+        }
+    }
+
+    internal bool TryEnterExecution()
+    {
+        while (true)
+        {
+            int cur = Volatile.Read(ref _state);
+            if ((cur & DisposedFlag) != 0 || (cur & RefCountMask) == 0)
+                return false;
+            if (Interlocked.CompareExchange(ref _state, cur + 1, cur) == cur)
+                return true;
         }
     }
 
@@ -1201,6 +1865,15 @@ public sealed unsafe class CompiledModule : IDisposable
 #if NET8_0_OR_GREATER
         _codeBlock?.Dispose();
         _wasmHandle?.Dispose();
+        lock (_extraBlockLock)
+        {
+            if (_extraCodeBlocks is not null)
+            {
+                for (int i = 0; i < _extraCodeBlocks.Count; i++)
+                    _extraCodeBlocks[i].Dispose();
+                _extraCodeBlocks.Clear();
+            }
+        }
 
         if (_unmanagedAllocation is not null)
         {
@@ -1209,6 +1882,12 @@ public sealed unsafe class CompiledModule : IDisposable
             _nativeFuncPointers = null;
             NativeMemory.Free(_unmanagedAllocation);
             _unmanagedAllocation = null;
+        }
+
+        if (_tierCounters is not null)
+        {
+            NativeMemory.Free(_tierCounters);
+            _tierCounters = null;
         }
 #else
         if (_unmanagedAllocation is not null)
@@ -1255,6 +1934,9 @@ public sealed unsafe class CompiledModule : IDisposable
         object? callState = null)
     {
 #if NET8_0_OR_GREATER
+        if (_tiering is not null)
+            return ExecuteF64Tiered(funcIndex, arg0, arg1, arg2, arg3, options, handleTable, callState);
+
         if (_directPointers is not null)
         {
             nint directPtr = _directPointers[funcIndex];
@@ -1303,6 +1985,72 @@ public sealed unsafe class CompiledModule : IDisposable
     }
 
 #if NET8_0_OR_GREATER
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private double ExecuteF64Tiered(
+        int funcIndex,
+        double arg0,
+        double arg1,
+        double arg2,
+        double arg3,
+        ExecutionOptions? options,
+        HandleTable? handleTable,
+        object? callState)
+    {
+        var tierSlot = _tiering!.GetSlot(funcIndex);
+        if (tierSlot.DirectPtr != 0)
+        {
+            double res;
+            if (tierSlot.DirectKind == DirectAbiKind.F64)
+            {
+                if (Volatile.Read(ref _fastGuardEnabled) == 0)
+                    EnableFastGuard();
+                var guardSlot = FastExecutionGuard.GetOrCreateThreadSlot();
+                if (guardSlot.ActiveModule is null)
+                {
+                    Volatile.Write(ref guardSlot.ActiveModule, this);
+                    if (Volatile.Read(ref _state) > 0)
+                    {
+                        res = ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, double>)tierSlot.DirectPtr)(arg0, arg1, arg2, arg3);
+                        Volatile.Write(ref guardSlot.ActiveModule, null);
+                        if (Volatile.Read(ref _state) < 0)
+                            OnFastReaderExitedDisposed();
+                    }
+                    else
+                    {
+                        Volatile.Write(ref guardSlot.ActiveModule, null);
+                        OnFastReaderExitedDisposed();
+                        ThrowModuleDisposed();
+                        return 0;
+                    }
+                }
+                else
+                {
+                    res = InvokeDirectF64Reentrant(tierSlot.DirectPtr, arg0, arg1, arg2, arg3);
+                }
+
+                if (tierSlot.NeedsTierPoll)
+                    _tiering.PollAfterNativeCall(funcIndex, tierSlot);
+                return res;
+            }
+
+            if (tierSlot.DirectKind == DirectAbiKind.Scalar64)
+            {
+                long raw = InvokeDirectRawGuarded(
+                    DirectAbiKind.Scalar64,
+                    tierSlot.DirectPtr,
+                    BitConverter.DoubleToInt64Bits(arg0),
+                    BitConverter.DoubleToInt64Bits(arg1),
+                    BitConverter.DoubleToInt64Bits(arg2),
+                    BitConverter.DoubleToInt64Bits(arg3));
+                if (tierSlot.NeedsTierPoll)
+                    _tiering.PollAfterNativeCall(funcIndex, tierSlot);
+                return BitConverter.Int64BitsToDouble(raw);
+            }
+        }
+
+        return ExecuteF64Fallback(funcIndex, arg0, arg1, arg2, arg3, options, handleTable, callState);
+    }
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     private double InvokeDirectF64Reentrant(nint directPtr, double arg0, double arg1, double arg2, double arg3)
     {
@@ -1375,6 +2123,17 @@ public sealed unsafe class CompiledModule : IDisposable
         ReleaseExecution();
         return res;
     }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private long InvokeNativePtrReentrant(nint fnPtr, NativeExecContext* ctx, long arg0, long arg1, long arg2, long arg3, bool suppressGc)
+    {
+        EnterExecutionCore();
+        long res = suppressGc
+            ? ((delegate* unmanaged[SuppressGCTransition]<NativeExecContext*, long, long, long, long, long>)fnPtr)(ctx, arg0, arg1, arg2, arg3)
+            : InvokeStandardWithGcTransition(fnPtr, ctx, arg0, arg1, arg2, arg3);
+        ReleaseExecution();
+        return res;
+    }
 #endif
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -1425,6 +2184,9 @@ public sealed unsafe class CompiledModule : IDisposable
         object? callState = null)
     {
 #if NET8_0_OR_GREATER
+        if (_tiering is not null)
+            return ExecuteF64PredicateTiered(funcIndex, arg0, arg1, arg2, arg3, options, handleTable, callState);
+
         if (_directPointers is not null)
         {
             nint directPtr = _directPointers[funcIndex];
@@ -1463,6 +2225,64 @@ public sealed unsafe class CompiledModule : IDisposable
             in opt, handleTable, callState);
     }
 
+#if NET8_0_OR_GREATER
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int ExecuteF64PredicateTiered(
+        int funcIndex,
+        double arg0,
+        double arg1,
+        double arg2,
+        double arg3,
+        ExecutionOptions? options,
+        HandleTable? handleTable,
+        object? callState)
+    {
+        var tierSlot = _tiering!.GetSlot(funcIndex);
+        if (tierSlot.DirectPtr != 0 && tierSlot.DirectKind == DirectAbiKind.F64Predicate)
+        {
+            int res;
+            if (Volatile.Read(ref _fastGuardEnabled) == 0)
+                EnableFastGuard();
+            var guardSlot = FastExecutionGuard.GetOrCreateThreadSlot();
+            if (guardSlot.ActiveModule is null)
+            {
+                Volatile.Write(ref guardSlot.ActiveModule, this);
+                if (Volatile.Read(ref _state) > 0)
+                {
+                    res = ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, int>)tierSlot.DirectPtr)(arg0, arg1, arg2, arg3);
+                    Volatile.Write(ref guardSlot.ActiveModule, null);
+                    if (Volatile.Read(ref _state) < 0)
+                        OnFastReaderExitedDisposed();
+                }
+                else
+                {
+                    Volatile.Write(ref guardSlot.ActiveModule, null);
+                    OnFastReaderExitedDisposed();
+                    ThrowModuleDisposed();
+                    return 0;
+                }
+            }
+            else
+            {
+                res = InvokeDirectF64PredicateReentrant(tierSlot.DirectPtr, arg0, arg1, arg2, arg3);
+            }
+
+            if (tierSlot.NeedsTierPoll)
+                _tiering.PollAfterNativeCall(funcIndex, tierSlot);
+            return res;
+        }
+
+        var opt = options ?? ExecutionOptions.Default;
+        return (int)ExecuteRaw4Tiered(
+            funcIndex, null, 0,
+            BitConverter.DoubleToInt64Bits(arg0),
+            BitConverter.DoubleToInt64Bits(arg1),
+            BitConverter.DoubleToInt64Bits(arg2),
+            BitConverter.DoubleToInt64Bits(arg3),
+            in opt, handleTable, callState);
+    }
+#endif
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal float ExecuteF32(
         int funcIndex,
@@ -1475,6 +2295,9 @@ public sealed unsafe class CompiledModule : IDisposable
         object? callState = null)
     {
 #if NET8_0_OR_GREATER
+        if (_tiering is not null)
+            return ExecuteF32Tiered(funcIndex, arg0, arg1, arg2, arg3, options, handleTable, callState);
+
         if (_directPointers is not null)
         {
             nint directPtr = _directPointers[funcIndex];
@@ -1520,6 +2343,74 @@ public sealed unsafe class CompiledModule : IDisposable
 #endif
         return ExecuteF32Fallback(funcIndex, arg0, arg1, arg2, arg3, options, handleTable, callState);
     }
+
+#if NET8_0_OR_GREATER
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private float ExecuteF32Tiered(
+        int funcIndex,
+        float arg0,
+        float arg1,
+        float arg2,
+        float arg3,
+        ExecutionOptions? options,
+        HandleTable? handleTable,
+        object? callState)
+    {
+        var tierSlot = _tiering!.GetSlot(funcIndex);
+        if (tierSlot.DirectPtr != 0)
+        {
+            if (tierSlot.DirectKind == DirectAbiKind.F32)
+            {
+                float res;
+                if (Volatile.Read(ref _fastGuardEnabled) == 0)
+                    EnableFastGuard();
+                var guardSlot = FastExecutionGuard.GetOrCreateThreadSlot();
+                if (guardSlot.ActiveModule is null)
+                {
+                    Volatile.Write(ref guardSlot.ActiveModule, this);
+                    if (Volatile.Read(ref _state) > 0)
+                    {
+                        res = ((delegate* unmanaged[SuppressGCTransition]<float, float, float, float, float>)tierSlot.DirectPtr)(arg0, arg1, arg2, arg3);
+                        Volatile.Write(ref guardSlot.ActiveModule, null);
+                        if (Volatile.Read(ref _state) < 0)
+                            OnFastReaderExitedDisposed();
+                    }
+                    else
+                    {
+                        Volatile.Write(ref guardSlot.ActiveModule, null);
+                        OnFastReaderExitedDisposed();
+                        ThrowModuleDisposed();
+                        return 0;
+                    }
+                }
+                else
+                {
+                    res = InvokeDirectF32Reentrant(tierSlot.DirectPtr, arg0, arg1, arg2, arg3);
+                }
+
+                if (tierSlot.NeedsTierPoll)
+                    _tiering.PollAfterNativeCall(funcIndex, tierSlot);
+                return res;
+            }
+
+            if (tierSlot.DirectKind == DirectAbiKind.Scalar64)
+            {
+                long raw = InvokeDirectRawGuarded(
+                    DirectAbiKind.Scalar64,
+                    tierSlot.DirectPtr,
+                    (uint)BitConverter.SingleToInt32Bits(arg0),
+                    (uint)BitConverter.SingleToInt32Bits(arg1),
+                    (uint)BitConverter.SingleToInt32Bits(arg2),
+                    (uint)BitConverter.SingleToInt32Bits(arg3));
+                if (tierSlot.NeedsTierPoll)
+                    _tiering.PollAfterNativeCall(funcIndex, tierSlot);
+                return BitConverter.Int32BitsToSingle((int)raw);
+            }
+        }
+
+        return ExecuteF32Fallback(funcIndex, arg0, arg1, arg2, arg3, options, handleTable, callState);
+    }
+#endif
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private float ExecuteF32Fallback(
@@ -1599,6 +2490,9 @@ public sealed unsafe class CompiledModule : IDisposable
         object? callState = null)
     {
 #if NET8_0_OR_GREATER
+        if (_tiering is not null)
+            return ExecuteRaw4Tiered(funcIndex, buffers, bufferCount, arg0, arg1, arg2, arg3, in options, handleTable, callState);
+
         if (_directPointers is not null)
         {
             nint directPtr = _directPointers[funcIndex];
@@ -1628,6 +2522,7 @@ public sealed unsafe class CompiledModule : IDisposable
                 {
                     ctx.RecursionDepth = 0;
                     ctx.MaxRecursionDepth = options.MaxRecursionDepth > 0 ? options.MaxRecursionDepth : 256;
+                    ctx.LocalFunctions = _nativeFuncPointers;
                 }
 
                 if ((flags & FunctionCallFlags.UsesExtraArgs) != 0)
@@ -1683,6 +2578,105 @@ public sealed unsafe class CompiledModule : IDisposable
 
 #if NET8_0_OR_GREATER
     [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private long ExecuteRaw4Tiered(
+        int funcIndex,
+        NativeBufferDescriptor* buffers,
+        int bufferCount,
+        long arg0,
+        long arg1,
+        long arg2,
+        long arg3,
+        in ExecutionOptions options,
+        HandleTable? handleTable,
+        object? callState)
+    {
+        var tierSlot = _tiering!.GetSlot(funcIndex);
+        if (tierSlot.DirectPtr != 0)
+        {
+            long res = InvokeDirectRawGuarded(tierSlot.DirectKind, tierSlot.DirectPtr, arg0, arg1, arg2, arg3);
+            if (tierSlot.NeedsTierPoll)
+                _tiering.PollAfterNativeCall(funcIndex, tierSlot);
+            return res;
+        }
+
+        if (!tierSlot.IsInterpreted && tierSlot.StdPtr != 0)
+        {
+            FunctionCallFlags flags = tierSlot.CallFlags;
+            if (!_hasManagedHelpers || (flags & FunctionCallFlags.NoManagedCallbacks) != 0)
+            {
+                long effectiveFuel = options.Fuel > 0 ? options.Fuel : 1_000_000;
+                NativeExecContext ctx;
+                ctx.Fuel = effectiveFuel;
+                ctx.TrapCode = 0;
+                ctx.BufferCount = bufferCount;
+                ctx.Buffers = buffers;
+                ctx.DataCount = _dataCount;
+                ctx.Data = _nativeDataDescriptors;
+                ctx.BuiltInHelpers = BuiltInRuntimeHelpers.NativeTablePtr;
+                ctx.LocalFunctions = _nativeFuncPointers;
+
+                if ((flags & FunctionCallFlags.NeedsRecursionGuard) != 0)
+                {
+                    ctx.RecursionDepth = 0;
+                    ctx.MaxRecursionDepth = options.MaxRecursionDepth > 0 ? options.MaxRecursionDepth : 256;
+                }
+
+                if ((flags & FunctionCallFlags.UsesExtraArgs) != 0)
+                {
+                    ctx.ExtraArg4 = 0;
+                    ctx.ExtraArg5 = 0;
+                    ctx.ExtraArg6 = 0;
+                    ctx.ExtraArg7 = 0;
+                }
+
+                bool suppressGc = ShouldSuppressGcTransition(flags, options.SuppressGcTransition, effectiveFuel, buffers, bufferCount);
+
+                if (Volatile.Read(ref _fastGuardEnabled) == 0)
+                    EnableFastGuard();
+                var guardSlot = FastExecutionGuard.GetOrCreateThreadSlot();
+                long fastResult;
+                if (guardSlot.ActiveModule is null)
+                {
+                    Volatile.Write(ref guardSlot.ActiveModule, this);
+                    if (Volatile.Read(ref _state) > 0)
+                    {
+                        fastResult = suppressGc
+                            ? ((delegate* unmanaged[SuppressGCTransition]<NativeExecContext*, long, long, long, long, long>)tierSlot.StdPtr)(&ctx, arg0, arg1, arg2, arg3)
+                            : InvokeStandardWithGcTransition(tierSlot.StdPtr, &ctx, arg0, arg1, arg2, arg3);
+                        Volatile.Write(ref guardSlot.ActiveModule, null);
+                        if (Volatile.Read(ref _state) < 0)
+                            OnFastReaderExitedDisposed();
+                    }
+                    else
+                    {
+                        Volatile.Write(ref guardSlot.ActiveModule, null);
+                        OnFastReaderExitedDisposed();
+                        ThrowModuleDisposed();
+                        return 0;
+                    }
+                }
+                else
+                {
+                    fastResult = InvokeNativePtrReentrant(tierSlot.StdPtr, &ctx, arg0, arg1, arg2, arg3, suppressGc);
+                }
+
+                if (ctx.TrapCode != 0)
+                    ThrowTrapCode(ctx.TrapCode);
+
+                if (tierSlot.NeedsTierPoll)
+                    _tiering.PollAfterNativeCall(funcIndex, tierSlot);
+
+                return fastResult;
+            }
+        }
+
+        return ExecuteRawSlowTiered(tierSlot, funcIndex, buffers, bufferCount, arg0, arg1, arg2, arg3, 0, 0, 0, 0, options, handleTable, callState);
+    }
+#endif
+
+#if NET8_0_OR_GREATER
+    [SkipLocalsInit]
 #endif
     internal long ExecuteRaw(
         int funcIndex,
@@ -1701,6 +2695,9 @@ public sealed unsafe class CompiledModule : IDisposable
         long arg7 = 0)
     {
 #if NET8_0_OR_GREATER
+        if (_tiering is not null)
+            return ExecuteRawTiered(funcIndex, buffers, bufferCount, arg0, arg1, arg2, arg3, options, handleTable, callState, arg4, arg5, arg6, arg7);
+
         if (_directPointers is not null)
         {
             nint directPtr = _directPointers[funcIndex];
@@ -1734,6 +2731,7 @@ public sealed unsafe class CompiledModule : IDisposable
                 {
                     ctx.RecursionDepth = 0;
                     ctx.MaxRecursionDepth = options.MaxRecursionDepth > 0 ? options.MaxRecursionDepth : 256;
+                    ctx.LocalFunctions = _nativeFuncPointers;
                 }
 
                 bool suppressGc = ShouldSuppressGcTransition(flags, options.SuppressGcTransition, effectiveFuel, buffers, bufferCount);
@@ -1778,6 +2776,202 @@ public sealed unsafe class CompiledModule : IDisposable
 
         return ExecuteRawSlow(funcIndex, buffers, bufferCount, arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, options, handleTable, callState);
     }
+
+#if NET8_0_OR_GREATER
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private long ExecuteRawTiered(
+        int funcIndex,
+        NativeBufferDescriptor* buffers,
+        int bufferCount,
+        long arg0,
+        long arg1,
+        long arg2,
+        long arg3,
+        ExecutionOptions options,
+        HandleTable? handleTable,
+        object? callState,
+        long arg4,
+        long arg5,
+        long arg6,
+        long arg7)
+    {
+        var tierSlot = _tiering!.GetSlot(funcIndex);
+        if (tierSlot.DirectPtr != 0)
+        {
+            long res = InvokeDirectRawGuarded(tierSlot.DirectKind, tierSlot.DirectPtr, arg0, arg1, arg2, arg3);
+            if (tierSlot.NeedsTierPoll)
+                _tiering.PollAfterNativeCall(funcIndex, tierSlot);
+            return res;
+        }
+
+        if (!tierSlot.IsInterpreted && tierSlot.StdPtr != 0)
+        {
+            FunctionCallFlags flags = tierSlot.CallFlags;
+            if (!_hasManagedHelpers || (flags & FunctionCallFlags.NoManagedCallbacks) != 0)
+            {
+                long effectiveFuel = options.Fuel > 0 ? options.Fuel : 1_000_000;
+                NativeExecContext ctx;
+                ctx.Fuel = effectiveFuel;
+                ctx.TrapCode = 0;
+                ctx.BufferCount = bufferCount;
+                ctx.Buffers = buffers;
+                ctx.DataCount = _dataCount;
+                ctx.Data = _nativeDataDescriptors;
+                ctx.BuiltInHelpers = BuiltInRuntimeHelpers.NativeTablePtr;
+                ctx.LocalFunctions = _nativeFuncPointers;
+                ctx.ExtraArg4 = arg4;
+                ctx.ExtraArg5 = arg5;
+                ctx.ExtraArg6 = arg6;
+                ctx.ExtraArg7 = arg7;
+
+                if ((flags & FunctionCallFlags.NeedsRecursionGuard) != 0)
+                {
+                    ctx.RecursionDepth = 0;
+                    ctx.MaxRecursionDepth = options.MaxRecursionDepth > 0 ? options.MaxRecursionDepth : 256;
+                }
+
+                bool suppressGc = ShouldSuppressGcTransition(flags, options.SuppressGcTransition, effectiveFuel, buffers, bufferCount);
+
+                if (Volatile.Read(ref _fastGuardEnabled) == 0)
+                    EnableFastGuard();
+                var guardSlot = FastExecutionGuard.GetOrCreateThreadSlot();
+                long fastResult;
+                if (guardSlot.ActiveModule is null)
+                {
+                    Volatile.Write(ref guardSlot.ActiveModule, this);
+                    if (Volatile.Read(ref _state) > 0)
+                    {
+                        fastResult = suppressGc
+                            ? ((delegate* unmanaged[SuppressGCTransition]<NativeExecContext*, long, long, long, long, long>)tierSlot.StdPtr)(&ctx, arg0, arg1, arg2, arg3)
+                            : InvokeStandardWithGcTransition(tierSlot.StdPtr, &ctx, arg0, arg1, arg2, arg3);
+                        Volatile.Write(ref guardSlot.ActiveModule, null);
+                        if (Volatile.Read(ref _state) < 0)
+                            OnFastReaderExitedDisposed();
+                    }
+                    else
+                    {
+                        Volatile.Write(ref guardSlot.ActiveModule, null);
+                        OnFastReaderExitedDisposed();
+                        ThrowModuleDisposed();
+                        return 0;
+                    }
+                }
+                else
+                {
+                    fastResult = InvokeNativePtrReentrant(tierSlot.StdPtr, &ctx, arg0, arg1, arg2, arg3, suppressGc);
+                }
+
+                if (ctx.TrapCode != 0)
+                    ThrowTrapCode(ctx.TrapCode);
+
+                if (tierSlot.NeedsTierPoll)
+                    _tiering.PollAfterNativeCall(funcIndex, tierSlot);
+
+                return fastResult;
+            }
+        }
+
+        return ExecuteRawSlowTiered(tierSlot, funcIndex, buffers, bufferCount, arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, options, handleTable, callState);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private long ExecuteRawSlowTiered(
+        FunctionDispatchSlot tierSlot,
+        int funcIndex,
+        NativeBufferDescriptor* buffers,
+        int bufferCount,
+        long arg0,
+        long arg1,
+        long arg2,
+        long arg3,
+        long arg4,
+        long arg5,
+        long arg6,
+        long arg7,
+        ExecutionOptions options,
+        HandleTable? handleTable,
+        object? callState)
+    {
+        long result;
+        TrapKind trap = TrapKind.None;
+        Exception? hostException = null;
+
+        using (var lease = EnterExecution())
+        {
+            bool needsHost = _hasManagedHelpers || tierSlot.IsInterpreted || tierSlot.StdPtr == 0;
+            ExecutionHost? host = null;
+            bool wasReused = false;
+            if (needsHost)
+                host = ExecutionHost.Acquire(handleTable, _helpers, _moduleState, callState, out wasReused);
+
+            try
+            {
+                long effectiveFuel = options.Fuel > 0 ? options.Fuel : 1_000_000;
+                var ctx = new NativeExecContext
+                {
+                    Fuel = effectiveFuel,
+                    TrapCode = 0,
+                    RecursionDepth = 0,
+                    MaxRecursionDepth = options.MaxRecursionDepth > 0 ? options.MaxRecursionDepth : 256,
+                    BufferCount = bufferCount,
+                    Buffers = buffers,
+                    DataCount = _dataCount,
+                    HelperCount = _helpers?.Count ?? 0,
+                    Data = _nativeDataDescriptors,
+                    BuiltInHelpers = BuiltInRuntimeHelpers.NativeTablePtr,
+                    LocalFunctions = _nativeFuncPointers,
+                    ManagedStateHandle = 0,
+                    ExtraArg4 = arg4,
+                    ExtraArg5 = arg5,
+                    ExtraArg6 = arg6,
+                    ExtraArg7 = arg7,
+                };
+
+                if (!tierSlot.IsInterpreted && tierSlot.StdPtr != 0)
+                {
+                    bool suppressGc = ShouldSuppressGcTransition(tierSlot.CallFlags, options.SuppressGcTransition, effectiveFuel, buffers, bufferCount);
+                    result = suppressGc
+                        ? ((delegate* unmanaged[SuppressGCTransition]<NativeExecContext*, long, long, long, long, long>)tierSlot.StdPtr)(&ctx, arg0, arg1, arg2, arg3)
+                        : InvokeStandardWithGcTransition(tierSlot.StdPtr, &ctx, arg0, arg1, arg2, arg3);
+                }
+                else if (MicroJitFeatureSwitches.IsInterpreterEnabled)
+                {
+                    result = IrInterpreter.Execute(ExecIrModule, funcIndex, &ctx, host!, arg0, arg1, arg2, arg3);
+                }
+                else
+                {
+                    throw MicroJitFeatureSwitches.CreateInterpreterDisabledException();
+                }
+
+                if (ctx.TrapCode != 0)
+                {
+                    trap = (TrapKind)ctx.TrapCode;
+                    if (trap == TrapKind.HostException)
+                        hostException = host?.CapturedException;
+                }
+            }
+            finally
+            {
+                host?.Release(wasReused);
+            }
+        }
+
+        if (trap != TrapKind.None)
+        {
+            if (hostException is not null)
+                ExceptionDispatchInfo.Capture(hostException).Throw();
+            throw new JitTrapException(trap);
+        }
+
+        if (tierSlot.IsInterpreted)
+            _tiering!.OnInterpretedCallCompleted(funcIndex);
+        else if (tierSlot.NeedsTierPoll)
+            _tiering!.PollAfterNativeCall(funcIndex, tierSlot);
+
+        return result;
+    }
+#endif
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static void ThrowTrapCode(int trapCode) => throw new JitTrapException((TrapKind)trapCode);
@@ -1839,7 +3033,7 @@ public sealed unsafe class CompiledModule : IDisposable
                 HelperCount = _helpers?.Count ?? 0,
                 Data = _nativeDataDescriptors,
 #if NET8_0_OR_GREATER
-                BuiltInHelpers = _codeBlock is not null
+                BuiltInHelpers = (_codeBlock is not null || _isNativeTiered)
                     ? BuiltInRuntimeHelpers.NativeTablePtr
                     : (_wasmHandle is not null ? null : BuiltInRuntimeHelpers.ManagedTablePtr),
                 LocalFunctions = _nativeFuncPointers,
@@ -1855,7 +3049,7 @@ public sealed unsafe class CompiledModule : IDisposable
             };
 
 #if NET8_0_OR_GREATER
-            if (IsNativeBacked && _nativeFuncPointers is not null)
+            if (IsNativeBacked && _nativeFuncPointers is not null && _nativeFuncPointers[funcIndex] != 0)
             {
                 nint fnPtr = _nativeFuncPointers[funcIndex];
                 bool suppressGc = ShouldSuppressGcTransition(_funcCallFlags[funcIndex], options.SuppressGcTransition, effectiveFuel, buffers, bufferCount);
@@ -1865,14 +3059,14 @@ public sealed unsafe class CompiledModule : IDisposable
             }
             else if (MicroJitFeatureSwitches.IsInterpreterEnabled)
             {
-                result = IrInterpreter.Execute(_irModule!, funcIndex, &ctx, host!, arg0, arg1, arg2, arg3);
+                result = IrInterpreter.Execute(ExecIrModule, funcIndex, &ctx, host!, arg0, arg1, arg2, arg3);
             }
             else
             {
                 throw MicroJitFeatureSwitches.CreateInterpreterDisabledException();
             }
 #else
-            result = IrInterpreter.Execute(_irModule!, funcIndex, &ctx, host!, arg0, arg1, arg2, arg3);
+            result = IrInterpreter.Execute(ExecIrModule, funcIndex, &ctx, host!, arg0, arg1, arg2, arg3);
 #endif
 
             if (ctx.TrapCode != 0)
@@ -1967,18 +3161,46 @@ public sealed unsafe class CompiledModule : IDisposable
         throw new KeyNotFoundException($"Function '{functionName}' not found in compiled module.");
     }
 
+    internal bool HasManagedHelpers => _hasManagedHelpers;
+
     internal ExecutionSession CreateSessionCore(int funcIndex, ExecutionOptions options, HandleTable? handles, object? callState = null)
     {
         var lease = EnterExecution();
         try
         {
 #if NET8_0_OR_GREATER
-            nint fnPtr = (IsNativeBacked && _nativeFuncPointers is not null) ? _nativeFuncPointers[funcIndex] : 0;
-            nint directPtr = _directPointers is not null ? _directPointers[funcIndex] : 0;
-            DirectAbiKind directKind = GetDirectAbiKind(funcIndex);
+            TieringController? activeTiering = null;
+            FunctionDispatchSlot? initialTierSlot = null;
+            nint fnPtr;
+            nint directPtr;
+            DirectAbiKind directKind;
+            FunctionCallFlags callFlags;
+            bool isInterpreted = false;
+
+            if (_tiering is not null)
+            {
+                var slot = _tiering.GetSlot(funcIndex);
+                fnPtr = slot.StdPtr;
+                directPtr = slot.DirectPtr;
+                directKind = slot.DirectKind;
+                callFlags = slot.CallFlags;
+                isInterpreted = slot.IsInterpreted;
+                if (!slot.IsFinalized)
+                {
+                    activeTiering = _tiering;
+                    initialTierSlot = slot;
+                }
+            }
+            else
+            {
+                fnPtr = (IsNativeBacked && _nativeFuncPointers is not null) ? _nativeFuncPointers[funcIndex] : 0;
+                directPtr = _directPointers is not null ? _directPointers[funcIndex] : 0;
+                directKind = GetDirectAbiKind(funcIndex);
+                callFlags = _funcCallFlags[funcIndex];
+            }
+
             nint batchSimdPtr = GetBatchSimdPointer(funcIndex);
-            FunctionCallFlags callFlags = _funcCallFlags[funcIndex];
-            nint* builtInHelpers = _codeBlock is not null
+            nint* builtInHelpers = (_codeBlock is not null || _isNativeTiered)
                 ? BuiltInRuntimeHelpers.NativeTablePtr
                 : (_wasmHandle is not null ? null : BuiltInRuntimeHelpers.ManagedTablePtr);
             nint* localFunctions = _nativeFuncPointers;
@@ -1988,6 +3210,7 @@ public sealed unsafe class CompiledModule : IDisposable
             DirectAbiKind directKind = DirectAbiKind.None;
             nint batchSimdPtr = 0;
             FunctionCallFlags callFlags = FunctionCallFlags.None;
+            bool isInterpreted = true;
             nint* builtInHelpers = null;
             nint* localFunctions = null;
 #endif
@@ -2011,6 +3234,7 @@ public sealed unsafe class CompiledModule : IDisposable
             };
 
             bool needsHost = (_hasManagedHelpers && (callFlags & FunctionCallFlags.NoManagedCallbacks) == 0)
+                || isInterpreted
                 || (fnPtr == 0 && directPtr == 0);
 
             return new ExecutionSession(
@@ -2028,7 +3252,12 @@ public sealed unsafe class CompiledModule : IDisposable
                 _helpers,
                 handles,
                 _moduleState,
-                callState);
+                callState
+#if NET8_0_OR_GREATER
+                , activeTiering,
+                initialTierSlot
+#endif
+                );
         }
         catch
         {
@@ -2043,12 +3272,34 @@ public sealed unsafe class CompiledModule : IDisposable
         try
         {
 #if NET8_0_OR_GREATER
-            nint fnPtr = (IsNativeBacked && _nativeFuncPointers is not null) ? _nativeFuncPointers[funcIndex] : 0;
-            nint directPtr = _directPointers is not null ? _directPointers[funcIndex] : 0;
-            DirectAbiKind directKind = GetDirectAbiKind(funcIndex);
+            TieringController? activeTiering = null;
+            nint fnPtr;
+            nint directPtr;
+            DirectAbiKind directKind;
+            FunctionCallFlags callFlags;
+            bool isInterpreted = false;
+
+            if (_tiering is not null)
+            {
+                var slot = _tiering.GetSlot(funcIndex);
+                fnPtr = slot.StdPtr;
+                directPtr = slot.DirectPtr;
+                directKind = slot.DirectKind;
+                callFlags = slot.CallFlags;
+                isInterpreted = slot.IsInterpreted;
+                if (!slot.IsFinalized)
+                    activeTiering = _tiering;
+            }
+            else
+            {
+                fnPtr = (IsNativeBacked && _nativeFuncPointers is not null) ? _nativeFuncPointers[funcIndex] : 0;
+                directPtr = _directPointers is not null ? _directPointers[funcIndex] : 0;
+                directKind = GetDirectAbiKind(funcIndex);
+                callFlags = _funcCallFlags[funcIndex];
+            }
+
             nint batchSimdPtr = GetBatchSimdPointer(funcIndex);
-            FunctionCallFlags callFlags = _funcCallFlags[funcIndex];
-            nint* builtInHelpers = _codeBlock is not null
+            nint* builtInHelpers = (_codeBlock is not null || _isNativeTiered)
                 ? BuiltInRuntimeHelpers.NativeTablePtr
                 : (_wasmHandle is not null ? null : BuiltInRuntimeHelpers.ManagedTablePtr);
             nint* localFunctions = _nativeFuncPointers;
@@ -2058,10 +3309,12 @@ public sealed unsafe class CompiledModule : IDisposable
             DirectAbiKind directKind = DirectAbiKind.None;
             nint batchSimdPtr = 0;
             FunctionCallFlags callFlags = FunctionCallFlags.None;
+            bool isInterpreted = true;
             nint* builtInHelpers = null;
             nint* localFunctions = null;
 #endif
             bool needsHost = (_hasManagedHelpers && (callFlags & FunctionCallFlags.NoManagedCallbacks) == 0)
+                || isInterpreted
                 || (fnPtr == 0 && directPtr == 0);
 
             return new ExecutionHandle(
@@ -2081,7 +3334,11 @@ public sealed unsafe class CompiledModule : IDisposable
                 _helpers,
                 handles,
                 _moduleState,
-                callState);
+                callState
+#if NET8_0_OR_GREATER
+                , activeTiering
+#endif
+                );
         }
         catch
         {
@@ -2127,13 +3384,14 @@ public unsafe ref struct ExecutionSession
     private readonly CompiledModule _module;
     private readonly CompiledModule.ModuleExecutionLease _lease;
     private readonly int _funcIndex;
-    private readonly nint _fnPtr;
+    private nint _fnPtr;
     private nint _directPtr;
     private DirectAbiKind _directKind;
     private nint _batchSimdPtr;
-    private readonly FunctionCallFlags _callFlags;
-    private readonly bool _needsHost;
+    private FunctionCallFlags _callFlags;
+    private bool _needsHost;
     private long _defaultFuel;
+    private bool _explicitSuppressGc;
     private bool _alwaysSuppressGc;
     private bool _autoSuppressSmallBuffer;
     private NativeExecContext _ctx;
@@ -2141,6 +3399,10 @@ public unsafe ref struct ExecutionSession
     private HandleTable? _handles;
     private readonly object? _moduleState;
     private object? _callState;
+#if NET8_0_OR_GREATER
+    private TieringController? _tiering;
+    private FunctionDispatchSlot? _tierSlot;
+#endif
     private bool _disposed;
 
     internal ExecutionSession(
@@ -2158,7 +3420,12 @@ public unsafe ref struct ExecutionSession
         HostHelperRegistry? helpers,
         HandleTable? handles,
         object? moduleState,
-        object? callState)
+        object? callState
+#if NET8_0_OR_GREATER
+        , TieringController? tiering = null,
+        FunctionDispatchSlot? tierSlot = null
+#endif
+        )
     {
         _module = module;
         _lease = lease;
@@ -2170,9 +3437,10 @@ public unsafe ref struct ExecutionSession
         _callFlags = callFlags;
         _needsHost = needsHost;
         _defaultFuel = options.Fuel > 0 ? options.Fuel : 1_000_000;
+        _explicitSuppressGc = options.SuppressGcTransition;
         CompiledModule.ComputeSuppressFlags(
             callFlags,
-            options.SuppressGcTransition,
+            _explicitSuppressGc,
             _defaultFuel,
             out _alwaysSuppressGc,
             out _autoSuppressSmallBuffer);
@@ -2181,14 +3449,30 @@ public unsafe ref struct ExecutionSession
         _handles = handles;
         _moduleState = moduleState;
         _callState = callState;
+#if NET8_0_OR_GREATER
+        _tiering = tiering;
+        _tierSlot = tierSlot;
+#endif
         _disposed = false;
     }
 
     /// <summary>
-    /// Gets a value indicating whether this session's function has a dedicated native SIMD vectorized batch kernel
-    /// used by <c>InvokeBatch</c>.
+    /// Gets a value indicating whether this session's function currently has a compiled native SIMD vectorized batch kernel
+    /// used by <c>InvokeBatch</c>. When <see cref="OptimizationOptions.BatchSimd"/> is <see cref="BatchSimdMode.Lazy"/>,
+    /// this becomes <see langword="true"/> on the first <c>InvokeBatch</c> call.
     /// </summary>
-    public readonly bool HasSimdBatchKernel => _batchSimdPtr != 0;
+    public readonly bool HasSimdBatchKernel => _batchSimdPtr != 0 || _module.HasBatchSimdFastPath(_funcIndex);
+
+    /// <summary>
+    /// Gets a value indicating whether this session's function has a compiled native SIMD batch kernel or is eligible
+    /// to lazily compile one on the first <c>InvokeBatch</c> call.
+    /// </summary>
+    public readonly bool CanCompileSimdBatchKernel => _module.CanCompileBatchSimd(_funcIndex);
+
+    /// <summary>
+    /// Gets the current <see cref="OptimizationLevel"/> of this session's function.
+    /// </summary>
+    public readonly OptimizationLevel CurrentOptimizationLevel => _module.GetCurrentOptimizationLevel(_funcIndex);
 
     /// <summary>
     /// Updates the execution options (fuel budget, recursion depth, and GC transition suppression policy)
@@ -2199,10 +3483,11 @@ public unsafe ref struct ExecutionSession
     {
         if (_disposed) ThrowDisposed();
         _defaultFuel = options.Fuel > 0 ? options.Fuel : 1_000_000;
+        _explicitSuppressGc = options.SuppressGcTransition;
         _ctx.MaxRecursionDepth = options.MaxRecursionDepth > 0 ? options.MaxRecursionDepth : 256;
         CompiledModule.ComputeSuppressFlags(
             _callFlags,
-            options.SuppressGcTransition,
+            _explicitSuppressGc,
             _defaultFuel,
             out _alwaysSuppressGc,
             out _autoSuppressSmallBuffer);
@@ -2215,14 +3500,70 @@ public unsafe ref struct ExecutionSession
     /// <param name="callState">The new per-call state object, or <see langword="null"/> to clear it.</param>
     public void SetCallState(object? callState) => _callState = callState;
 
+#if NET8_0_OR_GREATER
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void RefreshTierSlotIfNeeded()
+    {
+        var tiering = _tiering;
+        if (tiering is null)
+            return;
+        var latest = tiering.GetSlot(_funcIndex);
+        if (!ReferenceEquals(latest, _tierSlot))
+            ApplyTierSlot(latest);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void ApplyTierSlot(FunctionDispatchSlot slot)
+    {
+        _tierSlot = slot;
+        _fnPtr = slot.StdPtr;
+        _directPtr = slot.DirectPtr;
+        _directKind = slot.DirectKind;
+        _callFlags = slot.CallFlags;
+        _batchSimdPtr = _module.GetBatchSimdPointer(_funcIndex);
+        _needsHost = (_module.HasManagedHelpers && (_callFlags & FunctionCallFlags.NoManagedCallbacks) == 0)
+            || slot.IsInterpreted
+            || (_fnPtr == 0 && _directPtr == 0);
+        CompiledModule.ComputeSuppressFlags(
+            _callFlags,
+            _explicitSuppressGc,
+            _defaultFuel,
+            out _alwaysSuppressGc,
+            out _autoSuppressSmallBuffer);
+
+        if (slot.IsFinalized)
+        {
+            _tiering = null;
+            _tierSlot = null;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void PollTierAfterNativeCall()
+    {
+        var tiering = _tiering;
+        var slot = _tierSlot;
+        if (tiering is not null && slot is not null && slot.NeedsTierPoll)
+            tiering.PollAfterNativeCall(_funcIndex, slot);
+    }
+#endif
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private long InvokeCore(NativeBufferDescriptor* buffers, int bufferCount, long arg0, long arg1, long arg2, long arg3)
     {
         if (_disposed) ThrowDisposed();
 
 #if NET8_0_OR_GREATER
+        if (_tiering is not null)
+            RefreshTierSlotIfNeeded();
+
         if (_directPtr != 0)
-            return CompiledModule.InvokeDirectAsRaw(_directKind, _directPtr, arg0, arg1, arg2, arg3);
+        {
+            long directResult = CompiledModule.InvokeDirectAsRaw(_directKind, _directPtr, arg0, arg1, arg2, arg3);
+            if (_tiering is not null)
+                PollTierAfterNativeCall();
+            return directResult;
+        }
 #endif
 
         _ctx.Fuel = _defaultFuel;
@@ -2245,6 +3586,9 @@ public unsafe ref struct ExecutionSession
 
             if (_ctx.TrapCode != 0)
                 ThrowTrap(hostException: null);
+
+            if (_tiering is not null)
+                PollTierAfterNativeCall();
 
             return fastResult;
         }
@@ -2279,6 +3623,9 @@ public unsafe ref struct ExecutionSession
         var host = ExecutionHost.Acquire(_handles, _helpers, _moduleState, _callState, out bool wasReused);
         Exception? hostException = null;
         long result;
+#if NET8_0_OR_GREATER
+        bool ranInterpreted = false;
+#endif
 
         try
         {
@@ -2293,14 +3640,15 @@ public unsafe ref struct ExecutionSession
             }
             else if (MicroJitFeatureSwitches.IsInterpreterEnabled)
             {
-                result = IrInterpreter.Execute(_module.IrModule, _funcIndex, pCtx, host, arg0, arg1, arg2, arg3);
+                ranInterpreted = true;
+                result = IrInterpreter.Execute(_module.ExecIrModule, _funcIndex, pCtx, host, arg0, arg1, arg2, arg3);
             }
             else
             {
                 throw MicroJitFeatureSwitches.CreateInterpreterDisabledException();
             }
 #else
-            result = IrInterpreter.Execute(_module.IrModule, _funcIndex, pCtx, host, arg0, arg1, arg2, arg3);
+            result = IrInterpreter.Execute(_module.ExecIrModule, _funcIndex, pCtx, host, arg0, arg1, arg2, arg3);
 #endif
 
             if (_ctx.TrapCode != 0 && (TrapKind)_ctx.TrapCode == TrapKind.HostException)
@@ -2315,6 +3663,16 @@ public unsafe ref struct ExecutionSession
 
         if (_ctx.TrapCode != 0)
             ThrowTrap(hostException);
+
+#if NET8_0_OR_GREATER
+        if (_tiering is not null)
+        {
+            if (ranInterpreted)
+                _tiering.OnInterpretedCallCompleted(_funcIndex);
+            else
+                PollTierAfterNativeCall();
+        }
+#endif
 
         return result;
     }
@@ -2344,7 +3702,11 @@ public unsafe ref struct ExecutionSession
     {
 #if NET8_0_OR_GREATER
         if (_directKind == DirectAbiKind.Scalar64)
-            return (int)((delegate* unmanaged[SuppressGCTransition]<long, long, long, long, long>)_directPtr)(arg0, arg1, arg2, arg3);
+        {
+            if (_tiering is null)
+                return (int)((delegate* unmanaged[SuppressGCTransition]<long, long, long, long, long>)_directPtr)(arg0, arg1, arg2, arg3);
+            return (int)InvokeDirectScalar64Tiered(arg0, arg1, arg2, arg3);
+        }
 #endif
         return (int)InvokeCore(null, 0, arg0, arg1, arg2, arg3);
     }
@@ -2378,7 +3740,11 @@ public unsafe ref struct ExecutionSession
     {
 #if NET8_0_OR_GREATER
         if (_directKind == DirectAbiKind.Scalar64)
-            return ((delegate* unmanaged[SuppressGCTransition]<long, long, long, long, long>)_directPtr)(arg0, arg1, arg2, arg3);
+        {
+            if (_tiering is null)
+                return ((delegate* unmanaged[SuppressGCTransition]<long, long, long, long, long>)_directPtr)(arg0, arg1, arg2, arg3);
+            return InvokeDirectScalar64Tiered(arg0, arg1, arg2, arg3);
+        }
 #endif
         return InvokeCore(null, 0, arg0, arg1, arg2, arg3);
     }
@@ -2412,7 +3778,11 @@ public unsafe ref struct ExecutionSession
     {
 #if NET8_0_OR_GREATER
         if (_directKind == DirectAbiKind.F32)
-            return ((delegate* unmanaged[SuppressGCTransition]<float, float, float, float, float>)_directPtr)(arg0, arg1, arg2, arg3);
+        {
+            if (_tiering is null)
+                return ((delegate* unmanaged[SuppressGCTransition]<float, float, float, float, float>)_directPtr)(arg0, arg1, arg2, arg3);
+            return InvokeDirectF32Tiered(arg0, arg1, arg2, arg3);
+        }
 #endif
         return InvokeF32Fallback(arg0, arg1, arg2, arg3);
     }
@@ -2470,7 +3840,11 @@ public unsafe ref struct ExecutionSession
     {
 #if NET8_0_OR_GREATER
         if (_directKind == DirectAbiKind.F64)
-            return ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, double>)_directPtr)(arg0, arg1, arg2, arg3);
+        {
+            if (_tiering is null)
+                return ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, double>)_directPtr)(arg0, arg1, arg2, arg3);
+            return InvokeDirectF64Tiered(arg0, arg1, arg2, arg3);
+        }
 #endif
 
         return InvokeF64Fallback(arg0, arg1, arg2, arg3);
@@ -2529,7 +3903,11 @@ public unsafe ref struct ExecutionSession
     {
 #if NET8_0_OR_GREATER
         if (_directKind == DirectAbiKind.F64Predicate)
-            return ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, int>)_directPtr)(arg0, arg1, arg2, arg3);
+        {
+            if (_tiering is null)
+                return ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, int>)_directPtr)(arg0, arg1, arg2, arg3);
+            return InvokeDirectF64PredicateTiered(arg0, arg1, arg2, arg3);
+        }
 #endif
         return (int)InvokeCore(
             null, 0,
@@ -2552,10 +3930,71 @@ public unsafe ref struct ExecutionSession
     {
 #if NET8_0_OR_GREATER
         if (_directKind == DirectAbiKind.Scalar64)
-            return ((delegate* unmanaged[SuppressGCTransition]<long, long, long, long, long>)_directPtr)(arg0, arg1, arg2, arg3);
+        {
+            if (_tiering is null)
+                return ((delegate* unmanaged[SuppressGCTransition]<long, long, long, long, long>)_directPtr)(arg0, arg1, arg2, arg3);
+            return InvokeDirectScalar64Tiered(arg0, arg1, arg2, arg3);
+        }
 #endif
         return InvokeCore(null, 0, arg0, arg1, arg2, arg3);
     }
+
+#if NET8_0_OR_GREATER
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private long InvokeDirectScalar64Tiered(long arg0, long arg1, long arg2, long arg3)
+    {
+        if (_disposed) ThrowDisposed();
+        RefreshTierSlotIfNeeded();
+        if (_directKind != DirectAbiKind.Scalar64)
+            return InvokeCore(null, 0, arg0, arg1, arg2, arg3);
+        long res = ((delegate* unmanaged[SuppressGCTransition]<long, long, long, long, long>)_directPtr)(arg0, arg1, arg2, arg3);
+        PollTierAfterNativeCall();
+        return res;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private double InvokeDirectF64Tiered(double arg0, double arg1, double arg2, double arg3)
+    {
+        if (_disposed) ThrowDisposed();
+        RefreshTierSlotIfNeeded();
+        if (_directKind != DirectAbiKind.F64)
+            return InvokeF64Fallback(arg0, arg1, arg2, arg3);
+        double res = ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, double>)_directPtr)(arg0, arg1, arg2, arg3);
+        PollTierAfterNativeCall();
+        return res;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int InvokeDirectF64PredicateTiered(double arg0, double arg1, double arg2, double arg3)
+    {
+        if (_disposed) ThrowDisposed();
+        RefreshTierSlotIfNeeded();
+        if (_directKind != DirectAbiKind.F64Predicate)
+        {
+            return (int)InvokeCore(
+                null, 0,
+                BitConverter.DoubleToInt64Bits(arg0),
+                BitConverter.DoubleToInt64Bits(arg1),
+                BitConverter.DoubleToInt64Bits(arg2),
+                BitConverter.DoubleToInt64Bits(arg3));
+        }
+        int res = ((delegate* unmanaged[SuppressGCTransition]<double, double, double, double, int>)_directPtr)(arg0, arg1, arg2, arg3);
+        PollTierAfterNativeCall();
+        return res;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private float InvokeDirectF32Tiered(float arg0, float arg1, float arg2, float arg3)
+    {
+        if (_disposed) ThrowDisposed();
+        RefreshTierSlotIfNeeded();
+        if (_directKind != DirectAbiKind.F32)
+            return InvokeF32Fallback(arg0, arg1, arg2, arg3);
+        float res = ((delegate* unmanaged[SuppressGCTransition]<float, float, float, float, float>)_directPtr)(arg0, arg1, arg2, arg3);
+        PollTierAfterNativeCall();
+        return res;
+    }
+#endif
 
     /// <summary>
     /// Invokes the bound function with five to eight raw 64-bit register values and returns the raw 64-bit return register value.
@@ -2741,9 +4180,27 @@ public unsafe ref struct ExecutionSession
             throw new ArgumentException($"Input column length ({colLen}) must be at least destination length ({destLen}).", paramName);
     }
 
+#if NET8_0_OR_GREATER
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private nint ResolveBatchSimdPointer(int count)
+    {
+        if (_tiering is not null)
+        {
+            _tiering.RecordBatchWork(_funcIndex, count);
+            RefreshTierSlotIfNeeded();
+        }
+        nint ptr = _batchSimdPtr;
+        if (ptr != 0)
+            return ptr;
+        if (_module.TryEnsureLazyBatchSimd(_funcIndex, out ptr))
+            _batchSimdPtr = ptr;
+        return ptr;
+    }
+#endif
+
     /// <summary>
     /// Evaluates a unary <see cref="IrType.F64"/> function across <paramref name="destination"/> elements of <paramref name="col0"/>,
-    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when <see cref="HasSimdBatchKernel"/> is <see langword="true"/>.
+    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when available or lazily compiled.
     /// </summary>
     /// <param name="col0">First input column span (length must be at least <c>destination.Length</c>).</param>
     /// <param name="destination">Output span receiving the evaluated results.</param>
@@ -2756,12 +4213,13 @@ public unsafe ref struct ExecutionSession
         if (count == 0) return;
 
 #if NET8_0_OR_GREATER
-        if (_batchSimdPtr != 0)
+        nint batchPtr = ResolveBatchSimdPointer(count);
+        if (batchPtr != 0)
         {
             fixed (double* p0 = col0)
             fixed (double* pDst = destination)
             {
-                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)_batchSimdPtr)(
+                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)batchPtr)(
                     (byte*)p0, null, null, null, (byte*)pDst, count);
             }
             return;
@@ -2773,7 +4231,7 @@ public unsafe ref struct ExecutionSession
 
     /// <summary>
     /// Evaluates a binary <see cref="IrType.F64"/> function across <paramref name="destination"/> elements of <paramref name="col0"/> and <paramref name="col1"/>,
-    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when <see cref="HasSimdBatchKernel"/> is <see langword="true"/>.
+    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when available or lazily compiled.
     /// </summary>
     /// <param name="col0">First input column span.</param>
     /// <param name="col1">Second input column span.</param>
@@ -2788,13 +4246,14 @@ public unsafe ref struct ExecutionSession
         if (count == 0) return;
 
 #if NET8_0_OR_GREATER
-        if (_batchSimdPtr != 0)
+        nint batchPtr = ResolveBatchSimdPointer(count);
+        if (batchPtr != 0)
         {
             fixed (double* p0 = col0)
             fixed (double* p1 = col1)
             fixed (double* pDst = destination)
             {
-                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)_batchSimdPtr)(
+                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)batchPtr)(
                     (byte*)p0, (byte*)p1, null, null, (byte*)pDst, count);
             }
             return;
@@ -2806,7 +4265,7 @@ public unsafe ref struct ExecutionSession
 
     /// <summary>
     /// Evaluates a ternary <see cref="IrType.F64"/> function across <paramref name="destination"/> elements of <paramref name="col0"/>..<paramref name="col2"/>,
-    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when <see cref="HasSimdBatchKernel"/> is <see langword="true"/>.
+    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when available or lazily compiled.
     /// </summary>
     /// <param name="col0">First input column span.</param>
     /// <param name="col1">Second input column span.</param>
@@ -2823,14 +4282,15 @@ public unsafe ref struct ExecutionSession
         if (count == 0) return;
 
 #if NET8_0_OR_GREATER
-        if (_batchSimdPtr != 0)
+        nint batchPtr = ResolveBatchSimdPointer(count);
+        if (batchPtr != 0)
         {
             fixed (double* p0 = col0)
             fixed (double* p1 = col1)
             fixed (double* p2 = col2)
             fixed (double* pDst = destination)
             {
-                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)_batchSimdPtr)(
+                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)batchPtr)(
                     (byte*)p0, (byte*)p1, (byte*)p2, null, (byte*)pDst, count);
             }
             return;
@@ -2842,7 +4302,7 @@ public unsafe ref struct ExecutionSession
 
     /// <summary>
     /// Evaluates a four-parameter <see cref="IrType.F64"/> function across <paramref name="destination"/> elements of <paramref name="col0"/>..<paramref name="col3"/>,
-    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when <see cref="HasSimdBatchKernel"/> is <see langword="true"/>.
+    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when available or lazily compiled.
     /// </summary>
     /// <param name="col0">First input column span.</param>
     /// <param name="col1">Second input column span.</param>
@@ -2861,7 +4321,8 @@ public unsafe ref struct ExecutionSession
         if (count == 0) return;
 
 #if NET8_0_OR_GREATER
-        if (_batchSimdPtr != 0)
+        nint batchPtr = ResolveBatchSimdPointer(count);
+        if (batchPtr != 0)
         {
             fixed (double* p0 = col0)
             fixed (double* p1 = col1)
@@ -2869,7 +4330,7 @@ public unsafe ref struct ExecutionSession
             fixed (double* p3 = col3)
             fixed (double* pDst = destination)
             {
-                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)_batchSimdPtr)(
+                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)batchPtr)(
                     (byte*)p0, (byte*)p1, (byte*)p2, (byte*)p3, (byte*)pDst, count);
             }
             return;
@@ -2881,7 +4342,7 @@ public unsafe ref struct ExecutionSession
 
     /// <summary>
     /// Evaluates a unary <see cref="IrType.F32"/> function across <paramref name="destination"/> elements of <paramref name="col0"/>,
-    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when <see cref="HasSimdBatchKernel"/> is <see langword="true"/>.
+    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when available or lazily compiled.
     /// </summary>
     /// <param name="col0">First input column span.</param>
     /// <param name="destination">Output span receiving the evaluated results.</param>
@@ -2894,12 +4355,13 @@ public unsafe ref struct ExecutionSession
         if (count == 0) return;
 
 #if NET8_0_OR_GREATER
-        if (_batchSimdPtr != 0)
+        nint batchPtr = ResolveBatchSimdPointer(count);
+        if (batchPtr != 0)
         {
             fixed (float* p0 = col0)
             fixed (float* pDst = destination)
             {
-                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)_batchSimdPtr)(
+                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)batchPtr)(
                     (byte*)p0, null, null, null, (byte*)pDst, count);
             }
             return;
@@ -2911,7 +4373,7 @@ public unsafe ref struct ExecutionSession
 
     /// <summary>
     /// Evaluates a binary <see cref="IrType.F32"/> function across <paramref name="destination"/> elements of <paramref name="col0"/> and <paramref name="col1"/>,
-    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when <see cref="HasSimdBatchKernel"/> is <see langword="true"/>.
+    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when available or lazily compiled.
     /// </summary>
     /// <param name="col0">First input column span.</param>
     /// <param name="col1">Second input column span.</param>
@@ -2926,13 +4388,14 @@ public unsafe ref struct ExecutionSession
         if (count == 0) return;
 
 #if NET8_0_OR_GREATER
-        if (_batchSimdPtr != 0)
+        nint batchPtr = ResolveBatchSimdPointer(count);
+        if (batchPtr != 0)
         {
             fixed (float* p0 = col0)
             fixed (float* p1 = col1)
             fixed (float* pDst = destination)
             {
-                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)_batchSimdPtr)(
+                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)batchPtr)(
                     (byte*)p0, (byte*)p1, null, null, (byte*)pDst, count);
             }
             return;
@@ -2944,7 +4407,7 @@ public unsafe ref struct ExecutionSession
 
     /// <summary>
     /// Evaluates a ternary <see cref="IrType.F32"/> function across <paramref name="destination"/> elements of <paramref name="col0"/>..<paramref name="col2"/>,
-    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when <see cref="HasSimdBatchKernel"/> is <see langword="true"/>.
+    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when available or lazily compiled.
     /// </summary>
     /// <param name="col0">First input column span.</param>
     /// <param name="col1">Second input column span.</param>
@@ -2961,14 +4424,15 @@ public unsafe ref struct ExecutionSession
         if (count == 0) return;
 
 #if NET8_0_OR_GREATER
-        if (_batchSimdPtr != 0)
+        nint batchPtr = ResolveBatchSimdPointer(count);
+        if (batchPtr != 0)
         {
             fixed (float* p0 = col0)
             fixed (float* p1 = col1)
             fixed (float* p2 = col2)
             fixed (float* pDst = destination)
             {
-                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)_batchSimdPtr)(
+                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)batchPtr)(
                     (byte*)p0, (byte*)p1, (byte*)p2, null, (byte*)pDst, count);
             }
             return;
@@ -2980,7 +4444,7 @@ public unsafe ref struct ExecutionSession
 
     /// <summary>
     /// Evaluates a four-parameter <see cref="IrType.F32"/> function across <paramref name="destination"/> elements of <paramref name="col0"/>..<paramref name="col3"/>,
-    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when <see cref="HasSimdBatchKernel"/> is <see langword="true"/>.
+    /// using the auto-vectorized AVX2/SSE2/NEON batch kernel when available or lazily compiled.
     /// </summary>
     /// <param name="col0">First input column span.</param>
     /// <param name="col1">Second input column span.</param>
@@ -2999,7 +4463,8 @@ public unsafe ref struct ExecutionSession
         if (count == 0) return;
 
 #if NET8_0_OR_GREATER
-        if (_batchSimdPtr != 0)
+        nint batchPtr = ResolveBatchSimdPointer(count);
+        if (batchPtr != 0)
         {
             fixed (float* p0 = col0)
             fixed (float* p1 = col1)
@@ -3007,7 +4472,7 @@ public unsafe ref struct ExecutionSession
             fixed (float* p3 = col3)
             fixed (float* pDst = destination)
             {
-                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)_batchSimdPtr)(
+                ((delegate* unmanaged[SuppressGCTransition]<byte*, byte*, byte*, byte*, byte*, int, void>)batchPtr)(
                     (byte*)p0, (byte*)p1, (byte*)p2, (byte*)p3, (byte*)pDst, count);
             }
             return;
@@ -3027,6 +4492,10 @@ public unsafe ref struct ExecutionSession
         _directPtr = 0;
         _directKind = DirectAbiKind.None;
         _batchSimdPtr = 0;
+#if NET8_0_OR_GREATER
+        _tiering = null;
+        _tierSlot = null;
+#endif
         _lease.Dispose();
     }
 }
@@ -3072,10 +4541,22 @@ public readonly struct CompiledFunction
     public bool UsesDirectAbi => _module.HasDirectAbiFastPath(_funcIndex);
 
     /// <summary>
-    /// Gets a value indicating whether this function has a dedicated native SIMD vectorized batch kernel
-    /// used by <c>InvokeBatch</c>.
+    /// Gets a value indicating whether this function currently has a compiled native SIMD vectorized batch kernel
+    /// used by <c>InvokeBatch</c>. When <see cref="OptimizationOptions.BatchSimd"/> is <see cref="BatchSimdMode.Lazy"/>,
+    /// this becomes <see langword="true"/> on the first <c>InvokeBatch</c> call.
     /// </summary>
     public bool HasSimdBatchKernel => _module.HasBatchSimdFastPath(_funcIndex);
+
+    /// <summary>
+    /// Gets a value indicating whether this function has a compiled native SIMD batch kernel or is eligible
+    /// to lazily compile one on the first <c>InvokeBatch</c> call.
+    /// </summary>
+    public bool CanCompileSimdBatchKernel => _module.CanCompileBatchSimd(_funcIndex);
+
+    /// <summary>
+    /// Gets the current <see cref="OptimizationLevel"/> of this function.
+    /// </summary>
+    public OptimizationLevel CurrentOptimizationLevel => _module.GetCurrentOptimizationLevel(_funcIndex);
 
     internal CompiledFunction(CompiledModule module, int funcIndex, IrFunctionSignature signature)
     {
