@@ -318,8 +318,7 @@ internal static class X64DirectF64Compiler
             }
         }
 
-        // Determine MustHome values and conservative peak register pressure for zero-frame elision.
-        bool anyMustHome = false;
+        // Determine MustHome values and conservative peak register pressure for spill-slot elision.
         for (int v = 0; v < valCount; v++)
         {
             int defIdx = defIndex[v];
@@ -334,7 +333,6 @@ internal static class X64DirectF64Compiler
                     vals[v].MustHome = true;
                     vals[v].StackOff = nextSlotOff;
                     nextSlotOff += 8;
-                    anyMustHome = true;
                 }
             }
         }
@@ -376,10 +374,10 @@ internal static class X64DirectF64Compiler
                 ReleaseTracking(ins.Src2, i, valCount, valTypes, isTrackedLive, lastUseIndex, ref curLiveGprs, ref curLiveXmms);
         }
 
-        bool canElideFrame = !hasLibmCalls && nextSlotOff == 0 && !anyMustHome
-            && maxLiveGprs <= cacheGprs.Length && maxLiveXmms <= cacheXmms.Length;
+        bool needsGprSpillSlots = maxLiveGprs > cacheGprs.Length;
+        bool needsXmmSpillSlots = maxLiveXmms > cacheXmms.Length;
 
-        if (!canElideFrame)
+        if (needsGprSpillSlots || needsXmmSpillSlots)
         {
             for (int v = 0; v < valCount; v++)
             {
@@ -387,8 +385,12 @@ internal static class X64DirectF64Compiler
                 if (!vals[v].MustHome && vals[v].RemainingUses > 0
                     && (defIdx < 0 || instrs[defIdx].Op is not (IrOp.Arg or IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64)))
                 {
-                    vals[v].StackOff = nextSlotOff;
-                    nextSlotOff += 8;
+                    bool isFp = valTypes[v] is IrType.F64 or IrType.F32;
+                    if (isFp ? needsXmmSpillSlots : needsGprSpillSlots)
+                    {
+                        vals[v].StackOff = nextSlotOff;
+                        nextSlotOff += 8;
+                    }
                 }
             }
         }
@@ -483,7 +485,7 @@ internal static class X64DirectF64Compiler
             asm.SubMem64Imm(Tmp0, 0, 1);
         }
         if (frameSize > 0)
-            asm.SubImm64(X64Reg.Rsp, frameSize);
+            asm.SubRsp(frameSize, isWindows);
 
         if (!keepArgsInIncomingXmms)
         {

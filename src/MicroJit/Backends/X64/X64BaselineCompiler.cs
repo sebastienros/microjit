@@ -1800,7 +1800,7 @@ internal static class X64BaselineCompiler
         if (saveRsi) asm.Push(X64Reg.Rsi);
         if (saveRdi) asm.Push(X64Reg.Rdi);
         if (subRsp > 0)
-            asm.SubImm64(X64Reg.Rsp, subRsp);
+            asm.SubRsp(subRsp, isWindows);
 
         if (savedWinXmmMask != 0)
         {

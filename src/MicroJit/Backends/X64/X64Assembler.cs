@@ -570,6 +570,53 @@ internal sealed class X64Assembler
         Emit8(imm);
     }
 
+    /// <summary>
+    /// Subtracts <paramref name="bytes"/> from <see cref="X64Reg.Rsp"/>, emitting inline Windows 4 KB
+    /// stack guard-page probes (<c>__chkstk</c> equivalent) whenever <paramref name="isWindows"/> is true
+    /// and <paramref name="bytes"/> is at least one 4 KB page so large stack frames never skip a guard page.
+    /// Clobbers <paramref name="scratch"/> (default <see cref="X64Reg.R11"/>) and flags only when probing.
+    /// </summary>
+    public void SubRsp(int bytes, bool isWindows, X64Reg scratch = X64Reg.R11)
+    {
+        if (bytes <= 0)
+            return;
+
+        if (!isWindows || bytes < 4096)
+        {
+            SubImm64(X64Reg.Rsp, bytes);
+            return;
+        }
+
+        const int pageSize = 4096;
+        int pages = bytes / pageSize;
+        int rem = bytes % pageSize;
+
+        if (pages <= 3)
+        {
+            for (int p = 0; p < pages; p++)
+            {
+                SubImm64(X64Reg.Rsp, pageSize);
+                TestMem8Imm(X64Reg.Rsp, 0, 0);
+            }
+        }
+        else
+        {
+            MovImm32(scratch, pages);
+            int lblProbe = CreateLabel();
+            BindLabel(lblProbe);
+            SubImm64(X64Reg.Rsp, pageSize);
+            TestMem8Imm(X64Reg.Rsp, 0, 0);
+            SubImm32(scratch, 1);
+            Jcc(X64Cond.NE, lblProbe);
+        }
+
+        if (rem > 0)
+        {
+            SubImm64(X64Reg.Rsp, rem);
+            TestMem8Imm(X64Reg.Rsp, 0, 0);
+        }
+    }
+
     public void SubMem64Imm(X64Reg baseReg, int disp, int imm)
     {
         EmitRex(true, 0, 0, (int)baseReg);

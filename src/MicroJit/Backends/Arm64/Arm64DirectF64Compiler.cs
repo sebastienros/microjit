@@ -1435,9 +1435,9 @@ internal static class Arm64DirectF64Compiler
                         CommitFpDest(ins.Dest, dstC, dfC, slotC);
                         break;
                     }
-                    var cReg = GetGprOrLoad(ins.Src0, Tmp0, false);
                     var tFp = GetFp32OrLoad(ins.Src1, fpTmp0);
                     var fFp = GetFp32OrLoad(ins.Src2, fpTmp1);
+                    var cReg = GetGprOrLoad(ins.Src0, Tmp0, false);
                     var dst = SelectFpDest(ins.Dest, i, out bool df, out int slot);
                     asm.CmpImm(false, cReg, 0);
                     asm.FcselF32(dst, tFp, fFp, Arm64Cond.Ne);
@@ -1455,9 +1455,9 @@ internal static class Arm64DirectF64Compiler
                         CommitFpDest(ins.Dest, dstC, dfC, slotC);
                         break;
                     }
-                    var cReg = GetGprOrLoad(ins.Src0, Tmp0, false);
                     var tFp = GetFpOrLoad(ins.Src1, fpTmp0);
                     var fFp = GetFpOrLoad(ins.Src2, fpTmp1);
+                    var cReg = GetGprOrLoad(ins.Src0, Tmp0, false);
                     var dst = SelectFpDest(ins.Dest, i, out bool df, out int slot);
                     asm.CmpImm(false, cReg, 0);
                     asm.Fcsel(dst, tFp, fFp, Arm64Cond.Ne);

@@ -3386,9 +3386,9 @@ internal static class Arm64BaselineCompiler
                         DefineFpResult(ins.Dest, FpTmp0);
                         break;
                     }
-                    var cReg = GetGprOrLoad(ins.Src0, Tmp0, false);
                     LoadFp32Into(ins.Src1, FpTmp0);
                     LoadFp32Into(ins.Src2, FpTmp1);
+                    var cReg = GetGprOrLoad(ins.Src0, Tmp0, false);
                     asm.CmpImm(false, cReg, 0);
                     asm.FcselF32(FpTmp0, FpTmp0, FpTmp1, Arm64Cond.Ne);
                     DefineFpResult(ins.Dest, FpTmp0);
@@ -3404,9 +3404,9 @@ internal static class Arm64BaselineCompiler
                         DefineFpResult(ins.Dest, FpTmp0);
                         break;
                     }
-                    var cReg = GetGprOrLoad(ins.Src0, Tmp0, false);
                     LoadFpInto(ins.Src1, FpTmp0);
                     LoadFpInto(ins.Src2, FpTmp1);
+                    var cReg = GetGprOrLoad(ins.Src0, Tmp0, false);
                     asm.CmpImm(false, cReg, 0);
                     asm.Fcsel(FpTmp0, FpTmp0, FpTmp1, Arm64Cond.Ne);
                     DefineFpResult(ins.Dest, FpTmp0);

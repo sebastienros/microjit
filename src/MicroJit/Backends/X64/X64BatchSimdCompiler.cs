@@ -189,7 +189,7 @@ internal static class X64BatchSimdCompiler
             asm.Mov32(X64Reg.Rax, X64Reg.R9);
         }
 
-        asm.SubImm64(X64Reg.Rsp, frameSize);
+        asm.SubRsp(frameSize, isWindows);
 
         if (winSaveXmmMask != 0)
         {

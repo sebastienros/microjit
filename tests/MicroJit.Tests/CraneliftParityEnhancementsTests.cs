@@ -1058,5 +1058,221 @@ public sealed class CraneliftParityEnhancementsTests
         }
     }
 
+    // =========================================================================
+    // 4. Cross-Platform Codegen Regressions (Win64 Stack Probing & ARM64 SelectFp)
+    // =========================================================================
+
+    [Fact]
+    public void X64Windows_LargeStackFrames_EmitStackGuardProbes_AndExecuteCorrectly()
+    {
+        static bool ContainsStackProbe(byte[] code, int start, int window)
+        {
+            int end = Math.Min(code.Length, start + window);
+            for (int i = start; i + 3 < end; i++)
+            {
+                // test byte ptr [rsp], 0 => F6 04 24 00
+                if (code[i] == 0xF6 && code[i + 1] == 0x04 && code[i + 2] == 0x24 && code[i + 3] == 0x00)
+                    return true;
+            }
+            return false;
+        }
+
+        static IrModule BuildWideLiveModule(int liveCount)
+        {
+            var mb = new IrModuleBuilder();
+            var fn = mb.DefineFunction("wide", IrType.I32, IrType.I32);
+            var arg = fn.ArgI32(0);
+            var values = new ValI32[liveCount];
+            for (int i = 0; i < liveCount; i++)
+                values[i] = fn.Add(arg, fn.ConstI32(i + 1));
+            var sum = fn.ConstI32(0);
+            for (int i = 0; i < liveCount; i++)
+                sum = fn.Add(sum, values[i]);
+            fn.Return(sum);
+            return mb.Build();
+        }
+
+        // 600 live values -> >4 KB frame (unrolled probe path: 1..3 pages);
+        // 1600 live values -> >12 KB frame (loop probe path: >=4 pages).
+        foreach (int liveCount in new[] { 600, 1600 })
+        {
+            IrModule ir = BuildWideLiveModule(liveCount);
+
+            var winO2 = X64BaselineCompiler.CompileModule(
+                ir,
+                forceWindowsAbi: true,
+                config: new NativeCodegenConfig { Optimization = OptimizationOptions.O2 });
+            Assert.NotNull(winO2.DirectF64Offsets);
+            Assert.True(winO2.DirectF64Offsets![0] >= 0);
+            Assert.True(ContainsStackProbe(winO2.MachineCode, winO2.DirectF64Offsets[0], 64));
+
+            var winO0 = X64BaselineCompiler.CompileModule(
+                ir,
+                forceWindowsAbi: true,
+                config: new NativeCodegenConfig { Optimization = OptimizationOptions.O0 });
+            Assert.True(winO0.FunctionOffsets[0] >= 0);
+            Assert.True(ContainsStackProbe(winO0.MachineCode, winO0.FunctionOffsets[0], 96));
+
+            if (JitCompiler.IsNativeJitSupported)
+            {
+                int expected = checked((int)((long)liveCount * 5 + (long)liveCount * (liveCount + 1) / 2));
+                foreach (var opt in new[] { OptimizationOptions.O0, OptimizationOptions.O2 })
+                {
+                    using var mod = JitCompiler.Compile(ir, new CompilationOptions { Backend = JitBackendKind.NativeJit, Optimization = opt });
+                    Assert.Equal(expected, mod.GetFunction("wide").InvokeI32(5));
+                }
+            }
+        }
+
+        // Low-pressure 12,000-op chain (like MemoryReclamation) should elide Direct ABI spill slots (tiny frame),
+        // while O0 Baseline (which homes every value) must emit Win64 guard-page probes.
+        var chainMb = new IrModuleBuilder();
+        var chainFn = chainMb.DefineFunction("chain", IrType.I32, IrType.I32);
+        var acc = chainFn.ArgI32(0);
+        var one = chainFn.ConstI32(1);
+        for (int i = 0; i < 12_000; i++)
+            acc = chainFn.Add(acc, one);
+        chainFn.Return(acc);
+        IrModule chainIr = chainMb.Build();
+
+        var chainWinO2 = X64BaselineCompiler.CompileModule(
+            chainIr,
+            forceWindowsAbi: true,
+            config: new NativeCodegenConfig { Optimization = OptimizationOptions.O2 });
+        Assert.NotNull(chainWinO2.DirectF64Offsets);
+        Assert.False(ContainsStackProbe(chainWinO2.MachineCode, chainWinO2.DirectF64Offsets![0], 32));
+
+        var chainWinO0 = X64BaselineCompiler.CompileModule(
+            chainIr,
+            forceWindowsAbi: true,
+            config: new NativeCodegenConfig { Optimization = OptimizationOptions.O0 });
+        Assert.True(ContainsStackProbe(chainWinO0.MachineCode, chainWinO0.FunctionOffsets[0], 96));
+
+        if (JitCompiler.IsNativeJitSupported)
+        {
+            foreach (var opt in new[] { OptimizationOptions.O0, OptimizationOptions.O2 })
+            {
+                using var mod = JitCompiler.Compile(chainIr, new CompilationOptions { Backend = JitBackendKind.NativeJit, Optimization = opt });
+                Assert.Equal(12_005, mod.GetFunction("chain").InvokeI32(5));
+            }
+        }
+    }
+
+    [Fact]
+    public void SelectFp_WithSpilledConditionAndNonZeroConstOperands_MatchesInterpreterAcrossLevels()
+    {
+        // Regression test for ARM64 SelectF32/SelectF64 clobbering Tmp0 (X9) when loading non-zero
+        // FP constant operands after loading a stack-homed I32 condition into Tmp0.
+        var mb = new IrModuleBuilder();
+
+        // 1. Direct-ABI F64: real forward branch forces `cond` onto the stack (MustHome) across all opt levels.
+        var directF64 = mb.DefineFunction("direct_f64", IrType.F64, IrType.F64, IrType.F64);
+        {
+            var x = directF64.ArgF64(0);
+            var y = directF64.ArgF64(1);
+            var bonus = directF64.DeclareLocalF64();
+            directF64.StoreLocal(bonus, directF64.ConstF64(0.0));
+            var cond = directF64.Lt(x, y);
+            var skip = directF64.DefineLabel();
+            directF64.BranchIfTrue(directF64.Le(y, directF64.ConstF64(1000.0)), skip);
+            directF64.StoreLocal(bonus, directF64.ConstF64(0.5));
+            directF64.MarkLabel(skip);
+            var sel = directF64.Select(cond, directF64.ConstF64(12.75), directF64.ConstF64(-3.25));
+            directF64.Return(directF64.Add(sel, directF64.LoadLocal(bonus)));
+        }
+
+        // 2. Direct-ABI F32: real forward branch forces `cond` onto the stack (MustHome) across all opt levels.
+        var directF32 = mb.DefineFunction("direct_f32", IrType.F32, IrType.F32, IrType.F32);
+        {
+            var x = directF32.ArgF32(0);
+            var y = directF32.ArgF32(1);
+            var bonus = directF32.DeclareLocalF32();
+            directF32.StoreLocal(bonus, directF32.ConstF32(0f));
+            var cond = directF32.Lt(x, y);
+            var skip = directF32.DefineLabel();
+            directF32.BranchIfTrue(directF32.Le(y, directF32.ConstF32(1000f)), skip);
+            directF32.StoreLocal(bonus, directF32.ConstF32(0.5f));
+            directF32.MarkLabel(skip);
+            var sel = directF32.Select(cond, directF32.ConstF32(6.5f), directF32.ConstF32(-2.25f));
+            directF32.Return(directF32.Add(sel, directF32.LoadLocal(bonus)));
+        }
+
+        // 3. Baseline-ABI F64 (backward loop rejects Direct ABI even at O2/O3) with stack-homed cond & const FP operands.
+        var baseF64 = mb.DefineFunction("base_f64", IrType.F64, IrType.I32, IrType.F64);
+        {
+            var condArg = baseF64.ArgI32(0);
+            var fallback = baseF64.ArgF64(1);
+            var iLoc = baseF64.DeclareLocalI32();
+            var cond = baseF64.Ne(condArg, baseF64.ConstI32(0));
+            baseF64.StoreLocal(iLoc, baseF64.ConstI32(0));
+            var loop = baseF64.DefineLabel();
+            baseF64.MarkLabel(loop);
+            var next = baseF64.Add(baseF64.LoadLocal(iLoc), baseF64.ConstI32(1));
+            baseF64.StoreLocal(iLoc, next);
+            baseF64.BranchIfTrue(baseF64.LtS(next, baseF64.ConstI32(2)), loop);
+            var s1 = baseF64.Select(cond, baseF64.ConstF64(9.5), baseF64.ConstF64(-4.25));
+            var s2 = baseF64.Select(cond, fallback, baseF64.ConstF64(1.75));
+            baseF64.Return(baseF64.Add(s1, s2));
+        }
+
+        // 4. Baseline-ABI F32 (backward loop rejects Direct ABI even at O2/O3) with stack-homed cond & const FP operands.
+        var baseF32 = mb.DefineFunction("base_f32", IrType.F32, IrType.I32, IrType.F32);
+        {
+            var condArg = baseF32.ArgI32(0);
+            var fallback = baseF32.ArgF32(1);
+            var iLoc = baseF32.DeclareLocalI32();
+            var cond = baseF32.Ne(condArg, baseF32.ConstI32(0));
+            baseF32.StoreLocal(iLoc, baseF32.ConstI32(0));
+            var loop = baseF32.DefineLabel();
+            baseF32.MarkLabel(loop);
+            var next = baseF32.Add(baseF32.LoadLocal(iLoc), baseF32.ConstI32(1));
+            baseF32.StoreLocal(iLoc, next);
+            baseF32.BranchIfTrue(baseF32.LtS(next, baseF32.ConstI32(2)), loop);
+            var s1 = baseF32.Select(cond, baseF32.ConstF32(7.25f), baseF32.ConstF32(-5.5f));
+            var s2 = baseF32.Select(cond, fallback, baseF32.ConstF32(2.5f));
+            baseF32.Return(baseF32.Add(s1, s2));
+        }
+
+        IrModule ir = mb.Build();
+
+        using var interpMod = JitCompiler.Compile(ir, backend: JitBackendKind.Interpreter);
+        var iDF64 = interpMod.GetFunction("direct_f64");
+        var iDF32 = interpMod.GetFunction("direct_f32");
+        var iBF64 = interpMod.GetFunction("base_f64");
+        var iBF32 = interpMod.GetFunction("base_f32");
+
+        foreach (var opt in new[] { OptimizationOptions.O0, OptimizationOptions.O1, OptimizationOptions.O2, OptimizationOptions.O3 })
+        {
+            if (!JitCompiler.IsNativeJitSupported)
+                break;
+
+            using var nativeMod = JitCompiler.Compile(ir, new CompilationOptions { Backend = JitBackendKind.NativeJit, Optimization = opt });
+            var nDF64 = nativeMod.GetFunction("direct_f64");
+            var nDF32 = nativeMod.GetFunction("direct_f32");
+            var nBF64 = nativeMod.GetFunction("base_f64");
+            var nBF32 = nativeMod.GetFunction("base_f32");
+
+            foreach (var (x, y) in new[] { (5.0, 2.0), (2.0, 5.0), (3.0, 3.0) })
+            {
+                Assert.Equal(
+                    BitConverter.DoubleToInt64Bits(iDF64.InvokeF64(x, y)),
+                    BitConverter.DoubleToInt64Bits(nDF64.InvokeF64(x, y)));
+                Assert.Equal(
+                    BitConverter.SingleToInt32Bits(iDF32.InvokeF32((float)x, (float)y)),
+                    BitConverter.SingleToInt32Bits(nDF32.InvokeF32((float)x, (float)y)));
+            }
+
+            foreach (int c in new[] { 0, 1, -7 })
+            {
+                Assert.Equal(
+                    BitConverter.DoubleToInt64Bits(iBF64.InvokeF64(c, 3.5)),
+                    BitConverter.DoubleToInt64Bits(nBF64.InvokeF64(c, 3.5)));
+                Assert.Equal(
+                    BitConverter.SingleToInt32Bits(iBF32.InvokeF32(c, 3.5f)),
+                    BitConverter.SingleToInt32Bits(nBF32.InvokeF32(c, 3.5f)));
+            }
+        }
+    }
+
     private sealed class NoOpVisitor : JitExpressionVisitor { }
 }
