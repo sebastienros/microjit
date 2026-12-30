@@ -8,6 +8,8 @@
     <ServerGarbageCollection>true</ServerGarbageCollection>
     <!-- BenchmarkDotNet generates code referencing benchmark methods/types -->
     <PublishAot>false</PublishAot>
+    <!-- Allow the PR benchmark workflow to compare against base commits that predate OptimizationOptions -->
+    <DefineConstants Condition="!Exists('..\..\src\MicroJit\Runtime\OptimizationOptions.cs')">$(DefineConstants);MICROJIT_LEGACY_BASE</DefineConstants>
   </PropertyGroup>
 
   <ItemGroup>

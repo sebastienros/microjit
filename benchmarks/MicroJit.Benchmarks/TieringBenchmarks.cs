@@ -10,8 +10,9 @@ namespace MicroJit.Benchmarks;
 [BenchmarkCategory("tiering", "compile", "runtime")]
 public class TieringAndStartupBenchmarks
 {
-    private CompilationOptions _o0Opts;
     private CompilationOptions _o1Opts;
+#if !MICROJIT_LEGACY_BASE
+    private CompilationOptions _o0Opts;
     private CompilationOptions _o2Opts;
     private CompilationOptions _o3Opts;
     private CompilationOptions _tieredDefaultOpts;
@@ -22,12 +23,14 @@ public class TieringAndStartupBenchmarks
     private double[] _batchY = null!;
     private double[] _batchZ = null!;
     private double[] _batchOut = null!;
+#endif
 
     [GlobalSetup]
     public void Setup()
     {
+        _o1Opts = BenchmarkCompat.CreateOptions(JitBackendKind.NativeJit, OptimizationLevel.O1);
+#if !MICROJIT_LEGACY_BASE
         _o0Opts = new CompilationOptions { Backend = JitBackendKind.NativeJit, Optimization = OptimizationOptions.O0 };
-        _o1Opts = new CompilationOptions { Backend = JitBackendKind.NativeJit, Optimization = OptimizationOptions.O1 };
         _o2Opts = new CompilationOptions { Backend = JitBackendKind.NativeJit, Optimization = OptimizationOptions.O2 };
         _o3Opts = new CompilationOptions { Backend = JitBackendKind.NativeJit, Optimization = OptimizationOptions.O3 };
 
@@ -59,8 +62,10 @@ public class TieringAndStartupBenchmarks
 
         (_batchX, _batchY, _batchZ) = BenchmarkWorkloads.BatchInputs4096;
         _batchOut = new double[_batchX.Length];
+#endif
     }
 
+#if !MICROJIT_LEGACY_BASE
     [Benchmark]
     [BenchmarkCategory("pr")]
     public int Startup_TwentyFuncs_O0()
@@ -68,6 +73,7 @@ public class TieringAndStartupBenchmarks
         using var mod = JitCompiler.Compile(BenchmarkWorkloads.TwentyFunctions, _o0Opts);
         return mod.MachineCodeBytes;
     }
+#endif
 
     [Benchmark]
     [BenchmarkCategory("pr")]
@@ -77,6 +83,7 @@ public class TieringAndStartupBenchmarks
         return mod.MachineCodeBytes;
     }
 
+#if !MICROJIT_LEGACY_BASE
     [Benchmark]
     [BenchmarkCategory("pr")]
     public int Startup_TwentyFuncs_O2()
@@ -129,4 +136,5 @@ public class TieringAndStartupBenchmarks
             acc ^= sess.InvokeI64(200, 13, 7);
         return acc;
     }
+#endif
 }

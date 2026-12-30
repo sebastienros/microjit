@@ -22,8 +22,11 @@ using System.Text.Json;
 string? baseDir = null;
 string? headDir = null;
 string? markdownOut = null;
+string? baseRef = null;
+string? headRef = null;
 string? baseSha = null;
 string? headSha = null;
+string? baseSkipReason = null;
 string modeLabel = "PR";
 double timeRegressionPct = 15.0;
 double timeWarnPct = 7.0;
@@ -44,8 +47,11 @@ for (int i = 0; i < args.Length; i++)
         case "--base" when i + 1 < args.Length: baseDir = args[++i]; break;
         case "--head" when i + 1 < args.Length: headDir = args[++i]; break;
         case "--markdown-out" when i + 1 < args.Length: markdownOut = args[++i]; break;
+        case "--base-ref" when i + 1 < args.Length: baseRef = args[++i]; break;
+        case "--head-ref" when i + 1 < args.Length: headRef = args[++i]; break;
         case "--base-sha" when i + 1 < args.Length: baseSha = args[++i]; break;
         case "--head-sha" when i + 1 < args.Length: headSha = args[++i]; break;
+        case "--base-skip-reason" when i + 1 < args.Length: baseSkipReason = args[++i]; break;
         case "--mode" when i + 1 < args.Length: modeLabel = args[++i]; break;
         case "--time-threshold" when i + 1 < args.Length: timeRegressionPct = double.Parse(args[++i], CultureInfo.InvariantCulture); break;
         case "--warn-threshold" when i + 1 < args.Length: timeWarnPct = double.Parse(args[++i], CultureInfo.InvariantCulture); break;
@@ -96,7 +102,8 @@ foreach (var kv in headBenchmarks.OrderBy(k => k.Key, StringComparer.Ordinal))
     double timeDeltaPct = (timeRatio - 1.0) * 100.0;
     double absDeltaNs = Math.Abs(headNs - baseNs);
     double? pValue = ComputeMannWhitneyPValue(@base.SamplesNs, head.SamplesNs);
-    bool rangesDisjoint = head.Q1Ns > @base.Q3Ns || @base.Q1Ns > head.Q3Ns;
+    bool hasIqrSamples = @base.SamplesNs.Length >= 3 && head.SamplesNs.Length >= 3;
+    bool rangesDisjoint = hasIqrSamples && (head.Q1Ns > @base.Q3Ns || @base.Q1Ns > head.Q3Ns);
 
     // Timing classification
     string timeStatus = "➖";
@@ -242,6 +249,16 @@ void CheckSizeMetric(string workload, string level, string arch, int baseBytes, 
 
 int regressionCount = findings.Count(f => f.Severity == Severity.Regression);
 int warningCount = findings.Count(f => f.Severity == Severity.Warning);
+var matchedRows = rows.Where(r => r.Base is not null).ToList();
+int newRowCount = rows.Count - matchedRows.Count;
+int matchedSizeCount = sizeRows.Count(s => s.Base is not null);
+
+string baseDisplay = FormatBranchDisplay(baseRef, baseSha, "base");
+string headDisplay = FormatBranchDisplay(headRef, headSha, "head");
+string baseName = FormatBranchName(baseRef, "base");
+string headName = FormatBranchName(headRef, "head");
+string baseCol = FormatBranchColumn(baseRef, "Base");
+string headCol = FormatBranchColumn(headRef, "Head");
 
 // Render Markdown report
 var md = new StringBuilder(8192);
@@ -249,21 +266,29 @@ md.AppendLine("<!-- microjit-benchmark-report -->");
 md.AppendLine($"## MicroJit BenchmarkDotNet Report ({modeLabel})");
 md.AppendLine();
 
+if (!string.IsNullOrWhiteSpace(baseRef) || !string.IsNullOrWhiteSpace(baseSha))
+{
+    md.AppendLine($"> **Branches**: {baseDisplay} → {headDisplay}");
+}
+else if (!string.IsNullOrWhiteSpace(headRef) || !string.IsNullOrWhiteSpace(headSha))
+{
+    md.AppendLine($"> **Branch**: {headDisplay}");
+}
 if (headEnv is not null)
 {
     md.AppendLine($"> **Host**: `{headEnv.Processor}` · `{headEnv.Os}` (`{headEnv.Arch}`) · `{headEnv.Runtime}`");
-}
-if (!string.IsNullOrWhiteSpace(baseSha) || !string.IsNullOrWhiteSpace(headSha))
-{
-    string bShort = string.IsNullOrWhiteSpace(baseSha) ? "n/a" : baseSha[..Math.Min(8, baseSha.Length)];
-    string hShort = string.IsNullOrWhiteSpace(headSha) ? "n/a" : headSha[..Math.Min(8, headSha.Length)];
-    md.AppendLine($"> **Comparison**: `{bShort}` (base) → `{hShort}` (PR head)");
 }
 md.AppendLine();
 
 if (!hasBaseline)
 {
-    md.AppendLine("> ℹ️ **Baseline unavailable** (first benchmark run or incompatible base API) — showing head measurements only.");
+    string reasonNote = string.IsNullOrWhiteSpace(baseSkipReason)
+        ? "first benchmark run or incompatible base API"
+        : baseSkipReason;
+    string targetDesc = !string.IsNullOrWhiteSpace(baseRef) || !string.IsNullOrWhiteSpace(baseSha)
+        ? $" for {baseDisplay}"
+        : "";
+    md.AppendLine($"> ℹ️ **Baseline skipped{targetDesc}** ({reasonNote}) — showing {headDisplay} measurements only.");
     md.AppendLine();
 }
 else
@@ -274,7 +299,8 @@ else
             ? $"⚠️ **No hard regressions** ({warningCount} timing warning(s))"
             : "✅ **No regressions detected**";
 
-    md.AppendLine($"{overallBadge} · {rows.Count} benchmarks · {sizeRows.Count} deterministic code-size entries · 🟢 {improvements.Count} improvement(s)");
+    string newPart = newRowCount > 0 ? $" · {newRowCount} new" : "";
+    md.AppendLine($"{overallBadge} · **{matchedRows.Count} compared** ({baseName} vs {headName}){newPart} · {matchedSizeCount}/{sizeRows.Count} deterministic code-size entries compared · 🟢 {improvements.Count} improvement(s)");
     md.AppendLine();
     md.AppendLine($"<sub>Thresholds: Timing 🔴 ≥ +{timeRegressionPct:F0}% (p ≤ {maxRegressionPValue:0.##}, Δ ≥ {minTimeDeltaNs:0.#} ns) · ⚠️ ≥ +{timeWarnPct:F0}% (p ≤ {maxWarnPValue:0.##}) · Alloc 🔴 ≥ +{allocRegressionPct:F0}% (or 0 → non-zero) · Code Size 🔴 ≥ +{sizeRegressionPct:F0}% (≥ {minSizeDeltaBytes} B)</sub>");
     md.AppendLine();
@@ -284,7 +310,7 @@ if (regressionCount > 0)
 {
     md.AppendLine("### 🔴 Regressions");
     md.AppendLine();
-    md.AppendLine("| Metric | Benchmark | Base | Head | Delta | Evidence |");
+    md.AppendLine($"| Metric | Benchmark | {baseCol} | {headCol} | Delta | Evidence |");
     md.AppendLine("|---|---|---:|---:|---:|---|");
     foreach (var f in findings.Where(x => x.Severity == Severity.Regression))
         md.AppendLine($"| {f.Category} | `{f.Name}` | {f.BaseVal} | {f.HeadVal} | **{f.Delta}** | {f.Evidence} |");
@@ -295,7 +321,7 @@ if (warningCount > 0)
 {
     md.AppendLine("### ⚠️ Warnings");
     md.AppendLine();
-    md.AppendLine("| Metric | Benchmark | Base | Head | Delta | Evidence |");
+    md.AppendLine($"| Metric | Benchmark | {baseCol} | {headCol} | Delta | Evidence |");
     md.AppendLine("|---|---|---:|---:|---:|---|");
     foreach (var f in findings.Where(x => x.Severity == Severity.Warning))
         md.AppendLine($"| {f.Category} | `{f.Name}` | {f.BaseVal} | {f.HeadVal} | {f.Delta} | {f.Evidence} |");
@@ -306,7 +332,7 @@ if (improvements.Count > 0)
 {
     md.AppendLine("### 🟢 Improvements");
     md.AppendLine();
-    md.AppendLine("| Metric | Benchmark | Base | Head | Delta |");
+    md.AppendLine($"| Metric | Benchmark | {baseCol} | {headCol} | Delta |");
     md.AppendLine("|---|---|---:|---:|---:|");
     foreach (var imp in improvements.Take(25))
         md.AppendLine($"| {imp.Category} | `{imp.Name}` | {imp.BaseVal} | {imp.HeadVal} | **{imp.Delta}** |");
@@ -315,27 +341,62 @@ if (improvements.Count > 0)
     md.AppendLine();
 }
 
+if (hasBaseline && matchedRows.Count > 0)
+{
+    if (matchedRows.Count <= 25)
+    {
+        md.AppendLine($"### Branch Comparison ({baseName} vs {headName})");
+        md.AppendLine();
+        AppendComparisonTable(md, matchedRows, baseCol, headCol);
+        md.AppendLine();
+    }
+    else
+    {
+        md.AppendLine($"### Branch Comparison Summary ({baseName} vs {headName})");
+        md.AppendLine();
+        md.AppendLine("| Suite | Compared | Geomean Time Δ | Regressions | Improvements |");
+        md.AppendLine("|---|---:|---:|---:|---:|");
+        foreach (var group in matchedRows.GroupBy(r => FormatSuiteName(r.Head.Suite)).OrderBy(g => g.Key, StringComparer.Ordinal))
+        {
+            double logSum = 0.0;
+            int valid = 0;
+            int gReg = 0;
+            int gImp = 0;
+            foreach (var r in group)
+            {
+                double bNs = r.Base!.MedianNs > 0 ? r.Base.MedianNs : r.Base.MeanNs;
+                double hNs = r.Head.MedianNs > 0 ? r.Head.MedianNs : r.Head.MeanNs;
+                if (bNs > 0 && hNs > 0)
+                {
+                    logSum += Math.Log(hNs / bNs);
+                    valid++;
+                }
+                if (r.Status == "🔴") gReg++;
+                else if (r.Status == "🟢") gImp++;
+            }
+            double geomeanRatio = valid > 0 ? Math.Exp(logSum / valid) : 1.0;
+            double geomeanPct = (geomeanRatio - 1.0) * 100.0;
+            md.AppendLine($"| {group.Key} | {group.Count()} | {FormatSignedPct(geomeanPct)} ({geomeanRatio:F2}×) | {gReg} | {gImp} |");
+        }
+        md.AppendLine();
+    }
+}
+
 md.AppendLine("<details>");
-md.AppendLine($"<summary><strong>Full BenchmarkDotNet Results ({rows.Count} cases)</strong></summary>");
+string fullTitle = hasBaseline
+    ? newRowCount > 0
+        ? $"All BenchmarkDotNet Results ({rows.Count} cases: {matchedRows.Count} compared, {newRowCount} new)"
+        : $"Full BenchmarkDotNet Results ({rows.Count} cases: {baseRef ?? "base"} vs {headRef ?? "head"})"
+    : $"Full BenchmarkDotNet Results ({rows.Count} cases)";
+md.AppendLine($"<summary><strong>{fullTitle}</strong></summary>");
 md.AppendLine();
 if (hasBaseline)
 {
-    md.AppendLine("| Status | Benchmark | Base Median | Head Median | Δ Time | p-value | Base Alloc | Head Alloc |");
-    md.AppendLine("|:---:|---|---:|---:|---:|---:|---:|---:|");
-    foreach (var r in rows)
-    {
-        string bMed = r.Base is not null ? FormatDuration(r.Base.MedianNs) : "—";
-        string hMed = FormatDuration(r.Head.MedianNs);
-        string dTime = r.TimeDeltaPct.HasValue ? FormatSignedPct(r.TimeDeltaPct.Value) : "new";
-        string pStr = r.PValue.HasValue ? r.PValue.Value.ToString("0.000", CultureInfo.InvariantCulture) : "—";
-        string bAlloc = r.Base?.AllocatedBytes is long ba ? FormatBytes(ba) : "—";
-        string hAlloc = r.Head.AllocatedBytes is long ha ? FormatBytes(ha) : "—";
-        md.AppendLine($"| {r.Status} | `{r.Name}` | {bMed} | {hMed} | {dTime} | {pStr} | {bAlloc} | {hAlloc} |");
-    }
+    AppendComparisonTable(md, rows, baseCol, headCol);
 }
 else
 {
-    md.AppendLine("| Benchmark | Median | Mean | StdDev | Allocated |");
+    md.AppendLine($"| Benchmark | {headCol} Median | Mean | StdDev | Allocated |");
     md.AppendLine("|---|---:|---:|---:|---:|");
     foreach (var r in rows)
     {
@@ -354,10 +415,15 @@ if (sizeRows.Count > 0)
 
     md.AppendLine("<details>");
     string sizeSummary = baseCodeSizes.Count > 0
-        ? $"Deterministic Code Size Matrix ({sizeRows.Count} workload×preset entries, {changedSizes.Count} changed)"
+        ? $"Deterministic Code Size Matrix ({matchedSizeCount}/{sizeRows.Count} compared: {baseRef ?? "base"} → {headRef ?? "head"}, {changedSizes.Count} changed)"
         : $"Deterministic Code Size Matrix ({sizeRows.Count} workload×preset entries)";
     md.AppendLine($"<summary><strong>{sizeSummary}</strong></summary>");
     md.AppendLine();
+    if (baseCodeSizes.Count > 0)
+    {
+        md.AppendLine($"<sub>Cells show <code>base → head (Δ)</code> whenever emitted bytes differ between {baseName} and {headName}.</sub>");
+        md.AppendLine();
+    }
     md.AppendLine("| Workload | Level | x64 (B) | ARM64 (B) | Wasm (B) | IR Ops |");
     md.AppendLine("|---|---|---:|---:|---:|---:|");
     foreach (var s in sizeRows)
@@ -377,7 +443,7 @@ if (!string.IsNullOrWhiteSpace(markdownOut))
     File.WriteAllText(markdownOut, reportText);
 }
 
-Console.WriteLine($"Compared {rows.Count} benchmarks and {sizeRows.Count} code-size entries: {regressionCount} regression(s), {warningCount} warning(s), {improvements.Count} improvement(s).");
+Console.WriteLine($"Compared {matchedRows.Count}/{rows.Count} benchmarks and {matchedSizeCount}/{sizeRows.Count} code-size entries: {regressionCount} regression(s), {warningCount} warning(s), {improvements.Count} improvement(s).");
 foreach (var f in findings)
     Console.WriteLine($"  [{f.Severity}] [{f.Category}] {f.Name}: {f.BaseVal} -> {f.HeadVal} ({f.Delta}, {f.Evidence})");
 
@@ -459,7 +525,7 @@ static (HostInfo? Env, Dictionary<string, BdnRecord> Records) LoadBdnResults(str
                 }
             }
 
-            map[key] = new BdnRecord(key, display, median, mean, stdDev, q1, q3, allocated, samples.ToArray());
+            map[key] = new BdnRecord(key, type, display, median, mean, stdDev, q1, q3, allocated, samples.ToArray());
         }
     }
 
@@ -578,6 +644,64 @@ static string FormatBytes(long bytes)
     };
 }
 
+static void AppendComparisonTable(StringBuilder md, IEnumerable<ComparisonRow> tableRows, string baseCol, string headCol)
+{
+    md.AppendLine($"| Status | Benchmark | {baseCol} Median | {headCol} Median | Δ Time | p-value | {baseCol} Alloc | {headCol} Alloc |");
+    md.AppendLine("|:---:|---|---:|---:|---:|---:|---:|---:|");
+    foreach (var r in tableRows)
+    {
+        string bMed = r.Base is not null ? FormatDuration(r.Base.MedianNs) : "—";
+        string hMed = FormatDuration(r.Head.MedianNs);
+        string dTime = r.TimeDeltaPct.HasValue ? FormatSignedPct(r.TimeDeltaPct.Value) : "new";
+        string pStr = r.PValue.HasValue ? r.PValue.Value.ToString("0.000", CultureInfo.InvariantCulture) : "—";
+        string bAlloc = r.Base?.AllocatedBytes is long ba ? FormatBytes(ba) : "—";
+        string hAlloc = r.Head.AllocatedBytes is long ha ? FormatBytes(ha) : "—";
+        md.AppendLine($"| {r.Status} | `{r.Name}` | {bMed} | {hMed} | {dTime} | {pStr} | {bAlloc} | {hAlloc} |");
+    }
+}
+
+static string FormatBranchDisplay(string? branchRef, string? sha, string fallbackLabel)
+{
+    string? cleanRef = string.IsNullOrWhiteSpace(branchRef) ? null : branchRef.Trim().Replace("`", "");
+    string? shortSha = string.IsNullOrWhiteSpace(sha) ? null : sha.Trim()[..Math.Min(8, sha.Trim().Length)];
+    return (cleanRef, shortSha) switch
+    {
+        (not null, not null) => $"`{cleanRef}` (`{shortSha}`)",
+        (not null, null) => $"`{cleanRef}`",
+        (null, not null) => $"`{shortSha}` ({fallbackLabel})",
+        _ => fallbackLabel,
+    };
+}
+
+static string FormatBranchName(string? branchRef, string fallbackLabel)
+{
+    if (string.IsNullOrWhiteSpace(branchRef))
+        return fallbackLabel;
+    return $"`{branchRef.Trim().Replace("`", "")}`";
+}
+
+static string FormatBranchColumn(string? branchRef, string fallbackLabel)
+{
+    if (string.IsNullOrWhiteSpace(branchRef))
+        return fallbackLabel;
+    string clean = branchRef.Trim().Replace("`", "").Replace("|", "/");
+    const int MaxLen = 22;
+    if (clean.Length > MaxLen)
+        clean = clean[..(MaxLen - 1)] + "…";
+    return $"`{clean}`";
+}
+
+static string FormatSuiteName(string suiteType) => suiteType switch
+{
+    "CompileNativeBenchmarks" => "Native Compile",
+    "CompileWasmAndIrBenchmarks" => "Wasm & IR Compile",
+    "RuntimeScalarAndLoopBenchmarks" => "Runtime Scalar & Loop",
+    "RuntimeBufferAndSimdBenchmarks" => "Runtime Buffer & SIMD",
+    "InterpreterBenchmarks" => "Runtime Interpreter",
+    "TieringAndStartupBenchmarks" => "Startup & Tiering",
+    _ => string.IsNullOrWhiteSpace(suiteType) ? "Other" : suiteType,
+};
+
 static string FormatSignedPct(double pct)
     => string.Create(CultureInfo.InvariantCulture, $"{(pct >= 0 ? "+" : "")}{pct:F1}%");
 
@@ -587,7 +711,7 @@ static string FormatSizeCell(int? baseVal, int headVal)
         return string.Create(CultureInfo.InvariantCulture, $"{headVal:N0}");
     int d = headVal - baseVal.Value;
     string sign = d > 0 ? "+" : "";
-    return string.Create(CultureInfo.InvariantCulture, $"{headVal:N0} ({sign}{d})");
+    return string.Create(CultureInfo.InvariantCulture, $"{baseVal.Value:N0} → {headVal:N0} ({sign}{d})");
 }
 
 static string? GetString(JsonElement el, string prop)
@@ -602,7 +726,7 @@ static int GetInt(JsonElement el, string prop)
 enum Severity { Warning, Regression }
 
 sealed record HostInfo(string Processor, string Os, string Arch, string Runtime);
-sealed record BdnRecord(string Key, string DisplayName, double MedianNs, double MeanNs, double StdDevNs, double Q1Ns, double Q3Ns, long? AllocatedBytes, double[] SamplesNs);
+sealed record BdnRecord(string Key, string Suite, string DisplayName, double MedianNs, double MeanNs, double StdDevNs, double Q1Ns, double Q3Ns, long? AllocatedBytes, double[] SamplesNs);
 sealed record CodeSizeRow(string Workload, string Level, int X64Bytes, int Arm64Bytes, int WasmBytes, int NativeHostBytes, int OptimizedIrInstructions);
 sealed record Finding(Severity Severity, string Category, string Name, string BaseVal, string HeadVal, string Delta, string Evidence);
 sealed record Improvement(string Category, string Name, string BaseVal, string HeadVal, string Delta);

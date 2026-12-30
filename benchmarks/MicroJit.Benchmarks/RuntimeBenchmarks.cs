@@ -35,16 +35,8 @@ public class RuntimeScalarAndLoopBenchmarks
     [GlobalSetup]
     public void Setup()
     {
-        var opts = new CompilationOptions
-        {
-            Backend = JitBackendKind.NativeJit,
-            Optimization = OptimizationOptions.FromLevel(Level),
-        };
-        var interpOpts = new CompilationOptions
-        {
-            Backend = JitBackendKind.Interpreter,
-            Optimization = OptimizationOptions.O0,
-        };
+        var opts = BenchmarkCompat.CreateOptions(JitBackendKind.NativeJit, Level);
+        var interpOpts = BenchmarkCompat.CreateOptions(JitBackendKind.Interpreter, OptimizationLevel.O0);
 
         _pricingMod = JitCompiler.Compile(BenchmarkWorkloads.PricingExpr, opts);
         _transcendentalMod = JitCompiler.Compile(BenchmarkWorkloads.TranscendentalExpr, opts);
@@ -170,16 +162,8 @@ public class RuntimeBufferAndSimdBenchmarks
     [GlobalSetup]
     public void Setup()
     {
-        var opts = new CompilationOptions
-        {
-            Backend = JitBackendKind.NativeJit,
-            Optimization = OptimizationOptions.FromLevel(Level),
-        };
-        var interpOpts = new CompilationOptions
-        {
-            Backend = JitBackendKind.Interpreter,
-            Optimization = OptimizationOptions.O0,
-        };
+        var opts = BenchmarkCompat.CreateOptions(JitBackendKind.NativeJit, Level);
+        var interpOpts = BenchmarkCompat.CreateOptions(JitBackendKind.Interpreter, OptimizationLevel.O0);
 
         _checksumBuf = BenchmarkWorkloads.ChecksumBuffer4KB;
         _logCorpus = BenchmarkWorkloads.LogCorpus50KB;
@@ -293,16 +277,8 @@ public class InterpreterBenchmarks
     [GlobalSetup]
     public void Setup()
     {
-        var opts = new CompilationOptions
-        {
-            Backend = JitBackendKind.Interpreter,
-            Optimization = OptimizationOptions.FromLevel(Level),
-        };
-        var refOpts = new CompilationOptions
-        {
-            Backend = JitBackendKind.Interpreter,
-            Optimization = OptimizationOptions.O0,
-        };
+        var opts = BenchmarkCompat.CreateOptions(JitBackendKind.Interpreter, Level);
+        var refOpts = BenchmarkCompat.CreateOptions(JitBackendKind.Interpreter, OptimizationLevel.O0);
 
         _loopMod = JitCompiler.Compile(BenchmarkWorkloads.CountedLoop, opts);
         _callGraphMod = JitCompiler.Compile(BenchmarkWorkloads.CallGraph, opts);

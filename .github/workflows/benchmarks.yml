@@ -84,12 +84,16 @@ jobs:
         global-json-file: global.json
         check-latest: false
 
-    - name: Resolve base & head commits
+    - name: Resolve base & head branches
       id: refs
       shell: bash
       env:
         EVENT_NAME: ${{ github.event_name }}
+        PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
         PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        GITHUB_REF_NAME_VAL: ${{ github.ref_name }}
         INPUT_MODE: ${{ inputs.mode }}
         INPUT_FILTER: ${{ inputs.filter }}
         INPUT_BASE_REF: ${{ inputs.base_ref }}
@@ -97,7 +101,7 @@ jobs:
         INPUT_FAIL_ON_REG: ${{ inputs.fail_on_regression }}
       run: |
         set -euo pipefail
-        HEAD_SHA="$(git rev-parse HEAD)"
+        CHECKED_OUT_SHA="$(git rev-parse HEAD)"
 
         if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
           MODE="${INPUT_MODE:-pr}"
@@ -111,41 +115,59 @@ jobs:
           FAIL_ON_REG="true"
         fi
 
+        BASE_REF=""
         BASE_SHA=""
+        HEAD_REF="${GITHUB_REF_NAME_VAL:-HEAD}"
+        HEAD_SHA="$CHECKED_OUT_SHA"
+        BASE_SKIP_REASON=""
+
         if [[ "$EVENT_NAME" == "pull_request" ]]; then
+          BASE_REF="$PR_BASE_REF"
           BASE_SHA="$PR_BASE_SHA"
+          HEAD_REF="$PR_HEAD_REF"
+          HEAD_SHA="${PR_HEAD_SHA:-$CHECKED_OUT_SHA}"
         elif [[ -n "${INPUT_BASE_REF:-}" ]]; then
+          BASE_REF="$INPUT_BASE_REF"
           if git rev-parse --verify "origin/${INPUT_BASE_REF}" >/dev/null 2>&1; then
             BASE_SHA="$(git rev-parse "origin/${INPUT_BASE_REF}")"
           elif git rev-parse --verify "${INPUT_BASE_REF}" >/dev/null 2>&1; then
             BASE_SHA="$(git rev-parse "${INPUT_BASE_REF}")"
+          else
+            BASE_SKIP_REASON="base ref '${INPUT_BASE_REF}' was not found"
           fi
+        else
+          BASE_SKIP_REASON="head-only run requested (empty base_ref)"
         fi
 
         if [[ -n "$BASE_SHA" && "$BASE_SHA" == "$HEAD_SHA" ]]; then
+          BASE_SKIP_REASON="base and head point to the same commit"
           BASE_SHA=""
         fi
 
         {
+          echo "head_ref=$HEAD_REF"
           echo "head_sha=$HEAD_SHA"
+          echo "base_ref=$BASE_REF"
           echo "base_sha=$BASE_SHA"
+          echo "base_skip_reason=$BASE_SKIP_REASON"
           echo "mode=$MODE"
           echo "filter=$FILTER"
           echo "time_threshold=$TIME_THRESHOLD"
           echo "fail_on_regression=$FAIL_ON_REG"
         } >> "$GITHUB_OUTPUT"
 
-    - name: Build PR head benchmarks
+    - name: Build head benchmarks (${{ steps.refs.outputs.head_ref || 'head' }})
       shell: bash
       run: |
         set -euo pipefail
         dotnet build -c Release benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj
 
-    - name: Prepare & build base worktree (if compatible)
+    - name: Prepare & build base worktree (${{ steps.refs.outputs.base_ref || 'base' }})
       id: base_prep
       if: steps.refs.outputs.base_sha != ''
       shell: bash
       env:
+        BASE_REF: ${{ steps.refs.outputs.base_ref }}
         BASE_SHA: ${{ steps.refs.outputs.base_sha }}
       run: |
         set -euo pipefail
@@ -154,7 +176,7 @@ jobs:
         git worktree add --detach "$BASE_DIR" "$BASE_SHA"
         echo "dir=$BASE_DIR" >> "$GITHUB_OUTPUT"
 
-        # Overlay head's benchmark harness onto base so both commits run identical benchmarks,
+        # Overlay head's benchmark harness onto base so both branches run identical benchmarks,
         # falling back gracefully if base's MicroJit API predates newly added benchmarked APIs.
         HAS_BASE_HARNESS=false
         if [[ -f "$BASE_DIR/benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj" ]]; then
@@ -174,7 +196,7 @@ jobs:
           exit 0
         fi
 
-        echo "::warning::Head benchmark harness did not compile against base commit (likely new public API); trying base's own benchmark harness if present."
+        echo "::warning::Head benchmark harness did not compile against base branch '$BASE_REF' ($BASE_SHA); trying base's own benchmark harness if present."
         if [[ "$HAS_BASE_HARNESS" == "true" ]]; then
           git -C "$BASE_DIR" checkout -- benchmarks/MicroJit.Benchmarks Directory.Packages.props
           rm -rf "$BASE_DIR/benchmarks/MicroJit.Benchmarks/bin" "$BASE_DIR/benchmarks/MicroJit.Benchmarks/obj"
@@ -184,10 +206,11 @@ jobs:
           fi
         fi
 
-        echo "::notice::No compatible base benchmark baseline for $BASE_SHA; running head-only report."
+        echo "::notice::No compatible benchmark baseline could be built for '$BASE_REF' ($BASE_SHA); running head-only report."
         echo "ready=false" >> "$GITHUB_OUTPUT"
+        echo "skip_reason=benchmark harness failed to compile against base branch API" >> "$GITHUB_OUTPUT"
 
-    - name: Run benchmarks on base commit
+    - name: Run benchmarks on base branch (${{ steps.refs.outputs.base_ref || 'base' }})
       if: steps.base_prep.outputs.ready == 'true'
       shell: bash
       env:
@@ -202,7 +225,7 @@ jobs:
         fi
         dotnet run -c Release --no-build --project "$BASE_DIR/benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj" -- "${ARGS[@]}"
 
-    - name: Run benchmarks on PR head
+    - name: Run benchmarks on head branch (${{ steps.refs.outputs.head_ref || 'head' }})
       shell: bash
       env:
         BENCH_MODE: ${{ steps.refs.outputs.mode }}
@@ -215,13 +238,17 @@ jobs:
         fi
         dotnet run -c Release --no-build --project benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj -- "${ARGS[@]}"
 
-    - name: Compare base vs. head & generate Markdown report
+    - name: Compare ${{ steps.refs.outputs.base_ref || 'base' }} vs. ${{ steps.refs.outputs.head_ref || 'head' }}
       id: compare
       shell: bash
       env:
+        HEAD_REF: ${{ steps.refs.outputs.head_ref }}
         HEAD_SHA: ${{ steps.refs.outputs.head_sha }}
+        BASE_REF: ${{ steps.refs.outputs.base_ref }}
         BASE_SHA: ${{ steps.refs.outputs.base_sha }}
         BASE_READY: ${{ steps.base_prep.outputs.ready }}
+        REF_SKIP_REASON: ${{ steps.refs.outputs.base_skip_reason }}
+        PREP_SKIP_REASON: ${{ steps.base_prep.outputs.skip_reason }}
         BENCH_MODE: ${{ steps.refs.outputs.mode }}
         TIME_THRESHOLD: ${{ steps.refs.outputs.time_threshold }}
         FAIL_ON_REG: ${{ steps.refs.outputs.fail_on_regression }}
@@ -229,6 +256,7 @@ jobs:
         set -euo pipefail
         CMP_ARGS=(
           "--head" "$GITHUB_WORKSPACE/artifacts/bench-head"
+          "--head-ref" "$HEAD_REF"
           "--head-sha" "$HEAD_SHA"
           "--mode" "$BENCH_MODE"
           "--time-threshold" "$TIME_THRESHOLD"
@@ -237,8 +265,17 @@ jobs:
           "--size-threshold" "5"
           "--markdown-out" "$GITHUB_WORKSPACE/artifacts/benchmark-report.md"
         )
+        if [[ -n "$BASE_REF" ]]; then
+          CMP_ARGS+=("--base-ref" "$BASE_REF")
+        fi
+        if [[ -n "$BASE_SHA" ]]; then
+          CMP_ARGS+=("--base-sha" "$BASE_SHA")
+        fi
         if [[ "$BASE_READY" == "true" ]]; then
-          CMP_ARGS+=("--base" "$GITHUB_WORKSPACE/artifacts/bench-base" "--base-sha" "$BASE_SHA")
+          CMP_ARGS+=("--base" "$GITHUB_WORKSPACE/artifacts/bench-base")
+        else
+          SKIP_REASON="${PREP_SKIP_REASON:-${REF_SKIP_REASON:-baseline was not executed}}"
+          CMP_ARGS+=("--base-skip-reason" "$SKIP_REASON")
         fi
         if [[ "$FAIL_ON_REG" == "true" ]]; then
           CMP_ARGS+=("--fail-on-regression")

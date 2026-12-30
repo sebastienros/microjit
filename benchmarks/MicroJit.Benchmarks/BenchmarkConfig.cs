@@ -24,6 +24,12 @@ internal static class BenchmarkPresets
     public static bool IsSmokeMode =>
         string.Equals(Environment.GetEnvironmentVariable(ModeEnvVar), "smoke", StringComparison.OrdinalIgnoreCase);
 
+#if MICROJIT_LEGACY_BASE
+    public static IEnumerable<OptimizationLevel> AllLevels => [OptimizationLevel.O1];
+    public static IEnumerable<OptimizationLevel> SpeedLevels => [OptimizationLevel.O1];
+    public static IEnumerable<OptimizationLevel> WasmLevels => [OptimizationLevel.O1];
+    public static IEnumerable<OptimizationLevel> InterpLevels => [OptimizationLevel.O1];
+#else
     public static IEnumerable<OptimizationLevel> AllLevels =>
         IsSmokeMode
             ? [OptimizationLevel.O1, OptimizationLevel.O2]
@@ -42,7 +48,7 @@ internal static class BenchmarkPresets
         IsSmokeMode
             ? [OptimizationLevel.O1, OptimizationLevel.Oz]
             : IsPrMode
-                ? [OptimizationLevel.O0, OptimizationLevel.O2, OptimizationLevel.Oz]
+                ? [OptimizationLevel.O0, OptimizationLevel.O1, OptimizationLevel.O2, OptimizationLevel.Oz]
                 : [OptimizationLevel.O0, OptimizationLevel.O1, OptimizationLevel.O2, OptimizationLevel.O3, OptimizationLevel.Os, OptimizationLevel.Oz];
 
     public static IEnumerable<OptimizationLevel> InterpLevels =>
@@ -51,6 +57,7 @@ internal static class BenchmarkPresets
             : IsPrMode
                 ? [OptimizationLevel.O1, OptimizationLevel.O2, OptimizationLevel.O3]
                 : [OptimizationLevel.O0, OptimizationLevel.O1, OptimizationLevel.O2, OptimizationLevel.O3, OptimizationLevel.Os, OptimizationLevel.Oz];
+#endif
 }
 
 internal static class MicroJitBenchmarkConfig
@@ -161,6 +168,7 @@ internal sealed class CodeBytesColumn : IColumn
             return true;
         }
 
+#if !MICROJIT_LEGACY_BASE
         if (method.Contains("TieredDefault", StringComparison.OrdinalIgnoreCase))
         {
             if (!JitCompiler.IsNativeJitSupported) return false;
@@ -172,6 +180,7 @@ internal sealed class CodeBytesColumn : IColumn
             bytes = tmod.MachineCodeBytes;
             return true;
         }
+#endif
 
         OptimizationLevel level = OptimizationLevel.O1;
         bool hasParamLevel = false;
@@ -197,18 +206,14 @@ internal sealed class CodeBytesColumn : IColumn
 
         if (method.Contains("Wasm", StringComparison.OrdinalIgnoreCase))
         {
-            bytes = JitCompiler.EmitWasmModule(ir, OptimizationOptions.FromLevel(level)).Length;
+            bytes = BenchmarkCompat.EmitWasm(ir, level).Length;
             return true;
         }
 
         if (!JitCompiler.IsNativeJitSupported)
             return false;
 
-        using var mod = JitCompiler.Compile(ir, new CompilationOptions
-        {
-            Backend = JitBackendKind.NativeJit,
-            Optimization = OptimizationOptions.FromLevel(level),
-        });
+        using var mod = JitCompiler.Compile(ir, BenchmarkCompat.CreateOptions(JitBackendKind.NativeJit, level));
         bytes = mod.MachineCodeBytes;
         return true;
     }
@@ -243,7 +248,7 @@ internal sealed class CodeBytesColumn : IColumn
 
 /// <summary>
 /// Exports 100% deterministic emitted code-size metrics (x64, ARM64, WebAssembly, and post-optimization IR ops)
-/// across all canonical workloads and all 6 optimization presets so PR checks catch code bloat with zero noise.
+/// across all canonical workloads and optimization presets so PR checks catch code bloat with zero noise.
 /// </summary>
 internal static class CodeSizeExporter
 {
@@ -265,6 +270,9 @@ internal static class CodeSizeExporter
     public static void WriteReport(string outputPath)
     {
         var entries = new List<CodeSizeEntry>();
+#if MICROJIT_LEGACY_BASE
+        OptimizationLevel[] allLevels = [OptimizationLevel.O1];
+#else
         OptimizationLevel[] allLevels =
         [
             OptimizationLevel.O0,
@@ -274,32 +282,24 @@ internal static class CodeSizeExporter
             OptimizationLevel.Os,
             OptimizationLevel.Oz,
         ];
+#endif
 
         foreach (var (name, ir) in BenchmarkWorkloads.CodeSizeCorpus)
         {
             foreach (var level in allLevels)
             {
-                var opt = OptimizationOptions.FromLevel(level);
-                int x64Bytes = JitCompiler.EmitX64MachineCode(ir, windowsAbi: false, opt).Length;
-                int arm64Bytes = JitCompiler.EmitArm64MachineCode(ir, opt).Length;
-                int wasmBytes = JitCompiler.EmitWasmModule(ir, opt).Length;
+                int x64Bytes = BenchmarkCompat.EmitX64(ir, level).Length;
+                int arm64Bytes = BenchmarkCompat.EmitArm64(ir, level).Length;
+                int wasmBytes = BenchmarkCompat.EmitWasm(ir, level).Length;
 
                 int hostBytes = 0;
                 if (JitCompiler.IsNativeJitSupported)
                 {
-                    using var mod = JitCompiler.Compile(ir, new CompilationOptions
-                    {
-                        Backend = JitBackendKind.NativeJit,
-                        Optimization = opt,
-                    });
+                    using var mod = JitCompiler.Compile(ir, BenchmarkCompat.CreateOptions(JitBackendKind.NativeJit, level));
                     hostBytes = mod.MachineCodeBytes;
                 }
 
-                var optIr = JitCompiler.OptimizeIr(ir, opt);
-                int irOps = 0;
-                for (int i = 0; i < optIr.Functions.Length; i++)
-                    irOps += optIr.Functions[i].Instructions.Length;
-
+                int irOps = BenchmarkCompat.CountOptimizedIrInstructions(ir, level);
                 entries.Add(new CodeSizeEntry(name, level.ToString(), x64Bytes, arm64Bytes, wasmBytes, hostBytes, irOps));
             }
         }

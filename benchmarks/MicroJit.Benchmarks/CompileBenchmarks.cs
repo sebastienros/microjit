@@ -20,11 +20,7 @@ public class CompileNativeBenchmarks
     [GlobalSetup]
     public void Setup()
     {
-        _options = new CompilationOptions
-        {
-            Backend = JitBackendKind.NativeJit,
-            Optimization = OptimizationOptions.FromLevel(Level),
-        };
+        _options = BenchmarkCompat.CreateOptions(JitBackendKind.NativeJit, Level);
     }
 
     [Benchmark]
@@ -69,12 +65,14 @@ public class CompileNativeBenchmarks
 
 /// <summary>
 /// Measures WebAssembly 2.0 binary emission (<see cref="JitCompiler.EmitWasmModule"/>) and
-/// standalone target-independent IR optimization (<see cref="JitCompiler.OptimizeIr"/>).
+/// standalone target-independent IR optimization.
 /// </summary>
 [BenchmarkCategory("compile", "wasm", "ir")]
 public class CompileWasmAndIrBenchmarks
 {
+#if !MICROJIT_LEGACY_BASE
     private OptimizationOptions _opt;
+#endif
 
     public static IEnumerable<OptimizationLevel> Levels => BenchmarkPresets.WasmLevels;
 
@@ -84,35 +82,51 @@ public class CompileWasmAndIrBenchmarks
     [GlobalSetup]
     public void Setup()
     {
+#if !MICROJIT_LEGACY_BASE
         _opt = OptimizationOptions.FromLevel(Level);
+#endif
     }
 
     [Benchmark]
     [BenchmarkCategory("pr")]
     public int EmitWasm_CallGraph()
     {
+#if MICROJIT_LEGACY_BASE
+        byte[] wasm = JitCompiler.EmitWasmModule(BenchmarkWorkloads.CallGraph);
+#else
         byte[] wasm = JitCompiler.EmitWasmModule(BenchmarkWorkloads.CallGraph, _opt);
+#endif
         return wasm.Length;
     }
 
     [Benchmark]
     public int EmitWasm_CountedLoop()
     {
+#if MICROJIT_LEGACY_BASE
+        byte[] wasm = JitCompiler.EmitWasmModule(BenchmarkWorkloads.CountedLoop);
+#else
         byte[] wasm = JitCompiler.EmitWasmModule(BenchmarkWorkloads.CountedLoop, _opt);
+#endif
         return wasm.Length;
     }
 
     [Benchmark]
     public int EmitWasm_RegexIsoDate()
     {
+#if MICROJIT_LEGACY_BASE
+        byte[] wasm = JitCompiler.EmitWasmModule(BenchmarkWorkloads.RegexIsoDate);
+#else
         byte[] wasm = JitCompiler.EmitWasmModule(BenchmarkWorkloads.RegexIsoDate, _opt);
+#endif
         return wasm.Length;
     }
 
+#if !MICROJIT_LEGACY_BASE
     [Benchmark]
     public int OptimizeIr_CallGraph()
     {
         var optIr = JitCompiler.OptimizeIr(BenchmarkWorkloads.CallGraph, _opt);
         return optIr.Functions[^1].Instructions.Length;
     }
+#endif
 }
