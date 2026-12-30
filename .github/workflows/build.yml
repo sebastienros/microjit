@@ -64,6 +64,18 @@ jobs:
     - name: Test
       run: dotnet test --configuration Release --no-build --solution MicroJit.slnx
 
+    - name: Diagnose Windows Test Crash (temporary)
+      if: failure() && matrix.os == 'windows-latest'
+      shell: pwsh
+      run: |
+        Write-Host "=== Running MicroJit.Tests (net10.0) sequentially with verbose reporter ==="
+        dotnet exec tests/MicroJit.Tests/bin/Release/net10.0/MicroJit.Tests.dll -parallelMode none -reporter verbose
+        Write-Host "net10.0 exit code: $LASTEXITCODE"
+        Write-Host "=== Running MicroJit.Tests (net11.0) sequentially with verbose reporter ==="
+        dotnet exec tests/MicroJit.Tests/bin/Release/net11.0/MicroJit.Tests.dll -parallelMode none -reporter verbose
+        Write-Host "net11.0 exit code: $LASTEXITCODE"
+        exit 1
+
     - name: Run Fuzz & Stress Campaign (Differential + Verifier + Leaks + Concurrency)
       run: dotnet run -c Release --no-build --project tools/MicroJit.Fuzzer/MicroJit.Fuzzer.csproj -- --scale 1
 

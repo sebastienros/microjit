@@ -186,8 +186,21 @@ static void Require(bool condition, string message)
 
 // 5. Concurrent Invoke + Dispose ref-counted lifetime safety
 {
+    using var enteredNative = new ManualResetEventSlim(false);
+    using var disposeRequested = new ManualResetEventSlim(false);
+
+    var helpers = new HostHelperRegistry();
+    var hBarrier = helpers.Register(new IrFunctionSignature(IrType.I32), (_, _) =>
+    {
+        enteredNative.Set();
+        Require(disposeRequested.Wait(TimeSpan.FromSeconds(10)), "Timed out waiting for main thread Dispose()");
+        return 0;
+    });
+
     var mb = new IrModuleBuilder();
+    var hBarrierId = mb.DeclareHelper(IrType.I32);
     var fn = mb.DefineFunction("spin", IrType.I32, IrType.I32);
+    fn.CallHelperI32(hBarrierId);
     var locI = fn.DeclareLocalI32();
     fn.StoreLocal(locI, fn.ArgI32(0));
     fn.While(() => fn.GtS(fn.LoadLocal(locI), fn.ConstI32(0)), () =>
@@ -196,16 +209,14 @@ static void Require(bool condition, string message)
     }, fuelPerIteration: 1);
     fn.Return(fn.ConstI32(7));
 
-    var mod = JitCompiler.Compile(mb.Build());
+    var mod = JitCompiler.Compile(mb.Build(), helpers);
     var f = mod.GetFunction("spin");
-    using var started = new ManualResetEventSlim(false);
-    var t = Task.Run(() =>
-    {
-        started.Set();
-        return f.InvokeI32(50_000, options: new ExecutionOptions { Fuel = 1_000_000 });
-    });
-    started.Wait();
+    var t = Task.Run(() => f.InvokeI32(50_000, options: new ExecutionOptions { Fuel = 1_000_000 }));
+    Require(enteredNative.Wait(TimeSpan.FromSeconds(10)), "Timed out waiting for worker to enter native JIT frame");
+    Require(mod.ActiveExecutionCount == 1, "Expected active execution lease while worker is inside native JIT frame");
     mod.Dispose(); // Must NOT unmap executable memory until t completes!
+    Require(mod.IsDisposed && mod.ActiveExecutionCount == 1, "Expected deferred release while execution is still active");
+    disposeRequested.Set();
     Require(t.GetAwaiter().GetResult() == 7, "Concurrent invocation result mismatch");
     Require(mod.IsDisposed && mod.ActiveExecutionCount == 0, "Expected clean ref-count release after concurrent Dispose");
     Console.WriteLine("  [PASS] Concurrent Invoke + Dispose ref-counted executable memory lifetime");

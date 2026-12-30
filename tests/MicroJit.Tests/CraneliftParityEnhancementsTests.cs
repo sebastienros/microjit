@@ -438,7 +438,7 @@ public sealed class CraneliftParityEnhancementsTests
         var ir = mb.Build();
 
         // Verify Win64 and ARM64 direct compilers emit all 5 direct entry points
-        var winImg = X64BaselineCompiler.CompileModule(ir, forceWindowsAbi: true);
+        var winImg = X64BaselineCompiler.CompileModule(ir, forceWindowsAbi: true, forceSse41: true, forceFma: true);
         var armImg = Arm64BaselineCompiler.CompileModule(ir);
         Assert.NotNull(winImg.DirectAbiKinds);
         Assert.NotNull(armImg.DirectAbiKinds);
@@ -592,7 +592,7 @@ public sealed class CraneliftParityEnhancementsTests
         // Verify ARM64 & Win64 emit BatchSimdOffsets eagerly at O3 for functions 0 and 1, and -1 for function 2
         var eagerConfig = new NativeCodegenConfig { Optimization = OptimizationOptions.O3 };
         var armImg = Arm64BaselineCompiler.CompileModule(ir, config: eagerConfig);
-        var winImg = X64BaselineCompiler.CompileModule(ir, forceWindowsAbi: true, config: eagerConfig);
+        var winImg = X64BaselineCompiler.CompileModule(ir, forceWindowsAbi: true, forceSse41: true, forceFma: true, forceAvx2: true, config: eagerConfig);
         Assert.NotNull(armImg.BatchSimdOffsets);
         Assert.True(armImg.BatchSimdOffsets![0] >= 0 && armImg.BatchSimdOffsets[1] >= 0 && armImg.BatchSimdOffsets[2] < 0);
         Assert.NotNull(winImg.BatchSimdOffsets);
@@ -930,7 +930,12 @@ public sealed class CraneliftParityEnhancementsTests
         fCaller.Return(fCaller.CallLocalF64(new FuncId(0), fCaller.ArgF64(0).AsValue(), fCaller.ConstF64(2.0).AsValue()));
         var ir = mb.Build();
 
-        var img = X64BaselineCompiler.CompileModule(ir, config: new NativeCodegenConfig { Optimization = OptimizationOptions.O3 });
+        var img = X64BaselineCompiler.CompileModule(
+            ir,
+            forceSse41: true,
+            forceFma: true,
+            forceAvx2: true,
+            config: new NativeCodegenConfig { Optimization = OptimizationOptions.O3 });
         string tempMap = Path.Combine(Path.GetTempPath(), $"microjit_perf_test_{Guid.NewGuid():N}.map");
         try
         {
