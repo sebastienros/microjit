@@ -14,3 +14,4 @@ Thumbs.db
 docs/_site/
 docs/.douze/
 docs/_api/
+BenchmarkDotNet.Artifacts/

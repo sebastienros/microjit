@@ -88,6 +88,7 @@ double result = session.InvokeF64(3.0, 4.0); // 5.0
 | **Verified & sandboxed** | `IrVerifier` statically checks SSA types, labels, and CFG dominance before codegen. Runtime execution enforces W^X code arenas, bounds checks, division/overflow traps, fuel budgets, recursion limits, and generational `HandleTable` object handles. |
 | **Hoisted buffer windows** | `CheckBufWindow` checks a slice once at runtime; `IrVerifier` proves constant offsets and dominance at compile time so `WindowLoad*` / `WindowStore*` emit single-instruction accesses with zero per-element bounds checks. |
 | **Fast single-pass codegen** | Winch/Sparkplug-style backends for **x86-64** (SysV & Windows x64, register pinning, `[SuppressGCTransition]` leaf fast-path, AVX2 `VPSHUFB` / SSE2 scan stubs), **ARM64** (AAPCS64), and **WebAssembly 2.0** (`browser-wasm` / Blazor WASM + standalone `.wasm`), plus an exact **IR interpreter** fallback. |
+| **Optimization levels & tiering** | Six named presets (**`O0`**, **`O1`** default, **`O2`**, **`O3`**, **`Os`**, **`Oz`**) with composable overrides — spanning ultra-fast streaming codegen, IR optimizations (inlining, GVN/CSE, LICM, if-conversion, 4× loop unrolling), global linear-scan regalloc, compact code size, and opt-in RyuJIT-style per-function [tiered compilation](https://sebastienros.github.io/microjit/guide/optimization-levels/). |
 
 ### Structured Control Flow (`If`, `IfElse`, `While`)
 
@@ -163,8 +164,11 @@ Full benchmark tables — including CoreCLR JIT comparisons (`NCalc.ToLambda`, `
 Requires the .NET 10 SDK (automatically multi-targets `net10.0;net11.0` when .NET 11 is installed).
 
 ```bash
-# Run the test suite (70 tests: Interpreter/Native parity, differential fuzzer, verifier, cross-arch)
+# Run the test suite (240 tests: Interpreter/Native parity, optimization levels, tiering, verifier, cross-arch)
 dotnet test -c Release --solution MicroJit.slnx
+
+# Run the authoritative BenchmarkDotNet suite (--pr for curated PR gate, --full for all 6 presets)
+dotnet run -c Release --project benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj -- --pr
 
 # Run any standalone ecosystem sample
 dotnet run -c Release --project samples/MicroJit.Sample.NCalc/MicroJit.Sample.NCalc.csproj

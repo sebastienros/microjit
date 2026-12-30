@@ -1,0 +1,301 @@
+name: Benchmarks
+
+# Authoritative BenchmarkDotNet regression suite for Pull Requests & manual runs.
+# Runs the base commit and PR head back-to-back on the SAME runner to eliminate
+# cross-VM hardware/CPU-SKU drift, compares timing (Mann-Whitney U), managed allocations
+# (deterministic), and x64/ARM64/Wasm code size (deterministic), publishes a report to
+# the Job Summary (and sticky PR comment on same-repo PRs), and fails on hard regressions.
+
+on:
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'src/MicroJit/**'
+      - 'benchmarks/**'
+      - 'Directory.*'
+      - 'global.json'
+      - '.github/scripts/compare-benchmarks.cs'
+      - '.github/workflows/benchmarks.yml'
+
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Benchmark mode (pr = ~2-3 min curated gate, full = all 6 presets, smoke = dry sanity check)'
+        type: choice
+        default: pr
+        options:
+          - pr
+          - full
+          - smoke
+      filter:
+        description: 'Optional BenchmarkDotNet --filter glob (e.g. *CountedLoop*)'
+        type: string
+        default: ''
+      base_ref:
+        description: 'Git ref to compare against (empty = head-only report)'
+        type: string
+        default: 'main'
+      fail_on_regression:
+        description: 'Fail workflow if hard timing, allocation, or code-size regressions are detected'
+        type: boolean
+        default: true
+      time_threshold:
+        description: 'Timing regression percentage threshold (default 15%)'
+        type: string
+        default: '15'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmarks-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: 1
+  NUGET_PACKAGES: /mnt/nuget/packages
+  NUGET_HTTP_CACHE_PATH: ${{ github.workspace }}/.nuget/http-cache
+  NUGET_SCRATCH: ${{ github.workspace }}/.nuget/scratch
+  NUGET_PLUGINS_CACHE_PATH: ${{ github.workspace }}/.nuget/plugins
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      pull-requests: write
+
+    steps:
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Prepare Linux NuGet package directory
+      shell: bash
+      run: sudo install -d -o "$(id -u)" -g "$(id -g)" "$NUGET_PACKAGES"
+
+    - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5.4.0
+      with:
+        dotnet-version: |
+          10.0.x
+        global-json-file: global.json
+        check-latest: false
+
+    - name: Resolve base & head commits
+      id: refs
+      shell: bash
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_FILTER: ${{ inputs.filter }}
+        INPUT_BASE_REF: ${{ inputs.base_ref }}
+        INPUT_TIME_THRESHOLD: ${{ inputs.time_threshold }}
+        INPUT_FAIL_ON_REG: ${{ inputs.fail_on_regression }}
+      run: |
+        set -euo pipefail
+        HEAD_SHA="$(git rev-parse HEAD)"
+
+        if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+          MODE="${INPUT_MODE:-pr}"
+          FILTER="${INPUT_FILTER:-}"
+          TIME_THRESHOLD="${INPUT_TIME_THRESHOLD:-15}"
+          FAIL_ON_REG="${INPUT_FAIL_ON_REG:-true}"
+        else
+          MODE="pr"
+          FILTER=""
+          TIME_THRESHOLD="15"
+          FAIL_ON_REG="true"
+        fi
+
+        BASE_SHA=""
+        if [[ "$EVENT_NAME" == "pull_request" ]]; then
+          BASE_SHA="$PR_BASE_SHA"
+        elif [[ -n "${INPUT_BASE_REF:-}" ]]; then
+          if git rev-parse --verify "origin/${INPUT_BASE_REF}" >/dev/null 2>&1; then
+            BASE_SHA="$(git rev-parse "origin/${INPUT_BASE_REF}")"
+          elif git rev-parse --verify "${INPUT_BASE_REF}" >/dev/null 2>&1; then
+            BASE_SHA="$(git rev-parse "${INPUT_BASE_REF}")"
+          fi
+        fi
+
+        if [[ -n "$BASE_SHA" && "$BASE_SHA" == "$HEAD_SHA" ]]; then
+          BASE_SHA=""
+        fi
+
+        {
+          echo "head_sha=$HEAD_SHA"
+          echo "base_sha=$BASE_SHA"
+          echo "mode=$MODE"
+          echo "filter=$FILTER"
+          echo "time_threshold=$TIME_THRESHOLD"
+          echo "fail_on_regression=$FAIL_ON_REG"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Build PR head benchmarks
+      shell: bash
+      run: |
+        set -euo pipefail
+        dotnet build -c Release benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj
+
+    - name: Prepare & build base worktree (if compatible)
+      id: base_prep
+      if: steps.refs.outputs.base_sha != ''
+      shell: bash
+      env:
+        BASE_SHA: ${{ steps.refs.outputs.base_sha }}
+      run: |
+        set -euo pipefail
+        BASE_DIR="$(dirname "$GITHUB_WORKSPACE")/microjit-bench-base"
+        rm -rf "$BASE_DIR"
+        git worktree add --detach "$BASE_DIR" "$BASE_SHA"
+        echo "dir=$BASE_DIR" >> "$GITHUB_OUTPUT"
+
+        # Overlay head's benchmark harness onto base so both commits run identical benchmarks,
+        # falling back gracefully if base's MicroJit API predates newly added benchmarked APIs.
+        HAS_BASE_HARNESS=false
+        if [[ -f "$BASE_DIR/benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj" ]]; then
+          HAS_BASE_HARNESS=true
+        fi
+
+        mkdir -p "$BASE_DIR/benchmarks"
+        rm -rf "$BASE_DIR/benchmarks/MicroJit.Benchmarks"
+        cp -R benchmarks/MicroJit.Benchmarks "$BASE_DIR/benchmarks/MicroJit.Benchmarks"
+        rm -rf "$BASE_DIR/benchmarks/MicroJit.Benchmarks/bin" "$BASE_DIR/benchmarks/MicroJit.Benchmarks/obj"
+        if ! grep -q 'Include="BenchmarkDotNet"' "$BASE_DIR/Directory.Packages.props"; then
+          cp Directory.Packages.props "$BASE_DIR/Directory.Packages.props"
+        fi
+
+        if dotnet build -c Release "$BASE_DIR/benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj"; then
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        echo "::warning::Head benchmark harness did not compile against base commit (likely new public API); trying base's own benchmark harness if present."
+        if [[ "$HAS_BASE_HARNESS" == "true" ]]; then
+          git -C "$BASE_DIR" checkout -- benchmarks/MicroJit.Benchmarks Directory.Packages.props
+          rm -rf "$BASE_DIR/benchmarks/MicroJit.Benchmarks/bin" "$BASE_DIR/benchmarks/MicroJit.Benchmarks/obj"
+          if dotnet build -c Release "$BASE_DIR/benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj"; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+        fi
+
+        echo "::notice::No compatible base benchmark baseline for $BASE_SHA; running head-only report."
+        echo "ready=false" >> "$GITHUB_OUTPUT"
+
+    - name: Run benchmarks on base commit
+      if: steps.base_prep.outputs.ready == 'true'
+      shell: bash
+      env:
+        BASE_DIR: ${{ steps.base_prep.outputs.dir }}
+        BENCH_MODE: ${{ steps.refs.outputs.mode }}
+        BENCH_FILTER: ${{ steps.refs.outputs.filter }}
+      run: |
+        set -euo pipefail
+        ARGS=("--${BENCH_MODE}" "--artifacts" "$GITHUB_WORKSPACE/artifacts/bench-base")
+        if [[ -n "$BENCH_FILTER" ]]; then
+          ARGS+=("--filter" "$BENCH_FILTER")
+        fi
+        dotnet run -c Release --no-build --project "$BASE_DIR/benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj" -- "${ARGS[@]}"
+
+    - name: Run benchmarks on PR head
+      shell: bash
+      env:
+        BENCH_MODE: ${{ steps.refs.outputs.mode }}
+        BENCH_FILTER: ${{ steps.refs.outputs.filter }}
+      run: |
+        set -euo pipefail
+        ARGS=("--${BENCH_MODE}" "--artifacts" "$GITHUB_WORKSPACE/artifacts/bench-head")
+        if [[ -n "$BENCH_FILTER" ]]; then
+          ARGS+=("--filter" "$BENCH_FILTER")
+        fi
+        dotnet run -c Release --no-build --project benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj -- "${ARGS[@]}"
+
+    - name: Compare base vs. head & generate Markdown report
+      id: compare
+      shell: bash
+      env:
+        HEAD_SHA: ${{ steps.refs.outputs.head_sha }}
+        BASE_SHA: ${{ steps.refs.outputs.base_sha }}
+        BASE_READY: ${{ steps.base_prep.outputs.ready }}
+        BENCH_MODE: ${{ steps.refs.outputs.mode }}
+        TIME_THRESHOLD: ${{ steps.refs.outputs.time_threshold }}
+        FAIL_ON_REG: ${{ steps.refs.outputs.fail_on_regression }}
+      run: |
+        set -euo pipefail
+        CMP_ARGS=(
+          "--head" "$GITHUB_WORKSPACE/artifacts/bench-head"
+          "--head-sha" "$HEAD_SHA"
+          "--mode" "$BENCH_MODE"
+          "--time-threshold" "$TIME_THRESHOLD"
+          "--warn-threshold" "7"
+          "--alloc-threshold" "5"
+          "--size-threshold" "5"
+          "--markdown-out" "$GITHUB_WORKSPACE/artifacts/benchmark-report.md"
+        )
+        if [[ "$BASE_READY" == "true" ]]; then
+          CMP_ARGS+=("--base" "$GITHUB_WORKSPACE/artifacts/bench-base" "--base-sha" "$BASE_SHA")
+        fi
+        if [[ "$FAIL_ON_REG" == "true" ]]; then
+          CMP_ARGS+=("--fail-on-regression")
+        fi
+
+        set +e
+        dotnet run .github/scripts/compare-benchmarks.cs -- "${CMP_ARGS[@]}"
+        CMP_EXIT=$?
+        set -e
+
+        if [[ -f "$GITHUB_WORKSPACE/artifacts/benchmark-report.md" ]]; then
+          cat "$GITHUB_WORKSPACE/artifacts/benchmark-report.md" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+        echo "exit_code=$CMP_EXIT" >> "$GITHUB_OUTPUT"
+
+    - name: Post or update sticky PR benchmark comment
+      if: >-
+        always()
+        && github.event_name == 'pull_request'
+        && github.event.pull_request.head.repo.full_name == github.repository
+        && hashFiles('artifacts/benchmark-report.md') != ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        REPO: ${{ github.repository }}
+      run: |
+        set -euo pipefail
+        MARKER="<!-- microjit-benchmark-report -->"
+        EXISTING_ID="$(gh api "repos/${REPO}/issues/${PR_NUMBER}/comments" --paginate --jq ".[] | select(.body | contains(\"${MARKER}\")) | .id" | head -n 1 || true)"
+        if [[ -n "$EXISTING_ID" ]]; then
+          gh api --method PATCH "repos/${REPO}/issues/comments/${EXISTING_ID}" -F "body=@artifacts/benchmark-report.md" >/dev/null
+        else
+          gh api --method POST "repos/${REPO}/issues/${PR_NUMBER}/comments" -F "body=@artifacts/benchmark-report.md" >/dev/null
+        fi
+
+    - name: Upload benchmark artifacts
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: benchmark-results-${{ steps.refs.outputs.mode }}
+        path: artifacts/
+        retention-days: 30
+
+    - name: Clean up base worktree
+      if: always() && steps.base_prep.outputs.dir != ''
+      shell: bash
+      env:
+        BASE_DIR: ${{ steps.base_prep.outputs.dir }}
+      run: git worktree remove --force "$BASE_DIR" || true
+
+    - name: Enforce regression gate
+      if: steps.compare.outputs.exit_code != '0'
+      shell: bash
+      env:
+        CMP_EXIT: ${{ steps.compare.outputs.exit_code }}
+      run: |
+        echo "::error::Performance regression(s) detected. Inspect the Benchmarks Job Summary or uploaded artifact for full details."
+        exit "$CMP_EXIT"

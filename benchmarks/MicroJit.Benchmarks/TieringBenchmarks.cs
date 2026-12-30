@@ -1,0 +1,132 @@
+using BenchmarkDotNet.Attributes;
+using MicroJit.Runtime;
+
+namespace MicroJit.Benchmarks;
+
+/// <summary>
+/// Measures cold startup latency of static presets vs. RyuJIT-style and interpreter-start tiered compilation,
+/// lazy vs. eager first-batch SIMD latency, and end-to-end tier-up lifecycles.
+/// </summary>
+[BenchmarkCategory("tiering", "compile", "runtime")]
+public class TieringAndStartupBenchmarks
+{
+    private CompilationOptions _o0Opts;
+    private CompilationOptions _o1Opts;
+    private CompilationOptions _o2Opts;
+    private CompilationOptions _o3Opts;
+    private CompilationOptions _tieredDefaultOpts;
+    private CompilationOptions _tieredInterpOpts;
+    private CompilationOptions _tieredSyncPromoOpts;
+
+    private double[] _batchX = null!;
+    private double[] _batchY = null!;
+    private double[] _batchZ = null!;
+    private double[] _batchOut = null!;
+
+    [GlobalSetup]
+    public void Setup()
+    {
+        _o0Opts = new CompilationOptions { Backend = JitBackendKind.NativeJit, Optimization = OptimizationOptions.O0 };
+        _o1Opts = new CompilationOptions { Backend = JitBackendKind.NativeJit, Optimization = OptimizationOptions.O1 };
+        _o2Opts = new CompilationOptions { Backend = JitBackendKind.NativeJit, Optimization = OptimizationOptions.O2 };
+        _o3Opts = new CompilationOptions { Backend = JitBackendKind.NativeJit, Optimization = OptimizationOptions.O3 };
+
+        _tieredDefaultOpts = new CompilationOptions
+        {
+            Backend = JitBackendKind.NativeJit,
+            Tiering = TieringOptions.Default with { HotThreshold = 64, BackgroundCompilation = false },
+        };
+
+        _tieredInterpOpts = new CompilationOptions
+        {
+            Backend = JitBackendKind.NativeJit,
+            Tiering = new TieringOptions
+            {
+                Enabled = true,
+                InitialTier = ExecutionTier.Interpreter,
+                LoopInitialTier = ExecutionTier.Interpreter,
+                TargetOptimization = OptimizationOptions.O2,
+                HotThreshold = 16,
+                BackgroundCompilation = false,
+            },
+        };
+
+        _tieredSyncPromoOpts = new CompilationOptions
+        {
+            Backend = JitBackendKind.NativeJit,
+            Tiering = TieringOptions.Default with { HotThreshold = 16, BackgroundCompilation = false },
+        };
+
+        (_batchX, _batchY, _batchZ) = BenchmarkWorkloads.BatchInputs4096;
+        _batchOut = new double[_batchX.Length];
+    }
+
+    [Benchmark]
+    [BenchmarkCategory("pr")]
+    public int Startup_TwentyFuncs_O0()
+    {
+        using var mod = JitCompiler.Compile(BenchmarkWorkloads.TwentyFunctions, _o0Opts);
+        return mod.MachineCodeBytes;
+    }
+
+    [Benchmark]
+    [BenchmarkCategory("pr")]
+    public int Startup_TwentyFuncs_O1()
+    {
+        using var mod = JitCompiler.Compile(BenchmarkWorkloads.TwentyFunctions, _o1Opts);
+        return mod.MachineCodeBytes;
+    }
+
+    [Benchmark]
+    [BenchmarkCategory("pr")]
+    public int Startup_TwentyFuncs_O2()
+    {
+        using var mod = JitCompiler.Compile(BenchmarkWorkloads.TwentyFunctions, _o2Opts);
+        return mod.MachineCodeBytes;
+    }
+
+    [Benchmark]
+    [BenchmarkCategory("pr")]
+    public int Startup_TwentyFuncs_TieredDefault()
+    {
+        using var mod = JitCompiler.Compile(BenchmarkWorkloads.TwentyFunctions, _tieredDefaultOpts);
+        return mod.MachineCodeBytes;
+    }
+
+    [Benchmark]
+    [BenchmarkCategory("pr")]
+    public int Startup_TwentyFuncs_TieredInterpreter()
+    {
+        using var mod = JitCompiler.Compile(BenchmarkWorkloads.TwentyFunctions, _tieredInterpOpts);
+        return mod.MachineCodeBytes;
+    }
+
+    [Benchmark]
+    [BenchmarkCategory("pr")]
+    public double FirstBatch_PricingExpr_O2_Lazy()
+    {
+        using var mod = JitCompiler.Compile(BenchmarkWorkloads.PricingExpr, _o2Opts);
+        mod.GetFunction("price").InvokeBatch(_batchX, _batchY, _batchZ, _batchOut);
+        return _batchOut[^1];
+    }
+
+    [Benchmark]
+    [BenchmarkCategory("pr")]
+    public double FirstBatch_PricingExpr_O3_Eager()
+    {
+        using var mod = JitCompiler.Compile(BenchmarkWorkloads.PricingExpr, _o3Opts);
+        mod.GetFunction("price").InvokeBatch(_batchX, _batchY, _batchZ, _batchOut);
+        return _batchOut[^1];
+    }
+
+    [Benchmark]
+    public long TierUp_CallGraph_ColdToHot_Sync()
+    {
+        using var mod = JitCompiler.Compile(BenchmarkWorkloads.CallGraph, _tieredSyncPromoOpts);
+        using var sess = mod.CreateSession("pipeline");
+        long acc = 0;
+        for (int i = 0; i < 64; i++)
+            acc ^= sess.InvokeI64(200, 13, 7);
+        return acc;
+    }
+}

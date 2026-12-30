@@ -66,7 +66,34 @@ Publishing `samples/MicroJit.NativeAotSmoke` with `dotnet publish -c Release -r 
 - **Dynamic AVX2 + `BufWindow` ISO-date regex**: 500 matches in `37.0 µs/run`
 - **Verified inside NativeAOT**: `BufferOutOfBounds`, `ReadOnlyBuffer`, `DivideByZero`, `FuelExhausted`, `[UnmanagedCallersOnly]` host callbacks + managed exception propagation, generational `HandleTable` ABA protection, and concurrent `Invoke` + `Dispose`.
 
-## Running the Benchmarks Yourself
+## 6. Authoritative BenchmarkDotNet Suite & PR Regression Gate
+
+`benchmarks/MicroJit.Benchmarks` provides an authoritative **BenchmarkDotNet** suite covering compilation latency, managed allocations, emitted code size (x64, ARM64, WebAssembly 2.0), steady-state native execution, SIMD scanning/batching, IR interpreter optimization, and tiered compilation startup across all six optimization presets (`O0`–`Oz`). Every runtime benchmark verifies exact parity against unoptimized `IrInterpreter` during `[GlobalSetup]`.
+
+```bash
+# Curated PR regression gate (~60-90s/commit + deterministic x64/ARM64/Wasm codesize.json)
+dotnet run -c Release --project benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj -- --pr
+
+# Full authoritative suite across all 6 presets (O0, O1, O2, O3, Os, Oz)
+dotnet run -c Release --project benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj -- --full
+
+# Filter to a specific workload or category (compile, runtime, simd, wasm, tiering, interpreter)
+dotnet run -c Release --project benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj -- --filter "*CountedLoop*"
+dotnet run -c Release --project benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj -- --anyCategories compile
+
+# Fast Dry-job parity & smoke verification
+dotnet run -c Release --project benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj -- --smoke
+
+# Compare two BenchmarkDotNet artifact directories locally (base vs. head)
+dotnet run .github/scripts/compare-benchmarks.cs -- --base ./artifacts/base --head ./artifacts/head --markdown-out ./artifacts/report.md --fail-on-regression
+```
+
+On pull requests touching `src/MicroJit/` or `benchmarks/`, `.github/workflows/benchmarks.yml` executes the **base** and **PR head** commits back-to-back on the same runner to eliminate cross-VM hardware drift, then gates on:
+- **Timing regressions**: Median slowdown ≥ 15% with two-sided Mann-Whitney U `p ≤ 0.01` and Δ ≥ 1.5 ns (with non-failing warnings for ≥ 7%, `p ≤ 0.05`).
+- **Managed allocation regressions** *(deterministic)*: Any `0 B → > 0 B` regression on zero-alloc hot paths, or ≥ +5% (and ≥ +32 B).
+- **Emitted code size regressions** *(deterministic)*: ≥ +5% (and ≥ +16 B) across x86-64, ARM64, or WebAssembly 2.0 in `codesize.json`.
+
+## Running the Ecosystem Sample Benchmarks
 
 ```bash
 dotnet run -c Release --project samples/MicroJit.Sample.Regine/MicroJit.Sample.Regine.csproj
