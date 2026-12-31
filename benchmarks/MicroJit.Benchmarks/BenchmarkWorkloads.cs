@@ -21,7 +21,12 @@ internal static class BenchmarkWorkloads
     public static IrModule WordCountBitmap { get; } = BuildWordCountBitmapModule();
     public static IrModule TemplateRender { get; } = BuildTemplateRenderModule();
     public static IrModule TwentyFunctions { get; } = BuildTwentyFunctionModule();
+    public static IrModule SingleStructPrice { get; } = DotNetInteropBenchmarks.BuildSingleStructPriceIr();
+    public static IrModule IndexedStructLookup { get; } = DotNetInteropBenchmarks.BuildIndexedStructLookupIr();
     public static IrModule StructOrderScan { get; } = DotNetInteropBenchmarks.BuildStructOrderScanIr();
+    public static IrModule StructOrderMutate { get; } = DotNetInteropBenchmarks.BuildStructOrderMutateIr();
+    public static IrModule StructOrderTransform { get; } = DotNetInteropBenchmarks.BuildStructOrderTransformIr();
+    public static IrModule PromotedVec2 { get; } = DotNetInteropBenchmarks.BuildPromotedVec2Ir();
 
     public static byte[] ChecksumBuffer4KB { get; } = BuildChecksumBuffer(4096);
     public static char[] LogCorpus50KB { get; } = BuildLogCorpus(25_600); // 25,600 UTF-16 chars (~50 KB)
@@ -41,7 +46,12 @@ internal static class BenchmarkWorkloads
         ("WordCountBitmap", WordCountBitmap),
         ("TemplateRender", TemplateRender),
         ("TwentyFunctions", TwentyFunctions),
+        ("SingleStructPrice", SingleStructPrice),
+        ("IndexedStructLookup", IndexedStructLookup),
         ("StructOrderScan", StructOrderScan),
+        ("StructOrderMutate", StructOrderMutate),
+        ("StructOrderTransform", StructOrderTransform),
+        ("PromotedVec2", PromotedVec2),
     ];
 
     public static void VerifyParityF64(string name, double actual, double expected)

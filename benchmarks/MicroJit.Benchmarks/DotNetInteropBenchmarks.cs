@@ -10,9 +10,16 @@ namespace MicroJit.Benchmarks;
 /// <summary>
 /// Apples-to-apples .NET interoperability benchmarks comparing direct C# (RyuJIT),
 /// pre-Phase-1 managed delegate callbacks (<see cref="JitExpression.Invoke(Func{int}, JitExpression)"/>),
-/// and Phase 1 zero-reflection unmanaged struct accessors (<see cref="JitField.Struct{TStruct, TField}"/>,
-/// <see cref="JitExpression.UsingStruct{TStruct}"/>, <see cref="JitExpression.ForEachStruct{TStruct}(BufferId, bool, Func{JitParameterExpression, JitExpression}, JitLabelTarget?, JitLabelTarget?, int)"/>,
-/// and physical promotion via <see cref="JitExpression.StructVariable{TStruct}"/>).
+/// and every Phase 1 zero-reflection unmanaged struct scenario:
+/// <list type="bullet">
+///   <item><description><see cref="JitExpression.UsingStruct{TStruct}"/> single-struct hoisted window (<c>SuppressGCTransition</c>)</description></item>
+///   <item><description><see cref="JitExpression.UsingStructElement{TStruct}"/> dynamic-index lookup with overflow-safe non-power-of-2 stride</description></item>
+///   <item><description><see cref="JitExpression.ForEachStruct{TStruct}(BufferId, bool, Func{JitParameterExpression, JitExpression}, JitLabelTarget?, JitLabelTarget?, int)"/> read-only span scan + promoted accumulator</description></item>
+///   <item><description><see cref="JitExpression.ForEachStruct{TStruct}(BufferId, bool, Func{JitParameterExpression, JitExpression}, JitLabelTarget?, JitLabelTarget?, int)"/> writable in-place span mutation</description></item>
+///   <item><description>Two-buffer <c>ReadOnlySpan&lt;TIn&gt;</c> → <c>Span&lt;TOut&gt;</c> transform via <see cref="JitExpression.StoreStruct{TStruct}"/> and <c>InvokeWithReadAndWriteSpans</c></description></item>
+///   <item><description>RyuJIT-style physical promotion (<see cref="JitExpression.StructVariable{TStruct}"/> + <see cref="JitExpression.NewStruct{TStruct}(ValueTuple{JitField, JitExpression}[])"/>) preserving Direct-F64 ABI and columnar SIMD <c>InvokeBatch</c></description></item>
+///   <item><description>End-to-end expression-tree struct lowering + <c>O2</c> native compilation latency and allocations</description></item>
+/// </list>
 /// </summary>
 /// <remarks>
 /// Serves as the continuous measurement suite across Phases 1–4 of the .NET interop roadmap.
@@ -22,6 +29,7 @@ public class DotNetInteropBenchmarks
 {
     private const int SingleOps = 1024;
     private const int SpanLength = 1024;
+    private const int BatchLength = 4096;
     private const double TaxRate = 0.0825;
 
     [StructLayout(LayoutKind.Sequential)]
@@ -50,6 +58,15 @@ public class DotNetInteropBenchmarks
         public int TotalQty;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct BenchOrderSummary
+    {
+        public double NetTotal;
+        public int Quantity;
+        public bool WasTaxed;
+        public byte Tier;
+    }
+
     public struct BenchVec2
     {
         public double X;
@@ -65,17 +82,37 @@ public class DotNetInteropBenchmarks
     private static readonly JitField<BenchAccumulator, double> FAccNet = JitField.Struct((ref BenchAccumulator a) => ref a.TotalNet, "TotalNet");
     private static readonly JitField<BenchAccumulator, int> FAccQty = JitField.Struct((ref BenchAccumulator a) => ref a.TotalQty, "TotalQty");
 
+    private static readonly JitField<BenchOrderSummary, double> FSumNet = JitField.Struct((ref BenchOrderSummary s) => ref s.NetTotal, "NetTotal");
+    private static readonly JitField<BenchOrderSummary, int> FSumQty = JitField.Struct((ref BenchOrderSummary s) => ref s.Quantity, "Quantity");
+    private static readonly JitField<BenchOrderSummary, bool> FSumTaxed = JitField.Struct((ref BenchOrderSummary s) => ref s.WasTaxed, "WasTaxed");
+    private static readonly JitField<BenchOrderSummary, byte> FSumTier = JitField.Struct((ref BenchOrderSummary s) => ref s.Tier, "Tier");
+    private static readonly JitStructLayout<BenchOrderSummary> SummaryLayout = new(FSumNet, FSumQty, FSumTaxed, FSumTier);
+
     private static readonly JitField<BenchVec2, double> FVecX = JitField.Struct((ref BenchVec2 v) => ref v.X, "X");
     private static readonly JitField<BenchVec2, double> FVecY = JitField.Struct((ref BenchVec2 v) => ref v.Y, "Y");
 
+    private static readonly JitLambdaExpression s_singleStructLambda = BuildSingleStructPriceLambda();
+    private static readonly JitLambdaExpression s_indexedStructLambda = BuildIndexedStructLookupLambda();
+    private static readonly JitLambdaExpression s_spanScanLambda = BuildStructOrderScanLambda();
+    private static readonly JitLambdaExpression s_spanMutateLambda = BuildStructOrderMutateLambda();
+    private static readonly JitLambdaExpression s_spanTransformLambda = BuildStructOrderTransformLambda();
+    private static readonly JitLambdaExpression<Func<double, double, double>> s_promotedVec2Lambda = BuildPromotedVec2Lambda();
+
     private BenchOrderLine[] _lines = null!;
     private BenchOrderLine[] _mutateWork = null!;
+    private BenchOrderSummary[] _transformOut = null!;
     private BenchOrderLineClass[] _classLines = null!;
+    private int[] _lookupIndices = null!;
     private double[] _vecX = null!;
     private double[] _vecY = null!;
+    private double[] _batchX = null!;
+    private double[] _batchY = null!;
+    private double[] _batchOut = null!;
 
     private CompiledExpression _singleStructCompiled = null!;
     private ExecutionHandle _singleStructHandle = null!;
+
+    private CompiledExpression _indexedStructCompiled = null!;
 
     private CompiledExpression<Func<BenchOrderLineClass, double, double>> _singleClassCallbackCompiled = null!;
 
@@ -87,16 +124,59 @@ public class DotNetInteropBenchmarks
     private CompiledExpression _spanMutateCompiled = null!;
     private ExecutionHandle _spanMutateHandle = null!;
 
-    private CompiledExpression<Func<double, double, double>> _promotedVec2Compiled = null!;
+    private CompiledExpression _spanTransformCompiled = null!;
+    private ExecutionHandle _spanTransformHandle = null!;
 
-    public static IrModule BuildStructOrderScanIr()
+    private CompiledExpression<Func<double, double, double>> _promotedVec2Compiled = null!;
+    private ExecutionHandle _promotedVec2Handle = null!;
+
+    private JitCompileOptions _o2CompileOptions = null!;
+
+    // =========================================================================
+    // Canonical Expression & IR Builders (shared with CodeSizeCorpus)
+    // =========================================================================
+
+    public static JitLambdaExpression BuildSingleStructPriceLambda()
+    {
+        var buf = new BufferId(0);
+        var taxRate = JitExpression.Parameter<double>("taxRate");
+        return JitExpression.Lambda(
+            "single_struct_price",
+            JitExpression.UsingStruct<BenchOrderLine>(buf, writable: false, line =>
+            {
+                var net = JitExpression.Field(line, FPrice)
+                    * JitExpression.Convert(JitExpression.Field(line, FQty), JitType.Double)
+                    * (1.0 - JitExpression.Convert(JitExpression.Field(line, FDiscount), JitType.Double));
+                return JitExpression.Condition(JitExpression.Field(line, FTaxable), net * (1.0 + taxRate), net);
+            }),
+            taxRate);
+    }
+
+    public static JitLambdaExpression BuildIndexedStructLookupLambda()
+    {
+        var buf = new BufferId(0);
+        var index = JitExpression.Parameter<int>("index");
+        var taxRate = JitExpression.Parameter<double>("taxRate");
+        return JitExpression.Lambda(
+            "indexed_struct_lookup",
+            JitExpression.UsingStructElement<BenchOrderLine>(buf, index, writable: false, line =>
+            {
+                var net = JitExpression.Field(line, FPrice)
+                    * JitExpression.Convert(JitExpression.Field(line, FQty), JitType.Double)
+                    * (1.0 - JitExpression.Convert(JitExpression.Field(line, FDiscount), JitType.Double));
+                return JitExpression.Condition(JitExpression.Field(line, FTaxable), net * (1.0 + taxRate), net);
+            }),
+            index, taxRate);
+    }
+
+    public static JitLambdaExpression BuildStructOrderScanLambda()
     {
         var buf = new BufferId(0);
         var taxRate = JitExpression.Parameter<double>("taxRate");
         var acc = JitExpression.StructVariable<BenchAccumulator>("acc");
         var lineNet = JitExpression.Variable<double>("lineNet");
 
-        var lambda = JitExpression.Lambda(
+        return JitExpression.Lambda(
             "struct_order_scan",
             JitExpression.Block(
                 [acc],
@@ -116,18 +196,100 @@ public class DotNetInteropBenchmarks
                     fuelPerIteration: 0),
                 JitExpression.Field(acc, FAccNet) + JitExpression.Convert(JitExpression.Field(acc, FAccQty), JitType.Double) * 0.01),
             taxRate);
-
-        return lambda.ToIrModule();
     }
+
+    public static JitLambdaExpression BuildStructOrderMutateLambda()
+    {
+        var buf = new BufferId(0);
+        return JitExpression.Lambda(
+            "struct_span_mutate",
+            JitExpression.Block(
+                JitExpression.ForEachStruct<BenchOrderLine>(buf, writable: true, line =>
+                    JitExpression.Block(
+                        JitExpression.IfThen(
+                            JitExpression.GreaterThan(JitExpression.Field(line, FTier), 1),
+                            JitExpression.Assign(
+                                JitExpression.Field(line, FPrice),
+                                JitExpression.Field(line, FPrice) * 1.0001)),
+                        JitExpression.PreIncrementAssign(JitExpression.Field(line, FQty))),
+                    fuelPerIteration: 0),
+                JitExpression.StructCount<BenchOrderLine>(buf)));
+    }
+
+    public static JitLambdaExpression BuildStructOrderTransformLambda()
+    {
+        var inBuf = new BufferId(0);
+        var outBuf = new BufferId(1);
+        var taxRate = JitExpression.Parameter<double>("taxRate");
+        var tmp = JitExpression.StructVariable<BenchOrderSummary>("tmp");
+        var lineNet = JitExpression.Variable<double>("lineNet");
+
+        return JitExpression.Lambda(
+            "struct_order_transform",
+            JitExpression.Block(
+                [tmp],
+                JitExpression.ForEachStruct<BenchOrderLine>(inBuf, writable: false, (idx, src) =>
+                    JitExpression.Block(
+                        [lineNet],
+                        JitExpression.Assign(
+                            lineNet,
+                            JitExpression.Field(src, FPrice)
+                            * JitExpression.Convert(JitExpression.Field(src, FQty), JitType.Double)
+                            * (1.0 - JitExpression.Convert(JitExpression.Field(src, FDiscount), JitType.Double))),
+                        JitExpression.IfThen(
+                            JitExpression.Field(src, FTaxable),
+                            JitExpression.MultiplyAssign(lineNet, 1.0 + taxRate)),
+                        JitExpression.Assign(tmp, JitExpression.NewStruct<BenchOrderSummary>(
+                            (FSumNet, lineNet),
+                            (FSumQty, JitExpression.Field(src, FQty)),
+                            (FSumTaxed, JitExpression.Field(src, FTaxable)),
+                            (FSumTier, JitExpression.Field(src, FTier)))),
+                        JitExpression.UsingStructElement<BenchOrderSummary>(outBuf, idx, writable: true, dst =>
+                            JitExpression.StoreStruct(dst, tmp, SummaryLayout))),
+                    fuelPerIteration: 0),
+                JitExpression.StructCount<BenchOrderLine>(inBuf)),
+            taxRate);
+    }
+
+    public static JitLambdaExpression<Func<double, double, double>> BuildPromotedVec2Lambda()
+    {
+        var px = JitExpression.Parameter<double>("x");
+        var py = JitExpression.Parameter<double>("y");
+        var v = JitExpression.StructVariable<BenchVec2>("v");
+        return JitExpression.Func<double, double, double>(
+            JitExpression.Block(
+                [v],
+                JitExpression.Assign(v, JitExpression.NewStruct<BenchVec2>((FVecX, px * 1.5 + 0.25), (FVecY, py * 0.75 + 1.0))),
+                JitExpression.Sqrt(
+                    JitExpression.Field(v, FVecX) * JitExpression.Field(v, FVecX)
+                    + JitExpression.Field(v, FVecY) * JitExpression.Field(v, FVecY))),
+            px, py);
+    }
+
+    public static IrModule BuildSingleStructPriceIr() => s_singleStructLambda.ToIrModule();
+    public static IrModule BuildIndexedStructLookupIr() => s_indexedStructLambda.ToIrModule();
+    public static IrModule BuildStructOrderScanIr() => s_spanScanLambda.ToIrModule();
+    public static IrModule BuildStructOrderMutateIr() => s_spanMutateLambda.ToIrModule();
+    public static IrModule BuildStructOrderTransformIr() => s_spanTransformLambda.ToIrModule();
+    public static IrModule BuildPromotedVec2Ir() => s_promotedVec2Lambda.ToIrModule();
+
+    // =========================================================================
+    // Setup & Parity Verification
+    // =========================================================================
 
     [GlobalSetup]
     public void Setup()
     {
         _lines = new BenchOrderLine[SpanLength];
         _mutateWork = new BenchOrderLine[SpanLength];
+        _transformOut = new BenchOrderSummary[SpanLength];
         _classLines = new BenchOrderLineClass[SpanLength];
+        _lookupIndices = new int[SingleOps];
         _vecX = new double[SingleOps];
         _vecY = new double[SingleOps];
+        _batchX = new double[BatchLength];
+        _batchY = new double[BatchLength];
+        _batchOut = new double[BatchLength];
 
         for (int i = 0; i < SpanLength; i++)
         {
@@ -155,34 +317,34 @@ public class DotNetInteropBenchmarks
                 IsTaxable = taxable,
                 Tier = tier,
             };
+            // Deterministic strided permutation across [0, SpanLength)
+            _lookupIndices[i] = (i * 257 + 13) & (SpanLength - 1);
             _vecX[i] = 1.5 + (i & 31) * 0.25;
             _vecY[i] = 2.0 + (i & 15) * 0.5;
         }
 
-        var compileOpts = new JitCompileOptions
+        for (int i = 0; i < BatchLength; i++)
+        {
+            _batchX[i] = 1.5 + (i % 64) * 0.25;
+            _batchY[i] = 2.0 + (i % 32) * 0.5;
+        }
+
+        _o2CompileOptions = new JitCompileOptions
         {
             Backend = JitBackendKind.NativeJit,
             Optimization = OptimizationLevel.O2,
         };
 
-        var buf = new BufferId(0);
         var taxRate = JitExpression.Parameter<double>("taxRate");
 
-        // 1. Single-struct pricing (Phase 1 UsingStruct -> acyclic SuppressGCTransition!)
-        var singleStructExpr = JitExpression.Lambda(
-            "single_struct_price",
-            JitExpression.UsingStruct<BenchOrderLine>(buf, writable: false, line =>
-            {
-                var net = JitExpression.Field(line, FPrice)
-                    * JitExpression.Convert(JitExpression.Field(line, FQty), JitType.Double)
-                    * (1.0 - JitExpression.Convert(JitExpression.Field(line, FDiscount), JitType.Double));
-                return JitExpression.Condition(JitExpression.Field(line, FTaxable), net * (1.0 + taxRate), net);
-            }),
-            taxRate);
-        _singleStructCompiled = singleStructExpr.Compile(compileOpts);
+        // 1. Single-struct pricing (Phase 1 UsingStruct -> acyclic SuppressGCTransition)
+        _singleStructCompiled = s_singleStructLambda.Compile(_o2CompileOptions);
         _singleStructHandle = _singleStructCompiled.CreateHandle();
 
-        // 1b. Pre-Phase-1 baseline: object + JitExpression.Invoke managed getters (baseline for Phase 2!)
+        // 1b. Indexed struct lookup (Phase 1 UsingStructElement -> overflow-safe non-pow2 stride)
+        _indexedStructCompiled = s_indexedStructLambda.Compile(_o2CompileOptions);
+
+        // 1c. Pre-Phase-1/Phase-2 baseline: object + JitExpression.Invoke managed getters
         var objParam = JitExpression.Parameter<BenchOrderLineClass>("line");
         var objNet = JitExpression.Invoke((BenchOrderLineClass l) => l.UnitPrice, objParam)
             * JitExpression.Convert(JitExpression.Invoke((BenchOrderLineClass l) => l.Quantity, objParam), JitType.Double)
@@ -193,35 +355,13 @@ public class DotNetInteropBenchmarks
                 objNet * (1.0 + taxRate),
                 objNet),
             objParam, taxRate);
-        _singleClassCallbackCompiled = singleClassExpr.Compile(compileOpts);
+        _singleClassCallbackCompiled = singleClassExpr.Compile(_o2CompileOptions);
 
-        // 2. 1,024-struct span aggregation (Phase 1 ForEachStruct + physically-promoted BenchAccumulator)
-        var acc = JitExpression.StructVariable<BenchAccumulator>("acc");
-        var lineNet = JitExpression.Variable<double>("lineNet");
-        var spanScanExpr = JitExpression.Lambda(
-            "struct_order_scan",
-            JitExpression.Block(
-                [acc],
-                JitExpression.ForEachStruct<BenchOrderLine>(buf, writable: false, line =>
-                    JitExpression.Block(
-                        [lineNet],
-                        JitExpression.Assign(
-                            lineNet,
-                            JitExpression.Field(line, FPrice)
-                            * JitExpression.Convert(JitExpression.Field(line, FQty), JitType.Double)
-                            * (1.0 - JitExpression.Convert(JitExpression.Field(line, FDiscount), JitType.Double))),
-                        JitExpression.IfThen(
-                            JitExpression.Field(line, FTaxable),
-                            JitExpression.MultiplyAssign(lineNet, 1.0 + taxRate)),
-                        JitExpression.AddAssign(JitExpression.Field(acc, FAccNet), lineNet),
-                        JitExpression.AddAssign(JitExpression.Field(acc, FAccQty), JitExpression.Field(line, FQty))),
-                    fuelPerIteration: 0),
-                JitExpression.Field(acc, FAccNet) + JitExpression.Convert(JitExpression.Field(acc, FAccQty), JitType.Double) * 0.01),
-            taxRate);
-        _spanScanCompiled = spanScanExpr.Compile(compileOpts);
+        // 2. 1,024-struct span aggregation (Phase 1 ForEachStruct + promoted BenchAccumulator)
+        _spanScanCompiled = s_spanScanLambda.Compile(_o2CompileOptions);
         _spanScanHandle = _spanScanCompiled.CreateHandle();
 
-        // 2b. Pre-Phase-1 baseline: scanning class array via JitExpression.Invoke per element
+        // 2b. Pre-Phase-1/Phase-2 baseline: scanning class array via JitExpression.Invoke per element
         var arrParam = JitExpression.Parameter<BenchOrderLineClass[]>("arr");
         var idx = JitExpression.Variable<int>("i");
         var len = JitExpression.Variable<int>("len");
@@ -250,50 +390,55 @@ public class DotNetInteropBenchmarks
                     fuelPerIteration: 0),
                 sumNet + JitExpression.Convert(sumQty, JitType.Double) * 0.01),
             arrParam, taxRate);
-        _spanCallbackCompiled = spanCallbackExpr.Compile(compileOpts);
+        _spanCallbackCompiled = spanCallbackExpr.Compile(_o2CompileOptions);
 
         // 3. 1,024-struct in-place mutation (Phase 1 writable ForEachStruct)
-        var spanMutateExpr = JitExpression.Lambda(
-            "struct_span_mutate",
-            JitExpression.Block(
-                JitExpression.ForEachStruct<BenchOrderLine>(buf, writable: true, line =>
-                    JitExpression.Block(
-                        JitExpression.IfThen(
-                            JitExpression.GreaterThan(JitExpression.Field(line, FTier), 1),
-                            JitExpression.Assign(
-                                JitExpression.Field(line, FPrice),
-                                JitExpression.Field(line, FPrice) * 1.0001)),
-                        JitExpression.PreIncrementAssign(JitExpression.Field(line, FQty))),
-                    fuelPerIteration: 0),
-                JitExpression.StructCount<BenchOrderLine>(buf)));
-        _spanMutateCompiled = spanMutateExpr.Compile(compileOpts);
+        _spanMutateCompiled = s_spanMutateLambda.Compile(_o2CompileOptions);
         _spanMutateHandle = _spanMutateCompiled.CreateHandle();
 
-        // 4. Pure scalar physical promotion (Vec2 -> Direct-F64 ABI)
-        var px = JitExpression.Parameter<double>("x");
-        var py = JitExpression.Parameter<double>("y");
-        var v = JitExpression.StructVariable<BenchVec2>("v");
-        var promotedVec2Expr = JitExpression.Func<double, double, double>(
-            JitExpression.Block(
-                [v],
-                JitExpression.Assign(v, JitExpression.NewStruct<BenchVec2>((FVecX, px * 1.5 + 0.25), (FVecY, py * 0.75 + 1.0))),
-                JitExpression.Sqrt(
-                    JitExpression.Field(v, FVecX) * JitExpression.Field(v, FVecX)
-                    + JitExpression.Field(v, FVecY) * JitExpression.Field(v, FVecY))),
-            px, py);
-        _promotedVec2Compiled = promotedVec2Expr.Compile(compileOpts);
+        // 4. 1,024-struct two-buffer transform (ReadOnlySpan<OrderLine> -> Span<OrderSummary> via StoreStruct)
+        _spanTransformCompiled = s_spanTransformLambda.Compile(_o2CompileOptions);
+        _spanTransformHandle = _spanTransformCompiled.CreateHandle();
+
+        // 5. Pure scalar physical promotion (Vec2 -> Direct-F64 ABI + columnar SIMD InvokeBatch)
+        _promotedVec2Compiled = s_promotedVec2Lambda.Compile(_o2CompileOptions);
+        _promotedVec2Handle = _promotedVec2Compiled.CreateHandle();
+        // Warm lazy SIMD batch kernel in Setup so steady-state batch throughput is measured cleanly
+        _promotedVec2Handle.InvokeBatch(_batchX, _batchY, _batchOut);
+        if (!_promotedVec2Handle.HasSimdBatchKernel)
+            throw new InvalidOperationException("Expected physically-promoted Vec2 expression to compile a native SIMD batch kernel at O2.");
 
         // Verify strict parity against C# direct baselines before timing
         double expectedSingle = SingleStruct_CSharp_Direct();
         BenchmarkWorkloads.VerifyParityF64Close("SingleStruct_UsingStruct", SingleStruct_MicroJit_UsingStruct(), expectedSingle, 1e-9);
         BenchmarkWorkloads.VerifyParityF64Close("SingleStruct_DelegateCallback", SingleStruct_MicroJit_DelegateCallback(), expectedSingle, 1e-9);
 
+        double expectedIndexed = IndexedStruct_CSharp_Direct();
+        BenchmarkWorkloads.VerifyParityF64Close("IndexedStruct_UsingStructElement", IndexedStruct_MicroJit_UsingStructElement(), expectedIndexed, 1e-9);
+
         double expectedScan = StructSpanScan_1024_CSharp_Direct();
         BenchmarkWorkloads.VerifyParityF64Close("StructSpanScan_ForEachStruct", StructSpanScan_1024_MicroJit_ForEachStruct(), expectedScan, 1e-9);
         BenchmarkWorkloads.VerifyParityF64Close("StructSpanScan_DelegateCallbacks", StructSpanScan_1024_MicroJit_DelegateCallbacks(), expectedScan, 1e-9);
 
+        var expectedTransform = new BenchOrderSummary[SpanLength];
+        int expTransCount = StructSpanTransform_1024_CSharp_Direct();
+        Array.Copy(_transformOut, expectedTransform, SpanLength);
+        Array.Clear(_transformOut);
+        int gotTransCount = StructSpanTransform_1024_MicroJit_StoreStruct();
+        BenchmarkWorkloads.VerifyParityI64("StructSpanTransform.Count", gotTransCount, expTransCount);
+        for (int i = 0; i < SpanLength; i++)
+        {
+            BenchmarkWorkloads.VerifyParityF64Close($"StructSpanTransform[{i}].NetTotal", _transformOut[i].NetTotal, expectedTransform[i].NetTotal, 1e-9);
+            BenchmarkWorkloads.VerifyParityI64($"StructSpanTransform[{i}].Quantity", _transformOut[i].Quantity, expectedTransform[i].Quantity);
+            if (_transformOut[i].WasTaxed != expectedTransform[i].WasTaxed || _transformOut[i].Tier != expectedTransform[i].Tier)
+                throw new InvalidOperationException($"StructSpanTransform[{i}] flag/tier mismatch.");
+        }
+
         double expectedVec = PromotedVec2_CSharp_Direct();
         BenchmarkWorkloads.VerifyParityF64Close("PromotedVec2_StructVariable", PromotedVec2_MicroJit_StructVariable(), expectedVec, 1e-9);
+
+        double expectedBatchLast = PromotedVec2Batch_4096_CSharp_Direct();
+        BenchmarkWorkloads.VerifyParityF64Close("PromotedVec2Batch_InvokeBatch", PromotedVec2Batch_4096_MicroJit_InvokeBatch(), expectedBatchLast, 1e-9);
     }
 
     [GlobalCleanup]
@@ -301,17 +446,21 @@ public class DotNetInteropBenchmarks
     {
         _singleStructHandle.Dispose();
         _singleStructCompiled.Dispose();
+        _indexedStructCompiled.Dispose();
         _singleClassCallbackCompiled.Dispose();
         _spanScanHandle.Dispose();
         _spanScanCompiled.Dispose();
         _spanCallbackCompiled.Dispose();
         _spanMutateHandle.Dispose();
         _spanMutateCompiled.Dispose();
+        _spanTransformHandle.Dispose();
+        _spanTransformCompiled.Dispose();
+        _promotedVec2Handle.Dispose();
         _promotedVec2Compiled.Dispose();
     }
 
     // -------------------------------------------------------------------------
-    // 1. Single-struct pricing (1,024 calls/invoke)
+    // 1. Single-struct pricing (UsingStruct<T>, 1,024 calls/invoke)
     // -------------------------------------------------------------------------
 
     [Benchmark(OperationsPerInvoke = SingleOps)]
@@ -345,6 +494,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark(OperationsPerInvoke = SingleOps)]
+    [BenchmarkCategory("pr")]
     public double SingleStruct_MicroJit_DelegateCallback()
     {
         var fn = _singleClassCallbackCompiled.Delegate;
@@ -356,7 +506,44 @@ public class DotNetInteropBenchmarks
     }
 
     // -------------------------------------------------------------------------
-    // 2. 1,024-struct span aggregation (ForEachStruct + promoted accumulator)
+    // 2. Dynamic-index struct element lookup (UsingStructElement<T>, 1,024 calls/invoke)
+    // -------------------------------------------------------------------------
+
+    [Benchmark(OperationsPerInvoke = SingleOps)]
+    public double IndexedStruct_CSharp_Direct()
+    {
+        double sum = 0.0;
+        ReadOnlySpan<BenchOrderLine> span = _lines;
+        var indices = _lookupIndices;
+        for (int i = 0; i < SingleOps; i++)
+            sum += PriceIndexedDirect(span, indices[i], TaxRate);
+        return sum;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static double PriceIndexedDirect(ReadOnlySpan<BenchOrderLine> span, int index, double taxRate)
+    {
+        ref readonly var line = ref span[index];
+        double net = line.UnitPrice * line.Quantity * (1.0 - (double)line.Discount);
+        return line.IsTaxable ? net * (1.0 + taxRate) : net;
+    }
+
+    [Benchmark(OperationsPerInvoke = SingleOps)]
+    [BenchmarkCategory("pr")]
+    public double IndexedStruct_MicroJit_UsingStructElement()
+    {
+        using var session = _indexedStructCompiled.CreateSession();
+        long taxBits = BitConverter.DoubleToInt64Bits(TaxRate);
+        double sum = 0.0;
+        ReadOnlySpan<BenchOrderLine> span = _lines;
+        var indices = _lookupIndices;
+        for (int i = 0; i < SingleOps; i++)
+            sum += session.InvokeF64WithReadOnlySpan(span, indices[i], taxBits);
+        return sum;
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. 1,024-struct span aggregation (ForEachStruct + promoted accumulator)
     // -------------------------------------------------------------------------
 
     [Benchmark]
@@ -382,11 +569,12 @@ public class DotNetInteropBenchmarks
         => _spanScanHandle.InvokeF64WithReadOnlySpan<BenchOrderLine>(_lines, BitConverter.DoubleToInt64Bits(TaxRate));
 
     [Benchmark]
+    [BenchmarkCategory("pr")]
     public double StructSpanScan_1024_MicroJit_DelegateCallbacks()
         => _spanCallbackCompiled.Delegate(_classLines, TaxRate);
 
     // -------------------------------------------------------------------------
-    // 3. 1,024-struct in-place span mutation
+    // 4. 1,024-struct in-place span mutation (writable ForEachStruct)
     // -------------------------------------------------------------------------
 
     [Benchmark]
@@ -409,7 +597,39 @@ public class DotNetInteropBenchmarks
         => (int)_spanMutateHandle.InvokeWithSpan<BenchOrderLine>(_mutateWork);
 
     // -------------------------------------------------------------------------
-    // 4. Pure scalar Vec2 physical promotion -> Direct-F64 ABI (1,024 calls/invoke)
+    // 5. 1,024-struct two-buffer transform (ForEachStruct + NewStruct + StoreStruct)
+    // -------------------------------------------------------------------------
+
+    [Benchmark]
+    public int StructSpanTransform_1024_CSharp_Direct()
+    {
+        ReadOnlySpan<BenchOrderLine> src = _lines;
+        Span<BenchOrderSummary> dst = _transformOut;
+        for (int i = 0; i < src.Length; i++)
+        {
+            ref readonly var line = ref src[i];
+            double net = line.UnitPrice * line.Quantity * (1.0 - (double)line.Discount);
+            if (line.IsTaxable)
+                net *= (1.0 + TaxRate);
+            dst[i] = new BenchOrderSummary
+            {
+                NetTotal = net,
+                Quantity = line.Quantity,
+                WasTaxed = line.IsTaxable,
+                Tier = line.Tier,
+            };
+        }
+        return src.Length;
+    }
+
+    [Benchmark]
+    [BenchmarkCategory("pr")]
+    public int StructSpanTransform_1024_MicroJit_StoreStruct()
+        => (int)_spanTransformHandle.InvokeWithReadAndWriteSpans<BenchOrderLine, BenchOrderSummary>(
+            _lines, _transformOut, BitConverter.DoubleToInt64Bits(TaxRate));
+
+    // -------------------------------------------------------------------------
+    // 6. Pure scalar Vec2 physical promotion -> Direct-F64 ABI (1,024 calls/invoke)
     // -------------------------------------------------------------------------
 
     [Benchmark(OperationsPerInvoke = SingleOps)]
@@ -441,5 +661,43 @@ public class DotNetInteropBenchmarks
         for (int i = 0; i < SingleOps; i++)
             sum += session.InvokeF64(xs[i], ys[i]);
         return sum;
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. Physical promotion -> Columnar SIMD InvokeBatch (4,096 elements)
+    // -------------------------------------------------------------------------
+
+    [Benchmark]
+    public double PromotedVec2Batch_4096_CSharp_Direct()
+    {
+        ReadOnlySpan<double> xs = _batchX;
+        ReadOnlySpan<double> ys = _batchY;
+        Span<double> dst = _batchOut;
+        for (int i = 0; i < dst.Length; i++)
+        {
+            var v = new BenchVec2 { X = xs[i] * 1.5 + 0.25, Y = ys[i] * 0.75 + 1.0 };
+            dst[i] = Math.Sqrt(v.X * v.X + v.Y * v.Y);
+        }
+        return dst[^1];
+    }
+
+    [Benchmark]
+    [BenchmarkCategory("pr")]
+    public double PromotedVec2Batch_4096_MicroJit_InvokeBatch()
+    {
+        _promotedVec2Handle.InvokeBatch(_batchX, _batchY, _batchOut);
+        return _batchOut[^1];
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. Expression-tree struct lowering + physical promotion + O2 compile latency/alloc
+    // -------------------------------------------------------------------------
+
+    [Benchmark]
+    [BenchmarkCategory("pr")]
+    public int Compile_StructOrderScan_O2()
+    {
+        using var compiled = s_spanScanLambda.Compile(_o2CompileOptions);
+        return compiled.MachineCodeBytes;
     }
 }

@@ -202,7 +202,15 @@ internal sealed class CodeBytesColumn : IColumn
             else if (method.Contains("_O3", StringComparison.Ordinal)) level = OptimizationLevel.O3;
             else if (method.Contains("_Os", StringComparison.Ordinal)) level = OptimizationLevel.Os;
             else if (method.Contains("_Oz", StringComparison.Ordinal)) level = OptimizationLevel.Oz;
-            else if (method.Contains("ForEachStruct", StringComparison.OrdinalIgnoreCase)) level = OptimizationLevel.O2;
+            else if (method.Contains("UsingStruct", StringComparison.OrdinalIgnoreCase)
+                || method.Contains("ForEachStruct", StringComparison.OrdinalIgnoreCase)
+                || method.Contains("StoreStruct", StringComparison.OrdinalIgnoreCase)
+                || method.Contains("StructVariable", StringComparison.OrdinalIgnoreCase)
+                || method.Contains("PromotedVec2", StringComparison.OrdinalIgnoreCase)
+                || method.Contains("StructOrderScan", StringComparison.OrdinalIgnoreCase))
+            {
+                level = OptimizationLevel.O2;
+            }
         }
 
         if (method.Contains("Wasm", StringComparison.OrdinalIgnoreCase))
@@ -221,6 +229,19 @@ internal sealed class CodeBytesColumn : IColumn
 
     private static IrModule? ResolveWorkload(string method)
     {
+        if (method.Contains("PromotedVec2", StringComparison.OrdinalIgnoreCase) && method.Contains("MicroJit", StringComparison.OrdinalIgnoreCase))
+            return BenchmarkWorkloads.PromotedVec2;
+        if (method.Contains("SingleStruct", StringComparison.OrdinalIgnoreCase) && method.Contains("UsingStruct", StringComparison.OrdinalIgnoreCase))
+            return BenchmarkWorkloads.SingleStructPrice;
+        if (method.Contains("IndexedStruct", StringComparison.OrdinalIgnoreCase) && method.Contains("UsingStructElement", StringComparison.OrdinalIgnoreCase))
+            return BenchmarkWorkloads.IndexedStructLookup;
+        if (method.Contains("StructOrderScan", StringComparison.OrdinalIgnoreCase)
+            || (method.Contains("ForEachStruct", StringComparison.OrdinalIgnoreCase) && method.Contains("SpanScan", StringComparison.OrdinalIgnoreCase)))
+            return BenchmarkWorkloads.StructOrderScan;
+        if (method.Contains("ForEachStruct", StringComparison.OrdinalIgnoreCase) && method.Contains("SpanMutate", StringComparison.OrdinalIgnoreCase))
+            return BenchmarkWorkloads.StructOrderMutate;
+        if (method.Contains("StoreStruct", StringComparison.OrdinalIgnoreCase) && method.Contains("SpanTransform", StringComparison.OrdinalIgnoreCase))
+            return BenchmarkWorkloads.StructOrderTransform;
         if (method.Contains("PricingExpr", StringComparison.OrdinalIgnoreCase) || method.Contains("InvokeBatch", StringComparison.OrdinalIgnoreCase))
             return BenchmarkWorkloads.PricingExpr;
         if (method.Contains("Transcendental", StringComparison.OrdinalIgnoreCase))
@@ -243,8 +264,6 @@ internal sealed class CodeBytesColumn : IColumn
             return BenchmarkWorkloads.TemplateRender;
         if (method.Contains("TwentyFunc", StringComparison.OrdinalIgnoreCase))
             return BenchmarkWorkloads.TwentyFunctions;
-        if (method.Contains("ForEachStruct", StringComparison.OrdinalIgnoreCase) && method.Contains("SpanScan", StringComparison.OrdinalIgnoreCase))
-            return BenchmarkWorkloads.StructOrderScan;
         return null;
     }
 }
