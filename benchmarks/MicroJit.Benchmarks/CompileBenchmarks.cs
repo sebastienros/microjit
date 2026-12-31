@@ -21,6 +21,10 @@ public class CompileNativeBenchmarks
     public void Setup()
     {
         _options = BenchmarkCompat.CreateOptions(JitBackendKind.NativeJit, Level);
+        BenchmarkPresets.WarmupTier1(() =>
+        {
+            using var mod = JitCompiler.Compile(BenchmarkWorkloads.CallGraph, _options);
+        });
     }
 
     [Benchmark]
@@ -84,6 +88,9 @@ public class CompileWasmAndIrBenchmarks
     {
 #if !MICROJIT_LEGACY_BASE
         _opt = OptimizationOptions.FromLevel(Level);
+        BenchmarkPresets.WarmupTier1(() => _ = JitCompiler.EmitWasmModule(BenchmarkWorkloads.CallGraph, _opt));
+#else
+        BenchmarkPresets.WarmupTier1(() => _ = JitCompiler.EmitWasmModule(BenchmarkWorkloads.CallGraph));
 #endif
     }
 

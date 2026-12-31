@@ -24,6 +24,31 @@ internal static class BenchmarkPresets
     public static bool IsSmokeMode =>
         string.Equals(Environment.GetEnvironmentVariable(ModeEnvVar), "smoke", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// Drives RyuJIT tiered compilation / Dynamic PGO past Tier-0 before BenchmarkDotNet's Pilot stage
+    /// so compile-latency benchmarks select a consistent InvokeCount and measure converged Tier-1 throughput
+    /// rather than ramping down mid-measurement. Skipped in smoke mode to keep dry runs fast.
+    /// </summary>
+    public static void WarmupTier1(Action action, int callsPerWave = 40, int waves = 3)
+    {
+        if (IsSmokeMode)
+            return;
+
+        // CoreCLR Dynamic PGO promotes in ~100ms call-counting waves (threshold = 30 calls):
+        //   Initial calls -> Tier-0 -> (+100ms, 30+ calls) -> Tier-0-Instrumented -> (+100ms, 30+ calls) -> Tier-1-PGO.
+        // Spaced bursts let the background JIT thread finish all promotion waves before BDN's Pilot stage.
+        for (int i = 0; i < 4; i++)
+            action();
+
+        for (int w = 0; w < waves; w++)
+        {
+            Thread.Sleep(120);
+            for (int i = 0; i < callsPerWave; i++)
+                action();
+        }
+        Thread.Sleep(80);
+    }
+
 #if MICROJIT_LEGACY_BASE
     public static IEnumerable<OptimizationLevel> AllLevels => [OptimizationLevel.O1];
     public static IEnumerable<OptimizationLevel> SpeedLevels => [OptimizationLevel.O1];
@@ -83,12 +108,14 @@ internal static class MicroJitBenchmarkConfig
         if (string.Equals(mode, "pr", StringComparison.OrdinalIgnoreCase))
         {
             // Tuned out-of-process job for PR regression checks:
-            // fresh process isolation per benchmark, 8 measured iterations (~100ms each) for Mann-Whitney U power,
-            // completing the curated PR suite in ~2-3 min per commit on GitHub-hosted runners.
+            // fresh process isolation per benchmark, adaptive warmup (4..12) so RyuJIT Dynamic PGO converges
+            // on compile benchmarks while steady runtime kernels finish in 4 warmups, and 8 measured iterations
+            // (~100ms each) for Mann-Whitney U power.
             var prJob = Job.Default
                 .WithId("PR")
                 .WithLaunchCount(1)
-                .WithWarmupCount(3)
+                .WithMinWarmupCount(4)
+                .WithMaxWarmupCount(12)
                 .WithIterationCount(8)
                 .WithMinIterationTime(TimeInterval.FromMilliseconds(100))
                 .WithArguments(buildArgs)

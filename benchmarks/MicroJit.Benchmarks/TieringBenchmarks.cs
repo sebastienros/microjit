@@ -90,6 +90,11 @@ public class TieringAndStartupBenchmarks
                 UnitPrice = 15.0 + i * 1.5,
             };
         }
+
+        BenchmarkPresets.WarmupTier1(() =>
+        {
+            using var mod = JitCompiler.Compile(BenchmarkWorkloads.TwentyFunctions, _o2Opts);
+        }, callsPerWave: 35, waves: 3);
 #endif
     }
 

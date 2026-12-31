@@ -1892,6 +1892,26 @@ public class DotNetInteropBenchmarks
     // 9. Expression-tree lowering + O2 compile latency/alloc (Phases 1-4)
     // -------------------------------------------------------------------------
 
+    [GlobalSetup(Targets = [
+        nameof(Compile_StructOrderScan_O2),
+        nameof(Compile_PolymorphicOrderScan_O2),
+        nameof(Compile_RefFieldMutate_O2),
+        nameof(Compile_RefArraySwap_O2),
+        nameof(Compile_EmbeddedStructInClass_O2),
+    ])]
+    public void SetupCompileBenchmarks()
+    {
+        Setup();
+        BenchmarkPresets.WarmupTier1(() =>
+        {
+            using var c1 = s_spanScanLambda.Compile(_o2CompileOptions);
+            using var c2 = s_polyScanLambda.Compile(_o2CompileOptions);
+            using var c3 = s_refFieldMutateLambda.Compile(_o2CompileOptions);
+            using var c4 = s_refArraySwapLambda.Compile(_o2CompileOptions);
+            using var c5 = s_embeddedStructInClassLambda.Compile(_o2CompileOptions);
+        }, callsPerWave: 35, waves: 3);
+    }
+
     [Benchmark]
     [BenchmarkCategory("pr")]
     public int Compile_StructOrderScan_O2()
