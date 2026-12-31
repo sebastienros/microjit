@@ -598,6 +598,9 @@ internal static unsafe class BuiltInRuntimeHelpers
     public static nint* NativeTablePtr => (nint*)s_nativeTablePtr;
     public static nint* TablePtr => NativeTablePtr;
     public static bool UsingNativeScanStubs => s_x64Stubs is not null || s_arm64Stubs is not null;
+    public static bool UsingNativeArrayWriteBarrierStub
+        => (s_x64Stubs is not null && s_x64Stubs.WriteBarrierArrayElem != 0)
+        || (s_arm64Stubs is not null && s_arm64Stubs.WriteBarrierArrayElem != 0);
 
     private static Backends.X64.X64ScanStubs.StubTable? TryBuildX64Stubs()
     {
@@ -635,6 +638,8 @@ internal static unsafe class BuiltInRuntimeHelpers
         tbl[BuiltInHelperIndex.CopyDataToBuf] = (nint)(delegate* unmanaged<NativeExecContext*, long, long, int, long>)&CopyDataToBuf;
         tbl[BuiltInHelperIndex.FloorF32] = (nint)(delegate* unmanaged<NativeExecContext*, long, long, long, long>)&FloorF32;
         tbl[BuiltInHelperIndex.CeilF32] = (nint)(delegate* unmanaged<NativeExecContext*, long, long, long, long>)&CeilF32;
+        tbl[BuiltInHelperIndex.WriteBarrierObj] = ClrObjectLayout.WriteBarrierFunctionPointer;
+        tbl[BuiltInHelperIndex.WriteBarrierArrayElem] = 0;
         return tbl;
     }
 
@@ -651,6 +656,7 @@ internal static unsafe class BuiltInRuntimeHelpers
             tbl[BuiltInHelperIndex.SkipCharBitmapU16] = s_x64Stubs.SkipCharBitmapU16;
             tbl[BuiltInHelperIndex.FindByteU8] = s_x64Stubs.FindByteU8;
             tbl[BuiltInHelperIndex.CopyDataToBuf] = s_x64Stubs.CopyDataToBuf;
+            tbl[BuiltInHelperIndex.WriteBarrierArrayElem] = s_x64Stubs.WriteBarrierArrayElem;
         }
         else if (s_arm64Stubs is not null)
         {
@@ -662,6 +668,7 @@ internal static unsafe class BuiltInRuntimeHelpers
             tbl[BuiltInHelperIndex.SkipCharBitmapU16] = s_arm64Stubs.SkipCharBitmapU16;
             tbl[BuiltInHelperIndex.FindByteU8] = s_arm64Stubs.FindByteU8;
             tbl[BuiltInHelperIndex.CopyDataToBuf] = s_arm64Stubs.CopyDataToBuf;
+            tbl[BuiltInHelperIndex.WriteBarrierArrayElem] = s_arm64Stubs.WriteBarrierArrayElem;
         }
         return tbl;
     }
@@ -737,6 +744,7 @@ internal static unsafe class BuiltInRuntimeHelpers
         => (uint)BitConverter.SingleToInt32Bits(MathF.Ceiling(BitConverter.Int32BitsToSingle((int)floatBits)));
 #else
     public static bool UsingNativeScanStubs => false;
+    public static bool UsingNativeArrayWriteBarrierStub => false;
 #endif
 
 #if NET8_0_OR_GREATER

@@ -651,6 +651,9 @@ internal static unsafe class IrInterpreter
                 case IrOp.ObjStoreF64:
                     Unsafe.WriteUnaligned(ref GetObjFieldRef(objValues![ins.Src0]!, ins.Imm), values[ins.Src1]);
                     break;
+                case IrOp.ObjStoreObj:
+                    Unsafe.As<byte, object?>(ref GetObjFieldRef(objValues![ins.Src0]!, ins.Imm)) = objValues![ins.Src1];
+                    break;
 
                 case IrOp.ObjSliceWindow:
                 {
@@ -790,6 +793,18 @@ internal static unsafe class IrInterpreter
                     else
                         Unsafe.WriteUnaligned((byte*)(nuint)values[ins.Src0] + (int)ins.Imm, values[ins.Src1]);
                     break;
+                case IrOp.WindowStoreObj:
+                {
+                    object arrObj = windowObjs![ins.Src0]!;
+                    object? valObj = objValues![ins.Src1];
+                    if (!ClrObjectLayout.IsArrayElementAssignableManaged(arrObj, valObj))
+                    {
+                        ctx->TrapCode = (int)TrapKind.TypeMismatch;
+                        return 0;
+                    }
+                    Unsafe.As<byte, object?>(ref GetObjFieldRef(arrObj, windowBaseOffsets![ins.Src0] + ins.Imm)) = valObj;
+                    break;
+                }
 
                 // --- Const Data ---
                 case IrOp.DataLen:

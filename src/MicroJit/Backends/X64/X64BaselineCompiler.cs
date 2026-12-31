@@ -1084,9 +1084,15 @@ internal static class X64BaselineCompiler
                 && (uint)ins.Aux < (uint)unmanagedHelpers.Length
                 && unmanagedHelpers[ins.Aux] != 0;
 
+            bool isNullRefStore = ins.Op is IrOp.ObjStoreObj or IrOp.WindowStoreObj
+                && (uint)ins.Src1 < (uint)valCount
+                && defIndex[ins.Src1] >= 0
+                && instrs[defIndex[ins.Src1]].Op == IrOp.ConstNullObj;
+
             bool isBuiltInHelperCall = (ins.Op == IrOp.CallHelper && !isUnmanagedHelperCall)
                 || ins.Op is IrOp.MatchBytes or IrOp.CopyDataToBuf or IrOp.FindCharU16 or IrOp.FindCharRangeU16 or IrOp.FindCharBitmapU16
                     or IrOp.SkipCharRangeU16 or IrOp.SkipCharBitmapU16 or IrOp.FindByteU8
+                || (!isNullRefStore && ins.Op is IrOp.ObjStoreObj or IrOp.WindowStoreObj)
                 || (!hasSse41 && ins.Op is IrOp.FloorF64 or IrOp.CeilF64 or IrOp.FloorF32 or IrOp.CeilF32);
 
             if (ins.Op is IrOp.BufLen or IrOp.BufLoadU8 or IrOp.BufLoadU16 or IrOp.BufLoadI32 or IrOp.BufLoadI64 or IrOp.BufLoadF32 or IrOp.BufLoadF64
@@ -1177,12 +1183,12 @@ internal static class X64BaselineCompiler
                 case IrOp.WindowStoreU8: case IrOp.WindowStoreU16: case IrOp.WindowStoreI32: case IrOp.WindowStoreI64:
                 case IrOp.WindowStoreF32: case IrOp.WindowStoreF64:
                 case IrOp.ObjStoreU8: case IrOp.ObjStoreU16: case IrOp.ObjStoreI32: case IrOp.ObjStoreI64:
-                case IrOp.ObjStoreF32: case IrOp.ObjStoreF64:
+                case IrOp.ObjStoreF32: case IrOp.ObjStoreF64: case IrOp.ObjStoreObj:
                 case IrOp.ObjSliceWindow:
                     MarkUse(ins.Src0, i, vals, lastUseIndex, valWeights, curWeight);
                     MarkUse(ins.Src1, i, vals, lastUseIndex, valWeights, curWeight);
                     break;
-                default:
+                default: // includes ternary WindowStoreObj (Src0=win, Src1=val, Src2=arrayObj)
                     MarkUse(ins.Src0, i, vals, lastUseIndex, valWeights, curWeight);
                     MarkUse(ins.Src1, i, vals, lastUseIndex, valWeights, curWeight);
                     MarkUse(ins.Src2, i, vals, lastUseIndex, valWeights, curWeight);
@@ -1484,12 +1490,12 @@ internal static class X64BaselineCompiler
                     case IrOp.WindowStoreU8: case IrOp.WindowStoreU16: case IrOp.WindowStoreI32: case IrOp.WindowStoreI64:
                     case IrOp.WindowStoreF32: case IrOp.WindowStoreF64:
                     case IrOp.ObjStoreU8: case IrOp.ObjStoreU16: case IrOp.ObjStoreI32: case IrOp.ObjStoreI64:
-                    case IrOp.ObjStoreF32: case IrOp.ObjStoreF64:
+                    case IrOp.ObjStoreF32: case IrOp.ObjStoreF64: case IrOp.ObjStoreObj:
                     case IrOp.ObjSliceWindow:
                         ReleaseGprTracking(ins.Src0, i, valCount, isTrackedLive, lastUseIndex, ref curLiveGprs);
                         ReleaseGprTracking(ins.Src1, i, valCount, isTrackedLive, lastUseIndex, ref curLiveGprs);
                         break;
-                    default:
+                    default: // includes ternary WindowStoreObj (Src0=win, Src1=val, Src2=arrayObj)
                         ReleaseGprTracking(ins.Src0, i, valCount, isTrackedLive, lastUseIndex, ref curLiveGprs);
                         ReleaseGprTracking(ins.Src1, i, valCount, isTrackedLive, lastUseIndex, ref curLiveGprs);
                         ReleaseGprTracking(ins.Src2, i, valCount, isTrackedLive, lastUseIndex, ref curLiveGprs);
@@ -5362,6 +5368,35 @@ internal static class X64BaselineCompiler
                     asm.MovsdStore(baseReg, (int)ins.Imm, src);
                     break;
                 }
+                case IrOp.WindowStoreObj:
+                {
+                    bool isConstNull = ((uint)ins.Src1 < (uint)valCount && defIndex[ins.Src1] >= 0 && instrs[defIndex[ins.Src1]].Op == IrOp.ConstNullObj)
+                        || (IsConstI64(ins.Src1, out long cVal) && cVal == 0);
+                    if (isConstNull)
+                    {
+                        FreeValueIfDead(ins.Src1);
+                        FreeValueIfDead(ins.Src2);
+                        X64Reg baseReg = LoadWindowBase(ins.Src0);
+                        asm.MovStoreMem64Imm32(baseReg, (int)ins.Imm, 0);
+                        break;
+                    }
+                    LoadGprInto(ins.Src2, Tmp0, true); // arrayObj
+                    LoadGprInto(ins.Src0, Tmp1, true); // window base
+                    if ((int)ins.Imm != 0)
+                        asm.Lea(Tmp1, Tmp1, (int)ins.Imm); // slotAddr
+                    LoadGprInto(ins.Src1, Tmp2, true); // valueObj
+                    SpillAllLiveRegs();
+                    int lblNull = asm.CreateLabel();
+                    int lblDone = asm.CreateLabel();
+                    asm.Test64(Tmp2, Tmp2);
+                    asm.Jcc(X64Cond.E, lblNull);
+                    EmitCallBuiltInHelper(BuiltInHelperIndex.WriteBarrierArrayElem);
+                    asm.Jmp(lblDone);
+                    asm.BindLabel(lblNull);
+                    asm.MovStoreMem64Imm32(Tmp1, 0, 0);
+                    asm.BindLabel(lblDone);
+                    break;
+                }
 
                 // --- Cooperative Managed Object Access (CheckNotNull, Direct Field Loads/Stores, String/Array Slice Windows) ---
                 case IrOp.CheckNotNull:
@@ -5602,6 +5637,45 @@ internal static class X64BaselineCompiler
                     var src = GetXmmOrLoad(ins.Src1, FpTmp0);
                     X64Reg baseReg = LoadWindowBase(ins.Src0);
                     asm.MovsdStore(baseReg, (int)ins.Imm, src);
+                    break;
+                }
+                case IrOp.ObjStoreObj:
+                {
+                    bool isConstNull = ((uint)ins.Src1 < (uint)valCount && defIndex[ins.Src1] >= 0 && instrs[defIndex[ins.Src1]].Op == IrOp.ConstNullObj)
+                        || (IsConstI64(ins.Src1, out long cVal) && cVal == 0);
+                    if (isConstNull)
+                    {
+                        FreeValueIfDead(ins.Src1);
+                        X64Reg baseReg = LoadWindowBase(ins.Src0);
+                        asm.MovStoreMem64Imm32(baseReg, (int)ins.Imm, 0);
+                        break;
+                    }
+                    LoadGprInto(ins.Src0, Tmp0, true); // objBase
+                    LoadGprInto(ins.Src1, Tmp1, true); // valueObj
+                    if ((int)ins.Imm != 0)
+                        asm.Lea(Tmp0, Tmp0, (int)ins.Imm); // slotAddr
+                    SpillAllLiveRegs();
+                    int lblNull = asm.CreateLabel();
+                    int lblDone = asm.CreateLabel();
+                    asm.Test64(Tmp1, Tmp1);
+                    asm.Jcc(X64Cond.E, lblNull);
+                    if (isWindows)
+                    {
+                        // Order matters: Tmp1 == Rcx, so copy Tmp1 -> Rdx BEFORE overwriting Rcx with Tmp0!
+                        asm.Mov64(X64Reg.Rdx, Tmp1);
+                        asm.Mov64(X64Reg.Rcx, Tmp0);
+                    }
+                    else
+                    {
+                        asm.Mov64(X64Reg.Rdi, Tmp0);
+                        asm.Mov64(X64Reg.Rsi, Tmp1);
+                    }
+                    asm.MovLoad64(Tmp4, RegCtx, NativeExecContext.OffsetBuiltInHelpers);
+                    asm.CallMem(Tmp4, BuiltInHelperIndex.WriteBarrierObj * 8);
+                    asm.Jmp(lblDone);
+                    asm.BindLabel(lblNull);
+                    asm.MovStoreMem64Imm32(Tmp0, 0, 0);
+                    asm.BindLabel(lblDone);
                     break;
                 }
                 case IrOp.ObjSliceWindow:

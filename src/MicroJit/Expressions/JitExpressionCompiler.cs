@@ -296,8 +296,8 @@ internal static class JitExpressionCompiler
         // Pre-scanned metadata (lazily allocated only when mutated params, labels, or promoted structs exist)
         private HashSet<JitParameterExpression>? _mutatedParams;
         private Dictionary<JitLabelTarget, LabelSlot>? _labels;
-        private Dictionary<JitParameterExpression, List<JitField>>? _structTouchedFields;
-        private List<(JitParameterExpression Dest, JitParameterExpression Src)>? _structCopyEdges;
+        private Dictionary<JitParameterExpression, List<PromotedFieldDesc>>? _structTouchedFields;
+        private List<StructCopyEdge>? _structCopyEdges;
 
         // Lexical variable scopes (lazily allocated when locals/windows/structs or mutated params exist)
         private Dictionary<JitParameterExpression, VarBinding>? _vars;
@@ -314,7 +314,19 @@ internal static class JitExpressionCompiler
 
         private readonly record struct StructFieldKey(int ByteOffset, JitFieldStorageKind StorageKind);
 
-        private readonly record struct PromotedFieldSlot(JitField Field, LocalSlot Local);
+        private readonly record struct PromotedFieldDesc(int ByteOffset, int ByteSize, JitFieldStorageKind StorageKind, JitType JitType, JitField Field);
+
+        private readonly record struct PromotedFieldSlot(PromotedFieldDesc Desc, LocalSlot Local);
+
+        private readonly record struct StructCopyEdge(JitParameterExpression Dest, JitParameterExpression Src, int SrcBaseOffset);
+
+        private enum FieldChainRootKind : byte { Object, Window, StructVar, NewStruct }
+
+        private readonly record struct ResolvedFieldChain(
+            FieldChainRootKind RootKind,
+            JitExpression RootExpr,
+            int TotalOffset,
+            JitField LeafField);
 
         public FunctionLowerer(
             IrFunctionBuilder fn,
@@ -366,23 +378,46 @@ internal static class JitExpressionCompiler
             }
         }
 
-        private void RecordStructField(JitParameterExpression structVar, JitField field)
+        private static ResolvedFieldChain ResolveFieldChain(JitFieldAccessExpression fa)
+        {
+            int totalOffset = 0;
+            JitFieldAccessExpression cur = fa;
+            while (cur.Field.IsValueTypeOwner && cur.Target is JitFieldAccessExpression parent)
+            {
+                totalOffset = checked(totalOffset + cur.Field.ByteOffset);
+                cur = parent;
+            }
+
+            totalOffset = checked(totalOffset + cur.Field.ByteOffset);
+            if (!cur.Field.IsValueTypeOwner)
+                return new ResolvedFieldChain(FieldChainRootKind.Object, cur.Target, totalOffset, fa.Field);
+
+            return cur.Target switch
+            {
+                JitParameterExpression { Type: JitType.BufferWindow } wp => new ResolvedFieldChain(FieldChainRootKind.Window, wp, totalOffset, fa.Field),
+                JitParameterExpression { Type: JitType.Struct } sp => new ResolvedFieldChain(FieldChainRootKind.StructVar, sp, totalOffset, fa.Field),
+                JitNewStructExpression ns => new ResolvedFieldChain(FieldChainRootKind.NewStruct, ns, totalOffset, fa.Field),
+                _ => throw new NotSupportedException($"Unsupported field access target '{cur.Target}'."),
+            };
+        }
+
+        private void RecordStructField(JitParameterExpression structVar, int byteOffset, JitField field)
         {
             _structTouchedFields ??= new(ReferenceEqualityComparer.Instance);
             if (!_structTouchedFields.TryGetValue(structVar, out var list))
             {
-                list = new List<JitField>(4);
+                list = new List<PromotedFieldDesc>(4);
                 _structTouchedFields[structVar] = list;
             }
 
             for (int i = 0; i < list.Count; i++)
             {
                 var existing = list[i];
-                if (existing.ByteOffset == field.ByteOffset && existing.StorageKind == field.StorageKind)
+                if (existing.ByteOffset == byteOffset && existing.StorageKind == field.StorageKind)
                     return;
             }
 
-            list.Add(field);
+            list.Add(new PromotedFieldDesc(byteOffset, field.ByteSize, field.StorageKind, field.JitType, field));
         }
 
         private void FinalizeStructPromotion()
@@ -390,7 +425,7 @@ internal static class JitExpressionCompiler
             if (_structTouchedFields is null)
                 return;
 
-            // Propagate demanded fields backwards across struct-to-struct copy edges (dest = src)
+            // Propagate demanded fields backwards across struct-to-struct copy edges (dest = src or dest = src.Nested)
             if (_structCopyEdges is not null)
             {
                 bool changed = true;
@@ -399,16 +434,16 @@ internal static class JitExpressionCompiler
                     changed = false;
                     for (int e = 0; e < _structCopyEdges.Count; e++)
                     {
-                        var (dest, src) = _structCopyEdges[e];
-                        if (!_structTouchedFields.TryGetValue(dest, out var destFields))
+                        var edge = _structCopyEdges[e];
+                        if (!_structTouchedFields.TryGetValue(edge.Dest, out var destFields))
                             continue;
 
                         for (int i = 0; i < destFields.Count; i++)
                         {
                             var f = destFields[i];
-                            int before = _structTouchedFields.TryGetValue(src, out var srcFields) ? srcFields.Count : 0;
-                            RecordStructField(src, f);
-                            if (_structTouchedFields[src].Count > before)
+                            int before = _structTouchedFields.TryGetValue(edge.Src, out var srcFields) ? srcFields.Count : 0;
+                            RecordStructField(edge.Src, checked(edge.SrcBaseOffset + f.ByteOffset), f.Field);
+                            if (_structTouchedFields[edge.Src].Count > before)
                                 changed = true;
                         }
                     }
@@ -428,7 +463,7 @@ internal static class JitExpressionCompiler
                         if (a.ByteOffset < b.ByteOffset + b.ByteSize && b.ByteOffset < a.ByteOffset + a.ByteSize)
                         {
                             throw new NotSupportedException(
-                                $"Physically-promoted struct local '{kvp.Key}' accesses overlapping fields '{a}' and '{b}'. " +
+                                $"Physically-promoted struct local '{kvp.Key}' accesses overlapping fields '{a.Field}' and '{b.Field}'. " +
                                 "Overlapping [FieldOffset] union fields must be accessed through a buffer window (UsingStruct / UsingStructElement).");
                         }
                     }
@@ -457,7 +492,15 @@ internal static class JitExpressionCompiler
                         if (bp.Type == JitType.Struct)
                         {
                             if (b.Right is JitParameterExpression rp && rp.Type == JitType.Struct)
-                                (_structCopyEdges ??= new()).Add((bp, rp));
+                            {
+                                (_structCopyEdges ??= new()).Add(new StructCopyEdge(bp, rp, 0));
+                            }
+                            else if (b.Right is JitFieldAccessExpression rfa && rfa.Field.StorageKind == JitFieldStorageKind.Struct)
+                            {
+                                var chain = ResolveFieldChain(rfa);
+                                if (chain.RootKind == FieldChainRootKind.StructVar)
+                                    (_structCopyEdges ??= new()).Add(new StructCopyEdge(bp, (JitParameterExpression)chain.RootExpr, chain.TotalOffset));
+                            }
                         }
                         else
                         {
@@ -559,8 +602,12 @@ internal static class JitExpressionCompiler
                     break;
 
                 case JitFieldAccessExpression fa:
-                    if (fa.Target is JitParameterExpression sp && sp.Type == JitType.Struct)
-                        RecordStructField(sp, fa.Field);
+                    if (fa.Field.StorageKind != JitFieldStorageKind.Struct)
+                    {
+                        var chain = ResolveFieldChain(fa);
+                        if (chain.RootKind == FieldChainRootKind.StructVar)
+                            RecordStructField((JitParameterExpression)chain.RootExpr, chain.TotalOffset, fa.Field);
+                    }
                     PreScan(fa.Target);
                     break;
 
@@ -584,7 +631,16 @@ internal static class JitExpressionCompiler
                     if (st.Value is JitParameterExpression stVar && stVar.Type == JitType.Struct)
                     {
                         foreach (var f in st.Fields)
-                            RecordStructField(stVar, f);
+                            RecordStructField(stVar, f.ByteOffset, f);
+                    }
+                    else if (st.Value is JitFieldAccessExpression stFa && stFa.Field.StorageKind == JitFieldStorageKind.Struct)
+                    {
+                        var chain = ResolveFieldChain(stFa);
+                        if (chain.RootKind == FieldChainRootKind.StructVar)
+                        {
+                            foreach (var f in st.Fields)
+                                RecordStructField((JitParameterExpression)chain.RootExpr, checked(chain.TotalOffset + f.ByteOffset), f);
+                        }
                     }
                     PreScan(st.Value);
                     break;
@@ -1369,10 +1425,10 @@ internal static class JitExpressionCompiler
                         {
                             for (int fIdx = 0; fIdx < touched.Count; fIdx++)
                             {
-                                var field = touched[fIdx];
-                                var slot = DeclareLocal(field.JitType);
+                                var desc = touched[fIdx];
+                                var slot = DeclareLocal(desc.JitType);
                                 StoreDefaultLocal(slot);
-                                fieldMap[new StructFieldKey(field.ByteOffset, field.StorageKind)] = new PromotedFieldSlot(field, slot);
+                                fieldMap[new StructFieldKey(desc.ByteOffset, desc.StorageKind)] = new PromotedFieldSlot(desc, slot);
                             }
                         }
                         _structLocals[v] = fieldMap;
@@ -1858,93 +1914,112 @@ internal static class JitExpressionCompiler
 
         private IrValue EmitFieldAccess(JitFieldAccessExpression fa, bool needValue)
         {
-            if (!fa.Field.IsValueTypeOwner)
-            {
-                var targetVal = Emit(fa.Target, needValue: true);
-                if (_terminated) return IrValue.None;
-                var nonNull = _fn.CheckNotNull(AsObj(targetVal));
-                return needValue ? EmitObjFieldLoad(nonNull, fa.Field) : IrValue.None;
-            }
+            if (fa.Field.StorageKind == JitFieldStorageKind.Struct)
+                throw new NotSupportedException(
+                    $"Embedded struct field '{fa.Field}' cannot be evaluated directly as a scalar; access a sub-field via JitExpression.Field, assign it to a StructVariable<T>, or pass it to StoreStruct.");
 
-            if (fa.Target is JitNewStructExpression ns)
+            var chain = ResolveFieldChain(fa);
+            switch (chain.RootKind)
             {
-                IrValue matched = IrValue.None;
-                bool found = false;
-                var targetKey = new StructFieldKey(fa.Field.ByteOffset, fa.Field.StorageKind);
-
-                for (int i = 0; i < ns.Initializers.Length; i++)
+                case FieldChainRootKind.Object:
                 {
-                    var init = ns.Initializers[i];
-                    var key = new StructFieldKey(init.Field.ByteOffset, init.Field.StorageKind);
-                    bool isMatch = key == targetKey;
-                    if (!isMatch && FieldsOverlap(init.Field, fa.Field))
-                    {
-                        throw new NotSupportedException(
-                            $"Cannot read field '{fa.Field}' from NewStruct<{ns.StructType.Name}> initialized with overlapping field '{init.Field}'. " +
-                            "Overlapping [FieldOffset] union fields must be accessed through a buffer window (UsingStruct / UsingStructElement).");
-                    }
-                    var v = Emit(init.Value, needValue: needValue && isMatch);
+                    var targetVal = Emit(chain.RootExpr, needValue: true);
                     if (_terminated) return IrValue.None;
-                    if (isMatch && needValue)
-                    {
-                        matched = NormalizeFieldValueForStorage(fa.Field.StorageKind, v);
-                        found = true;
-                    }
+                    var nonNull = _fn.CheckNotNull(AsObj(targetVal));
+                    return needValue ? EmitObjStorageLoad(nonNull, chain.TotalOffset, fa.Field.StorageKind) : IrValue.None;
                 }
 
-                if (!needValue) return IrValue.None;
-                return found ? matched : EmitScalarDefault(fa.Field.JitType);
-            }
-
-            if (fa.Target is JitParameterExpression p)
-            {
-                if (p.Type == JitType.BufferWindow)
+                case FieldChainRootKind.Window:
                 {
-                    var win = GetBoundWindow(p);
-                    return needValue ? EmitWindowFieldLoad(win, fa.Field) : IrValue.None;
+                    var win = GetBoundWindow((JitParameterExpression)chain.RootExpr);
+                    return needValue ? EmitWindowStorageLoad(win, chain.TotalOffset, fa.Field.StorageKind) : IrValue.None;
                 }
 
-                if (p.Type == JitType.Struct)
+                case FieldChainRootKind.StructVar:
                 {
-                    var map = GetPromotedStructLocals(p);
+                    var map = GetPromotedStructLocals((JitParameterExpression)chain.RootExpr);
                     if (!needValue) return IrValue.None;
-                    var key = new StructFieldKey(fa.Field.ByteOffset, fa.Field.StorageKind);
+                    var key = new StructFieldKey(chain.TotalOffset, fa.Field.StorageKind);
                     return map.TryGetValue(key, out var promoted)
                         ? LoadLocal(promoted.Local)
                         : EmitScalarDefault(fa.Field.JitType);
                 }
-            }
 
-            throw new NotSupportedException($"Unsupported field access target '{fa.Target}'.");
+                case FieldChainRootKind.NewStruct:
+                {
+                    var ns = (JitNewStructExpression)chain.RootExpr;
+                    IrValue matched = IrValue.None;
+                    bool found = false;
+                    var targetKey = new StructFieldKey(chain.TotalOffset, fa.Field.StorageKind);
+
+                    for (int i = 0; i < ns.Initializers.Length; i++)
+                    {
+                        var init = ns.Initializers[i];
+                        var key = new StructFieldKey(init.Field.ByteOffset, init.Field.StorageKind);
+                        bool isMatch = key == targetKey;
+                        if (!isMatch && RangesOverlap(init.Field.ByteOffset, init.Field.ByteSize, chain.TotalOffset, fa.Field.ByteSize))
+                        {
+                            throw new NotSupportedException(
+                                $"Cannot read field '{fa.Field}' from NewStruct<{ns.StructType.Name}> initialized with overlapping field '{init.Field}'. " +
+                                "Overlapping [FieldOffset] union fields must be accessed through a buffer window (UsingStruct / UsingStructElement).");
+                        }
+                        var v = Emit(init.Value, needValue: needValue && isMatch);
+                        if (_terminated) return IrValue.None;
+                        if (isMatch && needValue)
+                        {
+                            matched = NormalizeFieldValueForStorage(fa.Field.StorageKind, v);
+                            found = true;
+                        }
+                    }
+
+                    if (!needValue) return IrValue.None;
+                    return found ? matched : EmitScalarDefault(fa.Field.JitType);
+                }
+
+                default:
+                    throw new NotSupportedException($"Unsupported field access target '{fa.Target}'.");
+            }
         }
 
-        private void EmitFieldStore(JitFieldAccessExpression fieldTarget, IrValue normalizedVal)
+        private void EmitResolvedValueFieldStore(in ResolvedFieldChain chain, IrValue normalizedVal)
         {
-            var p = (JitParameterExpression)fieldTarget.Target;
-            if (p.Type == JitType.BufferWindow)
+            switch (chain.RootKind)
             {
-                var win = GetBoundWindow(p);
-                EmitWindowFieldStore(win, fieldTarget.Field, normalizedVal);
-                return;
-            }
+                case FieldChainRootKind.Window:
+                {
+                    var win = GetBoundWindow((JitParameterExpression)chain.RootExpr);
+                    EmitWindowStorageStore(win, chain.TotalOffset, chain.LeafField.StorageKind, normalizedVal);
+                    return;
+                }
 
-            if (p.Type == JitType.Struct)
-            {
-                var map = GetPromotedStructLocals(p);
-                var key = new StructFieldKey(fieldTarget.Field.ByteOffset, fieldTarget.Field.StorageKind);
-                if (map.TryGetValue(key, out var promoted))
-                    StoreLocal(promoted.Local, normalizedVal);
-                return;
-            }
+                case FieldChainRootKind.StructVar:
+                {
+                    var map = GetPromotedStructLocals((JitParameterExpression)chain.RootExpr);
+                    var key = new StructFieldKey(chain.TotalOffset, chain.LeafField.StorageKind);
+                    if (map.TryGetValue(key, out var promoted))
+                        StoreLocal(promoted.Local, normalizedVal);
+                    return;
+                }
 
-            throw new NotSupportedException($"Unsupported field store target '{fieldTarget.Target}'.");
+                default:
+                    throw new NotSupportedException($"Unsupported field store target '{chain.RootExpr}'.");
+            }
         }
 
         private IrValue EmitFieldAssignment(JitBinaryExpression b, JitFieldAccessExpression fieldTarget, bool needValue)
         {
-            if (!fieldTarget.Field.IsValueTypeOwner)
+            var chain = ResolveFieldChain(fieldTarget);
+
+            if (fieldTarget.Field.StorageKind == JitFieldStorageKind.Struct)
             {
-                var targetVal = Emit(fieldTarget.Target, needValue: true);
+                var ns = (JitNewStructExpression)b.Right;
+                EmitEmbeddedStructNewAssign(chain, fieldTarget.Field, ns);
+                return IrValue.None;
+            }
+
+            if (chain.RootKind == FieldChainRootKind.Object)
+            {
+                var targetVal = Emit(chain.RootExpr, needValue: true);
                 if (_terminated) return IrValue.None;
                 var obj = AsObj(targetVal);
 
@@ -1954,19 +2029,19 @@ internal static class JitExpressionCompiler
                     if (_terminated) return IrValue.None;
                     var nonNullAssign = _fn.CheckNotNull(obj);
                     var normalized = NormalizeFieldValueForStorage(fieldTarget.Field.StorageKind, rv);
-                    EmitObjFieldStore(nonNullAssign, fieldTarget.Field, normalized);
+                    EmitObjStorageStore(nonNullAssign, chain.TotalOffset, fieldTarget.Field.StorageKind, normalized);
                     return needValue ? normalized : IrValue.None;
                 }
 
                 var nonNullCompound = _fn.CheckNotNull(obj);
-                var curObjVal = EmitObjFieldLoad(nonNullCompound, fieldTarget.Field);
+                var curObjVal = EmitObjStorageLoad(nonNullCompound, chain.TotalOffset, fieldTarget.Field.StorageKind);
                 var rhsObj = Emit(b.Right, needValue: true);
                 if (_terminated) return IrValue.None;
 
                 var innerObjOp = CompoundAssignToBinaryOp(b.NodeType);
                 var computedObj = EmitBinaryOp(innerObjOp, fieldTarget.Type, curObjVal, rhsObj);
                 var normalizedObj = NormalizeFieldValueForStorage(fieldTarget.Field.StorageKind, computedObj);
-                EmitObjFieldStore(nonNullCompound, fieldTarget.Field, normalizedObj);
+                EmitObjStorageStore(nonNullCompound, chain.TotalOffset, fieldTarget.Field.StorageKind, normalizedObj);
                 return needValue ? normalizedObj : IrValue.None;
             }
 
@@ -1975,7 +2050,7 @@ internal static class JitExpressionCompiler
                 var rv = Emit(b.Right, needValue: true);
                 if (_terminated) return IrValue.None;
                 var normalized = NormalizeFieldValueForStorage(fieldTarget.Field.StorageKind, rv);
-                EmitFieldStore(fieldTarget, normalized);
+                EmitResolvedValueFieldStore(chain, normalized);
                 return needValue ? normalized : IrValue.None;
             }
 
@@ -1987,18 +2062,116 @@ internal static class JitExpressionCompiler
             var innerOp = CompoundAssignToBinaryOp(b.NodeType);
             var computed = EmitBinaryOp(innerOp, fieldTarget.Type, cur, rhs);
             var normalizedComputed = NormalizeFieldValueForStorage(fieldTarget.Field.StorageKind, computed);
-            EmitFieldStore(fieldTarget, normalizedComputed);
+            EmitResolvedValueFieldStore(chain, normalizedComputed);
             return needValue ? normalizedComputed : IrValue.None;
+        }
+
+        private void EmitEmbeddedStructNewAssign(in ResolvedFieldChain chain, JitField structField, JitNewStructExpression ns)
+        {
+            switch (chain.RootKind)
+            {
+                case FieldChainRootKind.Object:
+                {
+                    var rootVal = Emit(chain.RootExpr, needValue: true);
+                    if (_terminated) return;
+                    var nonNull = _fn.CheckNotNull(AsObj(rootVal));
+
+                    var evaluated = ns.Initializers.Length > 0 ? new IrValue[ns.Initializers.Length] : [];
+                    for (int i = 0; i < ns.Initializers.Length; i++)
+                    {
+                        var v = Emit(ns.Initializers[i].Value, needValue: true);
+                        if (_terminated) return;
+                        evaluated[i] = NormalizeFieldValueForStorage(ns.Initializers[i].Field.StorageKind, v);
+                    }
+
+                    for (int i = 0; i < ns.Initializers.Length; i++)
+                    {
+                        var init = ns.Initializers[i];
+                        EmitObjStorageStore(nonNull, checked(chain.TotalOffset + init.Field.ByteOffset), init.Field.StorageKind, evaluated[i]);
+                    }
+                    return;
+                }
+
+                case FieldChainRootKind.Window:
+                {
+                    var win = GetBoundWindow((JitParameterExpression)chain.RootExpr);
+                    var evaluated = ns.Initializers.Length > 0 ? new IrValue[ns.Initializers.Length] : [];
+                    for (int i = 0; i < ns.Initializers.Length; i++)
+                    {
+                        var v = Emit(ns.Initializers[i].Value, needValue: true);
+                        if (_terminated) return;
+                        evaluated[i] = NormalizeFieldValueForStorage(ns.Initializers[i].Field.StorageKind, v);
+                    }
+
+                    for (int i = 0; i < ns.Initializers.Length; i++)
+                    {
+                        var init = ns.Initializers[i];
+                        EmitWindowStorageStore(win, checked(chain.TotalOffset + init.Field.ByteOffset), init.Field.StorageKind, evaluated[i]);
+                    }
+                    return;
+                }
+
+                case FieldChainRootKind.StructVar:
+                {
+                    var destVar = (JitParameterExpression)chain.RootExpr;
+                    var destMap = GetPromotedStructLocals(destVar);
+                    int rangeStart = chain.TotalOffset;
+                    int rangeEnd = checked(rangeStart + structField.ByteSize);
+
+                    Dictionary<StructFieldKey, IrValue>? evaluated = null;
+                    for (int i = 0; i < ns.Initializers.Length; i++)
+                    {
+                        var init = ns.Initializers[i];
+                        int effOff = checked(rangeStart + init.Field.ByteOffset);
+                        var key = new StructFieldKey(effOff, init.Field.StorageKind);
+                        bool isLive = destMap.ContainsKey(key);
+                        if (!isLive)
+                        {
+                            foreach (var kvp in destMap)
+                            {
+                                if (RangesOverlap(effOff, init.Field.ByteSize, kvp.Value.Desc.ByteOffset, kvp.Value.Desc.ByteSize))
+                                {
+                                    throw new NotSupportedException(
+                                        $"Physically-promoted struct local '{destVar}' accesses field '{kvp.Value.Desc.Field}' overlapping NewStruct initializer '{init.Field}'. " +
+                                        "Overlapping [FieldOffset] union fields must be accessed through a buffer window (UsingStruct / UsingStructElement).");
+                                }
+                            }
+                        }
+                        var v = Emit(init.Value, needValue: isLive);
+                        if (_terminated) return;
+                        if (isLive)
+                        {
+                            evaluated ??= new Dictionary<StructFieldKey, IrValue>(ns.Initializers.Length);
+                            evaluated[key] = NormalizeFieldValueForStorage(init.Field.StorageKind, v);
+                        }
+                    }
+
+                    foreach (var kvp in destMap)
+                    {
+                        if (kvp.Value.Desc.ByteOffset < rangeStart || kvp.Value.Desc.ByteOffset >= rangeEnd)
+                            continue;
+                        if (evaluated is not null && evaluated.TryGetValue(kvp.Key, out var val))
+                            StoreLocal(kvp.Value.Local, val);
+                        else
+                            StoreDefaultLocal(kvp.Value.Local);
+                    }
+                    return;
+                }
+
+                default:
+                    throw new NotSupportedException($"Unsupported embedded struct assignment target '{chain.RootExpr}'.");
+            }
         }
 
         private IrValue EmitFieldIncDec(JitFieldAccessExpression fieldTarget, bool isInc, bool isPost, bool needValue)
         {
-            if (!fieldTarget.Field.IsValueTypeOwner)
+            var chain = ResolveFieldChain(fieldTarget);
+            if (chain.RootKind == FieldChainRootKind.Object)
             {
-                var targetVal = Emit(fieldTarget.Target, needValue: true);
+                var targetVal = Emit(chain.RootExpr, needValue: true);
                 if (_terminated) return IrValue.None;
                 var nonNull = _fn.CheckNotNull(AsObj(targetVal));
-                var oldObjVal = EmitObjFieldLoad(nonNull, fieldTarget.Field);
+                var oldObjVal = EmitObjStorageLoad(nonNull, chain.TotalOffset, fieldTarget.Field.StorageKind);
 
                 IrValue rawObjNew = fieldTarget.Type switch
                 {
@@ -2010,7 +2183,7 @@ internal static class JitExpressionCompiler
                 };
 
                 var newObjVal = NormalizeFieldValueForStorage(fieldTarget.Field.StorageKind, rawObjNew);
-                EmitObjFieldStore(nonNull, fieldTarget.Field, newObjVal);
+                EmitObjStorageStore(nonNull, chain.TotalOffset, fieldTarget.Field.StorageKind, newObjVal);
                 return needValue ? (isPost ? oldObjVal : newObjVal) : IrValue.None;
             }
 
@@ -2027,7 +2200,7 @@ internal static class JitExpressionCompiler
             };
 
             var newVal = NormalizeFieldValueForStorage(fieldTarget.Field.StorageKind, rawNewVal);
-            EmitFieldStore(fieldTarget, newVal);
+            EmitResolvedValueFieldStore(chain, newVal);
             return needValue ? (isPost ? oldVal : newVal) : IrValue.None;
         }
 
@@ -2056,10 +2229,10 @@ internal static class JitExpressionCompiler
                     {
                         foreach (var kvp in destMap)
                         {
-                            if (FieldsOverlap(init.Field, kvp.Value.Field))
+                            if (RangesOverlap(init.Field.ByteOffset, init.Field.ByteSize, kvp.Value.Desc.ByteOffset, kvp.Value.Desc.ByteSize))
                             {
                                 throw new NotSupportedException(
-                                    $"Physically-promoted struct local '{destVar}' accesses field '{kvp.Value.Field}' overlapping NewStruct initializer '{init.Field}'. " +
+                                    $"Physically-promoted struct local '{destVar}' accesses field '{kvp.Value.Desc.Field}' overlapping NewStruct initializer '{init.Field}'. " +
                                     "Overlapping [FieldOffset] union fields must be accessed through a buffer window (UsingStruct / UsingStructElement).");
                             }
                         }
@@ -2105,10 +2278,84 @@ internal static class JitExpressionCompiler
                     var win = GetBoundWindow(rp);
                     foreach (var kvp in destMap)
                     {
-                        var loaded = EmitWindowFieldLoad(win, kvp.Value.Field);
+                        var loaded = EmitWindowStorageLoad(win, kvp.Value.Desc.ByteOffset, kvp.Value.Desc.StorageKind);
                         StoreLocal(kvp.Value.Local, loaded);
                     }
                     return;
+                }
+            }
+
+            if (right is JitFieldAccessExpression rfa && rfa.Field.StorageKind == JitFieldStorageKind.Struct)
+            {
+                var chain = ResolveFieldChain(rfa);
+                switch (chain.RootKind)
+                {
+                    case FieldChainRootKind.Object:
+                    {
+                        var rootVal = Emit(chain.RootExpr, needValue: true);
+                        if (_terminated) return;
+                        var nonNull = _fn.CheckNotNull(AsObj(rootVal));
+                        foreach (var kvp in destMap)
+                        {
+                            var loaded = EmitObjStorageLoad(nonNull, checked(chain.TotalOffset + kvp.Value.Desc.ByteOffset), kvp.Value.Desc.StorageKind);
+                            StoreLocal(kvp.Value.Local, loaded);
+                        }
+                        return;
+                    }
+
+                    case FieldChainRootKind.Window:
+                    {
+                        var win = GetBoundWindow((JitParameterExpression)chain.RootExpr);
+                        foreach (var kvp in destMap)
+                        {
+                            var loaded = EmitWindowStorageLoad(win, checked(chain.TotalOffset + kvp.Value.Desc.ByteOffset), kvp.Value.Desc.StorageKind);
+                            StoreLocal(kvp.Value.Local, loaded);
+                        }
+                        return;
+                    }
+
+                    case FieldChainRootKind.StructVar:
+                    {
+                        var srcMap = GetPromotedStructLocals((JitParameterExpression)chain.RootExpr);
+                        foreach (var kvp in destMap)
+                        {
+                            var srcKey = new StructFieldKey(checked(chain.TotalOffset + kvp.Value.Desc.ByteOffset), kvp.Value.Desc.StorageKind);
+                            if (srcMap.TryGetValue(srcKey, out var srcSlot))
+                                StoreLocal(kvp.Value.Local, LoadLocal(srcSlot.Local));
+                            else
+                                StoreDefaultLocal(kvp.Value.Local);
+                        }
+                        return;
+                    }
+
+                    case FieldChainRootKind.NewStruct:
+                    {
+                        var srcNs = (JitNewStructExpression)chain.RootExpr;
+                        Dictionary<StructFieldKey, IrValue>? evaluated = null;
+                        for (int i = 0; i < srcNs.Initializers.Length; i++)
+                        {
+                            var init = srcNs.Initializers[i];
+                            int relOff = init.Field.ByteOffset - chain.TotalOffset;
+                            var relKey = new StructFieldKey(relOff, init.Field.StorageKind);
+                            bool isLive = relOff >= 0 && destMap.ContainsKey(relKey);
+                            var v = Emit(init.Value, needValue: isLive);
+                            if (_terminated) return;
+                            if (isLive)
+                            {
+                                evaluated ??= new Dictionary<StructFieldKey, IrValue>(srcNs.Initializers.Length);
+                                evaluated[relKey] = NormalizeFieldValueForStorage(init.Field.StorageKind, v);
+                            }
+                        }
+
+                        foreach (var kvp in destMap)
+                        {
+                            if (evaluated is not null && evaluated.TryGetValue(kvp.Key, out var val))
+                                StoreLocal(kvp.Value.Local, val);
+                            else
+                                StoreDefaultLocal(kvp.Value.Local);
+                        }
+                        return;
+                    }
                 }
             }
 
@@ -2188,6 +2435,52 @@ internal static class JitExpressionCompiler
                         EmitWindowFieldStore(dstWin, f, val);
                     }
                     return;
+                }
+            }
+
+            if (st.Value is JitFieldAccessExpression sfa && sfa.Field.StorageKind == JitFieldStorageKind.Struct)
+            {
+                var chain = ResolveFieldChain(sfa);
+                switch (chain.RootKind)
+                {
+                    case FieldChainRootKind.Object:
+                    {
+                        var rootVal = Emit(chain.RootExpr, needValue: true);
+                        if (_terminated) return;
+                        var nonNull = _fn.CheckNotNull(AsObj(rootVal));
+                        for (int i = 0; i < st.Fields.Length; i++)
+                        {
+                            var f = st.Fields[i];
+                            var val = EmitObjStorageLoad(nonNull, checked(chain.TotalOffset + f.ByteOffset), f.StorageKind);
+                            EmitWindowFieldStore(dstWin, f, val);
+                        }
+                        return;
+                    }
+
+                    case FieldChainRootKind.Window:
+                    {
+                        var srcWin = GetBoundWindow((JitParameterExpression)chain.RootExpr);
+                        for (int i = 0; i < st.Fields.Length; i++)
+                        {
+                            var f = st.Fields[i];
+                            var val = EmitWindowStorageLoad(srcWin, checked(chain.TotalOffset + f.ByteOffset), f.StorageKind);
+                            EmitWindowFieldStore(dstWin, f, val);
+                        }
+                        return;
+                    }
+
+                    case FieldChainRootKind.StructVar:
+                    {
+                        var srcMap = GetPromotedStructLocals((JitParameterExpression)chain.RootExpr);
+                        for (int i = 0; i < st.Fields.Length; i++)
+                        {
+                            var f = st.Fields[i];
+                            var key = new StructFieldKey(checked(chain.TotalOffset + f.ByteOffset), f.StorageKind);
+                            var val = srcMap.TryGetValue(key, out var slot) ? LoadLocal(slot.Local) : EmitScalarDefault(f.JitType);
+                            EmitWindowFieldStore(dstWin, f, val);
+                        }
+                        return;
+                    }
                 }
             }
 
@@ -2440,7 +2733,7 @@ internal static class JitExpressionCompiler
                 ast.Layout.DataOffset,
                 ast.Layout.ElementSize,
                 writable: true,
-                allowObjLoad: false);
+                allowObjLoad: ast.Layout.IsReferenceElement);
             EmitWindowStorageStore(win, 0, ast.StorageKind, norm);
         }
 
@@ -2590,51 +2883,51 @@ internal static class JitExpressionCompiler
             }
         }
 
-        private IrValue EmitObjFieldLoad(ValObj obj, JitField field) => field.StorageKind switch
+        private IrValue EmitObjStorageLoad(ValObj obj, int byteOffset, JitFieldStorageKind storageKind) => storageKind switch
         {
-            JitFieldStorageKind.Bool => _fn.Ne(_fn.ObjLoadU8(obj, field.ByteOffset), _fn.ConstI32(0)).AsValue(),
-            JitFieldStorageKind.UInt8 => _fn.ObjLoadU8(obj, field.ByteOffset).AsValue(),
-            JitFieldStorageKind.Int8 => _fn.ShrS(_fn.Shl(_fn.ObjLoadU8(obj, field.ByteOffset), _fn.ConstI32(24)), _fn.ConstI32(24)).AsValue(),
-            JitFieldStorageKind.UInt16 => _fn.ObjLoadU16(obj, field.ByteOffset).AsValue(),
-            JitFieldStorageKind.Int16 => _fn.ShrS(_fn.Shl(_fn.ObjLoadU16(obj, field.ByteOffset), _fn.ConstI32(16)), _fn.ConstI32(16)).AsValue(),
-            JitFieldStorageKind.Int32 => _fn.ObjLoadI32(obj, field.ByteOffset).AsValue(),
-            JitFieldStorageKind.Int64 => _fn.ObjLoadI64(obj, field.ByteOffset).AsValue(),
-            JitFieldStorageKind.Single => _fn.ObjLoadF32(obj, field.ByteOffset).AsValue(),
-            JitFieldStorageKind.Double => _fn.ObjLoadF64(obj, field.ByteOffset).AsValue(),
-            JitFieldStorageKind.ObjectRef => _fn.ObjLoadObj(obj, field.ByteOffset).AsValue(),
-            _ => throw new NotSupportedException($"Unsupported field storage kind {field.StorageKind}."),
+            JitFieldStorageKind.Bool => _fn.Ne(_fn.ObjLoadU8(obj, byteOffset), _fn.ConstI32(0)).AsValue(),
+            JitFieldStorageKind.UInt8 => _fn.ObjLoadU8(obj, byteOffset).AsValue(),
+            JitFieldStorageKind.Int8 => _fn.ShrS(_fn.Shl(_fn.ObjLoadU8(obj, byteOffset), _fn.ConstI32(24)), _fn.ConstI32(24)).AsValue(),
+            JitFieldStorageKind.UInt16 => _fn.ObjLoadU16(obj, byteOffset).AsValue(),
+            JitFieldStorageKind.Int16 => _fn.ShrS(_fn.Shl(_fn.ObjLoadU16(obj, byteOffset), _fn.ConstI32(16)), _fn.ConstI32(16)).AsValue(),
+            JitFieldStorageKind.Int32 => _fn.ObjLoadI32(obj, byteOffset).AsValue(),
+            JitFieldStorageKind.Int64 => _fn.ObjLoadI64(obj, byteOffset).AsValue(),
+            JitFieldStorageKind.Single => _fn.ObjLoadF32(obj, byteOffset).AsValue(),
+            JitFieldStorageKind.Double => _fn.ObjLoadF64(obj, byteOffset).AsValue(),
+            JitFieldStorageKind.ObjectRef => _fn.ObjLoadObj(obj, byteOffset).AsValue(),
+            _ => throw new NotSupportedException($"Unsupported field storage kind {storageKind}."),
         };
 
-        private void EmitObjFieldStore(ValObj obj, JitField field, IrValue val)
+        private void EmitObjStorageStore(ValObj obj, int byteOffset, JitFieldStorageKind storageKind, IrValue val)
         {
-            switch (field.StorageKind)
+            switch (storageKind)
             {
                 case JitFieldStorageKind.Bool:
                 case JitFieldStorageKind.UInt8:
                 case JitFieldStorageKind.Int8:
-                    _fn.ObjStoreU8(obj, field.ByteOffset, AsI32(val));
+                    _fn.ObjStoreU8(obj, byteOffset, AsI32(val));
                     break;
                 case JitFieldStorageKind.UInt16:
                 case JitFieldStorageKind.Int16:
-                    _fn.ObjStoreU16(obj, field.ByteOffset, AsI32(val));
+                    _fn.ObjStoreU16(obj, byteOffset, AsI32(val));
                     break;
                 case JitFieldStorageKind.Int32:
-                    _fn.ObjStoreI32(obj, field.ByteOffset, AsI32(val));
+                    _fn.ObjStoreI32(obj, byteOffset, AsI32(val));
                     break;
                 case JitFieldStorageKind.Int64:
-                    _fn.ObjStoreI64(obj, field.ByteOffset, AsI64(val));
+                    _fn.ObjStoreI64(obj, byteOffset, AsI64(val));
                     break;
                 case JitFieldStorageKind.Single:
-                    _fn.ObjStoreF32(obj, field.ByteOffset, AsF32(val));
+                    _fn.ObjStoreF32(obj, byteOffset, AsF32(val));
                     break;
                 case JitFieldStorageKind.Double:
-                    _fn.ObjStoreF64(obj, field.ByteOffset, AsF64(val));
+                    _fn.ObjStoreF64(obj, byteOffset, AsF64(val));
                     break;
                 case JitFieldStorageKind.ObjectRef:
-                    throw new NotSupportedException(
-                        $"Assigning managed reference field '{field}' requires GC write barriers, which are scheduled for Phase 4.");
+                    _fn.ObjStoreObj(obj, byteOffset, AsObj(val));
+                    break;
                 default:
-                    throw new NotSupportedException($"Unsupported field storage kind {field.StorageKind}.");
+                    throw new NotSupportedException($"Unsupported field storage kind {storageKind}.");
             }
         }
 
@@ -2683,6 +2976,9 @@ internal static class JitExpressionCompiler
                     break;
                 case JitFieldStorageKind.Double:
                     _fn.WindowStoreF64(win, byteOffset, AsF64(val));
+                    break;
+                case JitFieldStorageKind.ObjectRef:
+                    _fn.WindowStoreObj(win, byteOffset, AsObj(val));
                     break;
                 default:
                     throw new NotSupportedException($"Unsupported field storage kind {storageKind}.");
@@ -2898,7 +3194,10 @@ internal static class JitExpressionCompiler
             or JitExpressionType.LeftShiftAssign or JitExpressionType.RightShiftAssign;
 
         private static bool FieldsOverlap(JitField a, JitField b)
-            => a.ByteOffset < b.ByteOffset + b.ByteSize && b.ByteOffset < a.ByteOffset + a.ByteSize;
+            => RangesOverlap(a.ByteOffset, a.ByteSize, b.ByteOffset, b.ByteSize);
+
+        private static bool RangesOverlap(int aOff, int aSize, int bOff, int bSize)
+            => aOff < bOff + bSize && bOff < aOff + aSize;
 
         private static ValI32 AsI32(IrValue v) => new(v.Id, v.FunctionId);
         private static ValI64 AsI64(IrValue v) => new(v.Id, v.FunctionId);

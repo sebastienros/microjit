@@ -210,7 +210,10 @@ internal sealed class CodeBytesColumn : IColumn
                 || method.Contains("PromotedVec2", StringComparison.OrdinalIgnoreCase)
                 || method.Contains("StructOrderScan", StringComparison.OrdinalIgnoreCase)
                 || method.Contains("PolymorphicScan", StringComparison.OrdinalIgnoreCase)
-                || method.Contains("PolymorphicOrderScan", StringComparison.OrdinalIgnoreCase))
+                || method.Contains("PolymorphicOrderScan", StringComparison.OrdinalIgnoreCase)
+                || method.Contains("RefFieldMutate", StringComparison.OrdinalIgnoreCase)
+                || method.Contains("RefArraySwap", StringComparison.OrdinalIgnoreCase)
+                || method.Contains("EmbeddedStructInClass", StringComparison.OrdinalIgnoreCase))
             {
                 level = OptimizationLevel.O2;
             }
@@ -272,6 +275,12 @@ internal sealed class CodeBytesColumn : IColumn
         if (method.Contains("PolymorphicOrderScan", StringComparison.OrdinalIgnoreCase)
             || (method.Contains("PolymorphicScan", StringComparison.OrdinalIgnoreCase) && (method.Contains("Gdv", StringComparison.OrdinalIgnoreCase) || method.Contains("MonoIc", StringComparison.OrdinalIgnoreCase))))
             return BenchmarkWorkloads.PolymorphicOrderScan;
+        if (method.Contains("RefFieldMutate", StringComparison.OrdinalIgnoreCase) && method.Contains("ObjStoreObj", StringComparison.OrdinalIgnoreCase))
+            return BenchmarkWorkloads.RefFieldMutate;
+        if (method.Contains("RefArraySwap", StringComparison.OrdinalIgnoreCase) && method.Contains("WindowStoreObj", StringComparison.OrdinalIgnoreCase))
+            return BenchmarkWorkloads.RefArraySwap;
+        if (method.Contains("EmbeddedStructInClass", StringComparison.OrdinalIgnoreCase) && method.Contains("ClassStruct", StringComparison.OrdinalIgnoreCase))
+            return BenchmarkWorkloads.EmbeddedStructInClass;
         return null;
     }
 }

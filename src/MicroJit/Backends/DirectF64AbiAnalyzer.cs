@@ -131,6 +131,7 @@ internal static class DirectF64AbiAnalyzer
                 case IrOp.WindowStoreI64:
                 case IrOp.WindowStoreF32:
                 case IrOp.WindowStoreF64:
+                case IrOp.WindowStoreObj:
                 case IrOp.ConstNullObj:
                 case IrOp.EqObj:
                 case IrOp.NeObj:
@@ -149,6 +150,7 @@ internal static class DirectF64AbiAnalyzer
                 case IrOp.ObjStoreI64:
                 case IrOp.ObjStoreF32:
                 case IrOp.ObjStoreF64:
+                case IrOp.ObjStoreObj:
                 case IrOp.ObjSliceWindow:
                 case IrOp.ObjLoadTypeToken:
                 case IrOp.CheckExactType:
@@ -304,6 +306,8 @@ internal static class DirectF64AbiAnalyzer
                 case IrOp.SkipCharRangeU16:
                 case IrOp.SkipCharBitmapU16:
                 case IrOp.FindByteU8:
+                case IrOp.ObjStoreObj:
+                case IrOp.WindowStoreObj:
                     return false;
 
                 case IrOp.Label:
@@ -453,8 +457,8 @@ internal static class DirectF64AbiAnalyzer
             or IrOp.ObjLoadU8 or IrOp.ObjLoadU16 or IrOp.ObjLoadI32 or IrOp.ObjLoadI64
             or IrOp.ObjLoadF32 or IrOp.ObjLoadF64 or IrOp.ObjLoadObj
             or IrOp.ObjStoreU8 or IrOp.ObjStoreU16 or IrOp.ObjStoreI32 or IrOp.ObjStoreI64
-            or IrOp.ObjStoreF32 or IrOp.ObjStoreF64
-            or IrOp.ObjSliceWindow or IrOp.WindowLoadObj;
+            or IrOp.ObjStoreF32 or IrOp.ObjStoreF64 or IrOp.ObjStoreObj
+            or IrOp.ObjSliceWindow or IrOp.WindowLoadObj or IrOp.WindowStoreObj;
 
     private static bool HasObjPtrSignatureOrLocals(IrFunction fn)
     {

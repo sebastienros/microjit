@@ -265,6 +265,7 @@ public sealed class IrFunctionBuilder
     private readonly List<IrType> _valueTypes = new(16);
     private List<IrSwitchTable>? _switchTables;
     private List<IrCallArgs>? _callArgs;
+    private Dictionary<int, int>? _objSliceWindowOwners;
     private int _labelCount;
 
     /// <summary>Gets the zero-based integer index of this function within its <see cref="IrModuleBuilder"/>.</summary>
@@ -1982,6 +1983,16 @@ public sealed class IrFunctionBuilder
     public void ObjStoreF64(ValObj nonNullObj, int byteOffset, ValF64 value) { CheckFn(nonNullObj.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.ObjStoreF64, nonNullObj.Id, value.Id, imm: byteOffset); }
 
     /// <summary>
+    /// Stores a managed object reference (<paramref name="value"/>, which may be <see langword="null"/>) into verified
+    /// non-null object <paramref name="nonNullObj"/> at pointer-aligned <paramref name="byteOffset"/> using the CLR/NativeAOT
+    /// GC write barrier (card-table safe across generations, with a zero-barrier fast path for <see langword="null"/>).
+    /// </summary>
+    /// <param name="nonNullObj">Dominating non-null object handle returned by <see cref="CheckNotNull"/>.</param>
+    /// <param name="byteOffset">Pointer-aligned byte offset measured from the managed object reference address.</param>
+    /// <param name="value">Managed object reference (or <see cref="ConstNullObj"/>) to store.</param>
+    public void ObjStoreObj(ValObj nonNullObj, int byteOffset, ValObj value) { CheckFn(nonNullObj.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.ObjStoreObj, nonNullObj.Id, value.Id, imm: byteOffset); }
+
+    /// <summary>
     /// Validates once at runtime that <paramref name="sliceElementCount"/> contiguous elements starting at
     /// <paramref name="startElementIndex"/> lie within a verified non-null <see cref="string"/> or <c>T[]</c> object,
     /// returning a statically-bounded <see cref="ValWindow"/> handle usable with zero-bounds-check <c>WindowLoad*</c> / <c>WindowStore*</c>.
@@ -1992,8 +2003,8 @@ public sealed class IrFunctionBuilder
     /// <param name="lengthOffset">Runtime-measured byte offset of the 32-bit length field (from <see cref="ClrObjectLayout"/>).</param>
     /// <param name="dataOffset">Runtime-measured byte offset of element 0 (from <see cref="ClrObjectLayout"/>).</param>
     /// <param name="elementSize">Element size in bytes (&gt; 0).</param>
-    /// <param name="writable">When <see langword="true"/>, permits primitive <c>WindowStore*</c> writes (must be <see langword="false"/> when <paramref name="allowObjLoad"/> is <see langword="true"/>).</param>
-    /// <param name="allowObjLoad">When <see langword="true"/>, permits <see cref="WindowLoadObj"/> for reference-type arrays (must be <see langword="false"/> when <paramref name="writable"/> is <see langword="true"/>).</param>
+    /// <param name="writable">When <see langword="true"/>, permits <c>WindowStore*</c> writes (primitive stores when <paramref name="allowObjLoad"/> is <see langword="false"/>, or GC-write-barrier-protected <see cref="WindowStoreObj"/> when <paramref name="allowObjLoad"/> is <see langword="true"/>).</param>
+    /// <param name="allowObjLoad">When <see langword="true"/>, marks this window as a reference-type array slice permitting <see cref="WindowLoadObj"/> and (when <paramref name="writable"/> is <see langword="true"/>) <see cref="WindowStoreObj"/>, while disallowing raw primitive loads/stores to prevent pointer forgery.</param>
     /// <returns>A statically-bounded <see cref="ValWindow"/> handle spanning <c>sliceElementCount * elementSize</c> bytes.</returns>
     public ValWindow ObjSliceWindow(
         ValObj nonNullObj,
@@ -2016,6 +2027,7 @@ public sealed class IrFunctionBuilder
             throw new ArgumentOutOfRangeException(nameof(sliceElementCount), "Window byte length exceeds Int32.MaxValue.");
 
         int dest = AllocValue(IrType.Ptr);
+        (_objSliceWindowOwners ??= new Dictionary<int, int>(4))[dest] = nonNullObj.Id;
         _instructions.Add(new IrInstruction
         {
             Op = IrOp.ObjSliceWindow,
@@ -2041,6 +2053,24 @@ public sealed class IrFunctionBuilder
     {
         CheckFn(window.FunctionId);
         return EmitObj(IrOp.WindowLoadObj, window.Id, imm: constByteOffset);
+    }
+
+    /// <summary>
+    /// Zero-bounds-check, covariance-verified, GC-write-barrier-protected store of a managed object reference
+    /// (<paramref name="value"/>, which may be <see langword="null"/>) into a writable reference-array
+    /// <see cref="ValWindow"/> created by <see cref="ObjSliceWindow"/> with <c>writable: true, allowObjLoad: true</c>.
+    /// Traps with <see cref="TrapKind.TypeMismatch"/> if a non-null <paramref name="value"/> is not assignable to the
+    /// array's actual runtime element type.
+    /// </summary>
+    /// <param name="window">Dominating writable reference-array <see cref="ValWindow"/> created by <see cref="ObjSliceWindow"/>.</param>
+    /// <param name="constByteOffset">Pointer-aligned compile-time constant byte offset within the window.</param>
+    /// <param name="value">Managed object reference (or <see cref="ConstNullObj"/>) to store.</param>
+    public void WindowStoreObj(ValWindow window, int constByteOffset, ValObj value)
+    {
+        CheckFn(window.FunctionId);
+        CheckFn(value.FunctionId);
+        int ownerObjId = _objSliceWindowOwners is not null && _objSliceWindowOwners.TryGetValue(window.Id, out int owner) ? owner : -1;
+        EmitVoid(IrOp.WindowStoreObj, window.Id, value.Id, src2: ownerObjId, imm: constByteOffset);
     }
 
     // --- Guarded Devirtualization (GDV) & Inline-Cache Type Profiling ---

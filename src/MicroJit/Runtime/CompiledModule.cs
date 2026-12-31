@@ -602,6 +602,12 @@ public static class JitCompiler
         if (!ClrObjectLayout.IsTypeTokenSupported && ModuleUsesTypeTokens(module))
             return false;
 
+        ModuleUsesRefStores(module, out bool usesObjStoreObj, out bool usesWindowStoreObj);
+        if ((usesObjStoreObj || usesWindowStoreObj) && !ClrObjectLayout.IsWriteBarrierSupported)
+            return false;
+        if (usesWindowStoreObj && (!ClrObjectLayout.IsArrayCovarianceSupported || !BuiltInRuntimeHelpers.UsingNativeArrayWriteBarrierStub))
+            return false;
+
         bool hasHardwareFloorCeil = !X86Base.X64.IsSupported || X64CpuFeatures.HasSse41;
         bool hasHardwareFma = !X86Base.X64.IsSupported || X64CpuFeatures.HasFma;
         var flags = DirectF64AbiAnalyzer.AnalyzeCallFlagsFast(
@@ -634,6 +640,24 @@ public static class JitCompiler
         }
         return false;
     }
+
+    private static void ModuleUsesRefStores(IrModule module, out bool usesObjStoreObj, out bool usesWindowStoreObj)
+    {
+        usesObjStoreObj = false;
+        usesWindowStoreObj = false;
+        for (int f = 0; f < module.Functions.Length; f++)
+        {
+            var instrs = module.Functions[f].Instructions;
+            for (int i = 0; i < instrs.Length; i++)
+            {
+                var op = instrs[i].Op;
+                if (op == IrOp.ObjStoreObj) usesObjStoreObj = true;
+                else if (op == IrOp.WindowStoreObj) usesWindowStoreObj = true;
+                if (usesObjStoreObj && usesWindowStoreObj)
+                    return;
+            }
+        }
+    }
 #endif
 
     private static bool ModuleUsesObjPtr(IrModule module)
@@ -657,7 +681,8 @@ public static class JitCompiler
                     or IrOp.ObjLoadU8 or IrOp.ObjLoadU16 or IrOp.ObjLoadI32
                     or IrOp.ObjLoadI64 or IrOp.ObjLoadF32 or IrOp.ObjLoadF64 or IrOp.ObjLoadObj
                     or IrOp.ObjStoreU8 or IrOp.ObjStoreU16 or IrOp.ObjStoreI32 or IrOp.ObjStoreI64
-                    or IrOp.ObjStoreF32 or IrOp.ObjStoreF64 or IrOp.ObjSliceWindow or IrOp.WindowLoadObj)
+                    or IrOp.ObjStoreF32 or IrOp.ObjStoreF64 or IrOp.ObjStoreObj
+                    or IrOp.ObjSliceWindow or IrOp.WindowLoadObj or IrOp.WindowStoreObj)
                 {
                     return true;
                 }
