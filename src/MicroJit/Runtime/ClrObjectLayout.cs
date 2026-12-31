@@ -46,6 +46,87 @@ public static unsafe class ClrObjectLayout
     private sealed class TypeProbeSealedA { public int A = 1; }
     private class TypeProbeBase { public int B = 2; }
     private sealed class TypeProbeDerived : TypeProbeBase { public int D = 3; }
+#if NET8_0_OR_GREATER
+    private enum TypeProbeEnum : byte { Zero = 0, One = 1 }
+    private interface ITypeProbe1 { }
+    private interface ITypeProbe2 : ITypeProbe1 { }
+    private interface ITypeProbe3 { }
+    private sealed class TypeProbeImpl1 : ITypeProbe1 { }
+    private sealed class TypeProbeImpl2 : ITypeProbe2 { }
+    private class TypeProbeVirtBase
+    {
+        public virtual int V1() => 1;
+        public virtual int V2() => 2;
+        public virtual int V3() => 3;
+    }
+    private sealed class TypeProbeImpl2Virt : TypeProbeVirtBase, ITypeProbe2
+    {
+        public override int V1() => 10;
+        public override int V2() => 20;
+        public override int V3() => 30;
+    }
+    private sealed class WriteBarrierProbeBox { public object? Slot; }
+#endif
+
+    internal enum InterfaceMapLayoutMode : byte
+    {
+        None = 0,
+        IndirectPointer = 1,
+        InlineAfterVtable = 2,
+    }
+
+    internal readonly struct ArrayCovarianceProbeResult
+    {
+        public readonly bool IsSupported;
+        public readonly int ArrayElementTypeOffset;
+        public readonly int ParentTypeOffset;
+        public readonly int ArrayFlagsOffset;
+        public readonly uint ArrayFlagsMask;
+        public readonly nint ObjectToken;
+        public readonly nint ArrayBaseToken;
+        public readonly nint ValueTypeToken;
+        public readonly nint EnumToken;
+        public readonly nint ObjectArrayToken;
+        public readonly InterfaceMapLayoutMode InterfaceMode;
+        public readonly int NumInterfacesOffset;
+        public readonly int InterfaceMapPtrOffset;
+        public readonly int NumVtableSlotsOffset;
+        public readonly int InterfaceMapHeaderBase;
+
+        public ArrayCovarianceProbeResult(
+            bool isSupported,
+            int arrayElementTypeOffset,
+            int parentTypeOffset,
+            int arrayFlagsOffset,
+            uint arrayFlagsMask,
+            nint objectToken,
+            nint arrayBaseToken,
+            nint valueTypeToken,
+            nint enumToken,
+            nint objectArrayToken,
+            InterfaceMapLayoutMode interfaceMode,
+            int numInterfacesOffset,
+            int interfaceMapPtrOffset,
+            int numVtableSlotsOffset,
+            int interfaceMapHeaderBase)
+        {
+            IsSupported = isSupported;
+            ArrayElementTypeOffset = arrayElementTypeOffset;
+            ParentTypeOffset = parentTypeOffset;
+            ArrayFlagsOffset = arrayFlagsOffset;
+            ArrayFlagsMask = arrayFlagsMask;
+            ObjectToken = objectToken;
+            ArrayBaseToken = arrayBaseToken;
+            ValueTypeToken = valueTypeToken;
+            EnumToken = enumToken;
+            ObjectArrayToken = objectArrayToken;
+            InterfaceMode = interfaceMode;
+            NumInterfacesOffset = numInterfacesOffset;
+            InterfaceMapPtrOffset = interfaceMapPtrOffset;
+            NumVtableSlotsOffset = numVtableSlotsOffset;
+            InterfaceMapHeaderBase = interfaceMapHeaderBase;
+        }
+    }
 
     private readonly struct TypeTokenProbeResult
     {
@@ -69,6 +150,8 @@ public static unsafe class ClrObjectLayout
     private static readonly (int LengthOffset, int FirstCharOffset) s_stringLayout = MeasureStringLayout(s_objectDataOffset);
     private static readonly TypeTokenProbeResult s_typeTokenProbe = ProbeTypeTokenLayout(s_objectDataOffset);
     private static readonly JitTypeToken<string> s_stringTypeToken = InitializeStringTypeToken();
+    private static readonly nint s_writeBarrierPtr = ProbeWriteBarrierPointer(s_objectDataOffset);
+    private static readonly ArrayCovarianceProbeResult s_arrayCovarianceProbe = ProbeArrayCovarianceLayout(s_objectDataOffset, s_typeTokenProbe);
 
     /// <summary>
     /// Gets the runtime-verified byte offset from a managed object reference address to its first instance data byte
@@ -107,6 +190,23 @@ public static unsafe class ClrObjectLayout
     /// Gets the cached, runtime-verified exact type token for <see cref="string"/>.
     /// </summary>
     public static JitTypeToken<string> StringTypeToken => s_stringTypeToken;
+
+    /// <summary>
+    /// Gets a value indicating whether the cooperative-GC native write-barrier bridge
+    /// (<c>JIT_CheckedWriteBarrier</c> / <c>RhpCheckedAssignRef</c>) was verified at startup for
+    /// native <see cref="Ir.IrOp.ObjStoreObj"/> and <see cref="Ir.IrOp.WindowStoreObj"/> execution.
+    /// </summary>
+    public static bool IsWriteBarrierSupported => s_writeBarrierPtr != 0;
+
+    /// <summary>
+    /// Gets a value indicating whether zero-GC native array-covariance verification
+    /// (<c>MethodTable*</c> element type, superclass chain, and interface map probing) was verified at startup.
+    /// </summary>
+    public static bool IsArrayCovarianceSupported => s_arrayCovarianceProbe.IsSupported;
+
+    internal static nint WriteBarrierFunctionPointer => s_writeBarrierPtr;
+
+    internal static ArrayCovarianceProbeResult ArrayCovarianceLayout => s_arrayCovarianceProbe;
 
     /// <summary>
     /// Gets the cached, runtime-verified layout of a single-dimensional <typeparamref name="T"/> array (<c>T[]</c>)
@@ -526,4 +626,620 @@ public static unsafe class ClrObjectLayout
             return new JitTypeToken<T[]>(token);
         }
     }
+
+    /// <summary>
+    /// Managed reference-array element assignability check used by <see cref="Backends.IrInterpreter"/>
+    /// (zero-throw equivalent of CLR <c>stelem.ref</c> covariance validation).
+    /// </summary>
+    internal static bool IsArrayElementAssignableManaged(object arrayObj, object? value)
+    {
+        if (arrayObj is not Array)
+            return false;
+        Type? elemType = arrayObj.GetType().GetElementType();
+        if (elemType is null || elemType.IsValueType)
+            return false;
+        if (value is null)
+            return true;
+        return elemType.IsAssignableFrom(value.GetType());
+    }
+
+#if NET8_0_OR_GREATER
+    /// <summary>
+    /// Minimal Tier-1 cooperative-GC write-barrier leaf (<c>ldarg.0; ldarg.1; stind.ref; ret</c>).
+    /// Compiles directly to a single call/tail-jump to CoreCLR <c>JIT_CheckedWriteBarrier</c> or
+    /// NativeAOT <c>RhpCheckedAssignRef</c> with zero loops, zero GC polls, zero allocations, and zero GC transitions.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static void AssignObjRefCore(ref object? slot, object? value)
+    {
+        slot = value;
+    }
+
+    private static nint ProbeWriteBarrierPointer(int objectDataOffset)
+    {
+        if (IntPtr.Size != 8 || OperatingSystem.IsBrowser())
+            return 0;
+
+        try
+        {
+            // Force eager Tier-1 compilation / precode resolution before taking the function pointer
+            var probeBox = new WriteBarrierProbeBox();
+            var sentinel1 = new TypeProbeSealedA();
+            var sentinel2 = new TypeProbeDerived();
+            AssignObjRefCore(ref probeBox.Slot, sentinel1);
+            if (!ReferenceEquals(probeBox.Slot, sentinel1))
+                return 0;
+            AssignObjRefCore(ref probeBox.Slot, null);
+            if (probeBox.Slot is not null)
+                return 0;
+
+            nint wbPtr = (nint)(delegate*<ref object?, object?, void>)&AssignObjRefCore;
+            if (wbPtr == 0)
+                return 0;
+
+            // Self-verify cooperative [SuppressGCTransition] invocation matching native x64/ARM64 ABI
+            nint fieldOffset = MeasureInstanceFieldOffset(probeBox, ref probeBox.Slot);
+            fixed (byte* pBox = &Unsafe.As<RawObjectData>(probeBox).Data)
+            fixed (byte* pVal = &Unsafe.As<RawObjectData>(sentinel2).Data)
+            {
+                nint slotAddr = (nint)(pBox - objectDataOffset) + fieldOffset;
+                nint valAddr = (nint)(pVal - objectDataOffset);
+                ((delegate* unmanaged[SuppressGCTransition]<nint, nint, void>)wbPtr)(slotAddr, valAddr);
+            }
+            if (!ReferenceEquals(probeBox.Slot, sentinel2))
+                return 0;
+
+            fixed (byte* pBox = &Unsafe.As<RawObjectData>(probeBox).Data)
+            {
+                nint slotAddr = (nint)(pBox - objectDataOffset) + fieldOffset;
+                ((delegate* unmanaged[SuppressGCTransition]<nint, nint, void>)wbPtr)(slotAddr, 0);
+            }
+            if (probeBox.Slot is not null)
+                return 0;
+
+            return wbPtr;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int KeepProbeVirtualsAndInterfacesAlive(TypeProbeVirtBase virtProbe, object impl1, object impl2, object impl2Virt)
+    {
+        int sum = virtProbe.V1() + virtProbe.V2() + virtProbe.V3();
+        if (impl1 is ITypeProbe1) sum += 1;
+        if (impl2 is ITypeProbe1 && impl2 is ITypeProbe2) sum += 2;
+        if (impl2Virt is ITypeProbe1 && impl2Virt is ITypeProbe2 && impl2Virt is not ITypeProbe3) sum += 4;
+        return sum;
+    }
+
+    private static ArrayCovarianceProbeResult ProbeArrayCovarianceLayout(int objectDataOffset, TypeTokenProbeResult typeProbe)
+    {
+        if (!typeProbe.IsSupported || IntPtr.Size != 8 || OperatingSystem.IsBrowser())
+            return default;
+
+        try
+        {
+            int hdrOff = typeProbe.Offset;
+
+            // Keep probe virtual slots and interface dispatch entries alive against NativeAOT trimming
+            var impl1 = new TypeProbeImpl1();
+            var impl2 = new TypeProbeImpl2();
+            var impl2Virt = new TypeProbeImpl2Virt();
+            TypeProbeVirtBase virtBase = new();
+            if (KeepProbeVirtualsAndInterfacesAlive(virtBase, impl1, impl2, impl2Virt) == int.MinValue
+                || KeepProbeVirtualsAndInterfacesAlive(impl2Virt, impl1, impl2, impl2Virt) == int.MinValue)
+            {
+                return default;
+            }
+
+            var t = CaptureCovarianceProbeTokens(objectDataOffset, hdrOff, impl1, impl2, impl2Virt);
+
+            int elemOff = ProbeUniqueArrayElementOffset(t);
+            if (elemOff < 0)
+                return default;
+
+            int parentOff = ProbeUniqueParentTypeOffset(t);
+            if (parentOff < 0)
+                return default;
+
+            if (!TryDeriveCoreTypeTokens(
+                t, elemOff, parentOff,
+                out nint mtArrayBase,
+                out nint mtValueType,
+                out nint mtEnum,
+                out int arrayFlagsOff,
+                out uint arrayFlagsMask))
+            {
+                return default;
+            }
+
+            if (!TryProbeInterfaceMapLayout(
+                t, elemOff,
+                out InterfaceMapLayoutMode ifaceMode,
+                out int numIfacesOff,
+                out int ifaceMapPtrOff,
+                out int numVtableOff,
+                out int ifaceHeaderBase))
+            {
+                return default;
+            }
+
+            var candidate = new ArrayCovarianceProbeResult(
+                isSupported: true,
+                arrayElementTypeOffset: elemOff,
+                parentTypeOffset: parentOff,
+                arrayFlagsOffset: arrayFlagsOff,
+                arrayFlagsMask: arrayFlagsMask,
+                objectToken: t.Obj,
+                arrayBaseToken: mtArrayBase,
+                valueTypeToken: mtValueType,
+                enumToken: mtEnum,
+                objectArrayToken: t.ObjArr,
+                interfaceMode: ifaceMode,
+                numInterfacesOffset: numIfacesOff,
+                interfaceMapPtrOffset: ifaceMapPtrOff,
+                numVtableSlotsOffset: numVtableOff,
+                interfaceMapHeaderBase: ifaceHeaderBase);
+
+            return VerifyAllCovarianceProbeCases(candidate, t) ? candidate : default;
+        }
+        catch
+        {
+            return default;
+        }
+    }
+
+    private readonly struct CovarianceProbeTokens
+    {
+        public readonly nint Obj, Str, Base, Derived, Sealed, Impl1, Impl2, Impl2Virt, BoxedInt, BoxedLong, BoxedEnum;
+        public readonly nint StrArr, BaseArr, DerivedArr, ObjArr, IntArr, EnumArr, I1Arr, I2Arr, I3Arr, ObjArrArr, BaseArrArr, DerivedArrArr;
+        public readonly nint ArrayArr, ValueTypeArr, EnumTypeArr;
+
+        public CovarianceProbeTokens(int objectDataOffset, int hdrOff, TypeProbeImpl1 impl1, TypeProbeImpl2 impl2, TypeProbeImpl2Virt impl2Virt)
+        {
+            Obj = ReadRawHeaderWord(new object(), objectDataOffset, hdrOff);
+            Str = ReadRawHeaderWord("probe", objectDataOffset, hdrOff);
+            Base = ReadRawHeaderWord(new TypeProbeBase(), objectDataOffset, hdrOff);
+            Derived = ReadRawHeaderWord(new TypeProbeDerived(), objectDataOffset, hdrOff);
+            Sealed = ReadRawHeaderWord(new TypeProbeSealedA(), objectDataOffset, hdrOff);
+            Impl1 = ReadRawHeaderWord(impl1, objectDataOffset, hdrOff);
+            Impl2 = ReadRawHeaderWord(impl2, objectDataOffset, hdrOff);
+            Impl2Virt = ReadRawHeaderWord(impl2Virt, objectDataOffset, hdrOff);
+            BoxedInt = ReadRawHeaderWord((object)123, objectDataOffset, hdrOff);
+            BoxedLong = ReadRawHeaderWord((object)456L, objectDataOffset, hdrOff);
+            BoxedEnum = ReadRawHeaderWord((object)TypeProbeEnum.One, objectDataOffset, hdrOff);
+
+            StrArr = ReadRawHeaderWord(new string[1], objectDataOffset, hdrOff);
+            BaseArr = ReadRawHeaderWord(new TypeProbeBase[1], objectDataOffset, hdrOff);
+            DerivedArr = ReadRawHeaderWord(new TypeProbeDerived[1], objectDataOffset, hdrOff);
+            ObjArr = ReadRawHeaderWord(new object[1], objectDataOffset, hdrOff);
+            IntArr = ReadRawHeaderWord(new int[1], objectDataOffset, hdrOff);
+            EnumArr = ReadRawHeaderWord(new TypeProbeEnum[1], objectDataOffset, hdrOff);
+            I1Arr = ReadRawHeaderWord(new ITypeProbe1[1], objectDataOffset, hdrOff);
+            I2Arr = ReadRawHeaderWord(new ITypeProbe2[1], objectDataOffset, hdrOff);
+            I3Arr = ReadRawHeaderWord(new ITypeProbe3[1], objectDataOffset, hdrOff);
+            ObjArrArr = ReadRawHeaderWord(new object[1][], objectDataOffset, hdrOff);
+            BaseArrArr = ReadRawHeaderWord(new TypeProbeBase[1][], objectDataOffset, hdrOff);
+            DerivedArrArr = ReadRawHeaderWord(new TypeProbeDerived[1][], objectDataOffset, hdrOff);
+            ArrayArr = ReadRawHeaderWord(new Array[1], objectDataOffset, hdrOff);
+            ValueTypeArr = ReadRawHeaderWord(new ValueType[1], objectDataOffset, hdrOff);
+            EnumTypeArr = ReadRawHeaderWord(new Enum[1], objectDataOffset, hdrOff);
+        }
+    }
+
+    private static CovarianceProbeTokens CaptureCovarianceProbeTokens(
+        int objectDataOffset,
+        int hdrOff,
+        TypeProbeImpl1 impl1,
+        TypeProbeImpl2 impl2,
+        TypeProbeImpl2Virt impl2Virt)
+        => new(objectDataOffset, hdrOff, impl1, impl2, impl2Virt);
+
+    private static int ProbeUniqueArrayElementOffset(in CovarianceProbeTokens t)
+    {
+        int elemOff = -1;
+        for (int off = 0; off <= 128; off += IntPtr.Size)
+        {
+            if (*(nint*)(t.StrArr + off) == t.Str
+                && *(nint*)(t.BaseArr + off) == t.Base
+                && *(nint*)(t.DerivedArr + off) == t.Derived
+                && *(nint*)(t.ObjArr + off) == t.Obj
+                && *(nint*)(t.IntArr + off) == t.BoxedInt
+                && *(nint*)(t.ObjArrArr + off) == t.ObjArr)
+            {
+                if (elemOff >= 0)
+                    return -1;
+                elemOff = off;
+            }
+        }
+        return elemOff;
+    }
+
+    private static int ProbeUniqueParentTypeOffset(in CovarianceProbeTokens t)
+    {
+        int parentOff = -1;
+        for (int off = 0; off <= 128; off += IntPtr.Size)
+        {
+            if (*(nint*)(t.Derived + off) == t.Base
+                && *(nint*)(t.Base + off) == t.Obj
+                && *(nint*)(t.Sealed + off) == t.Obj
+                && *(nint*)(t.Str + off) == t.Obj
+                && *(nint*)(t.Obj + off) == 0)
+            {
+                if (parentOff >= 0)
+                    return -1;
+                parentOff = off;
+            }
+        }
+        return parentOff;
+    }
+
+    private static bool TryDeriveCoreTypeTokens(
+        in CovarianceProbeTokens t,
+        int elemOff,
+        int parentOff,
+        out nint mtArrayBase,
+        out nint mtValueType,
+        out nint mtEnum,
+        out int arrayFlagsOff,
+        out uint arrayFlagsMask)
+    {
+        arrayFlagsOff = 0;
+        arrayFlagsMask = 0;
+
+        mtArrayBase = *(nint*)(t.ArrayArr + elemOff);
+        mtValueType = *(nint*)(t.ValueTypeArr + elemOff);
+        mtEnum = *(nint*)(t.EnumTypeArr + elemOff);
+
+        if (mtArrayBase == 0 || *(nint*)(mtArrayBase + parentOff) != t.Obj)
+            return false;
+
+        if (mtValueType == 0
+            || *(nint*)(t.BoxedInt + parentOff) != mtValueType
+            || *(nint*)(t.BoxedLong + parentOff) != mtValueType
+            || *(nint*)(mtValueType + parentOff) != t.Obj)
+        {
+            return false;
+        }
+
+        if (mtEnum == 0
+            || *(nint*)(t.BoxedEnum + parentOff) != mtEnum
+            || *(nint*)(mtEnum + parentOff) != mtValueType)
+        {
+            return false;
+        }
+
+        // CoreCLR: distinct ParentTypeOffset and ArrayElementTypeOffset; all arrays have Parent == System.Array
+        if (elemOff != parentOff)
+        {
+            return *(nint*)(t.StrArr + parentOff) == mtArrayBase
+                && *(nint*)(t.BaseArr + parentOff) == mtArrayBase
+                && *(nint*)(t.IntArr + parentOff) == mtArrayBase
+                && *(nint*)(t.ObjArr + parentOff) == mtArrayBase
+                && *(nint*)(t.ObjArrArr + parentOff) == mtArrayBase;
+        }
+
+        // NativeAOT: ParentTypeOffset == ArrayElementTypeOffset (union field); dynamically probe unique array flag bit
+        nint mtI1 = *(nint*)(t.I1Arr + elemOff);
+        nint mtI2 = *(nint*)(t.I2Arr + elemOff);
+        if (mtI1 == 0 || mtI2 == 0)
+            return false;
+
+        int foundOff = -1;
+        uint foundMask = 0;
+        for (int off = 0; off <= 12; off += 4)
+        {
+            if (off == elemOff || off == elemOff + 4)
+                continue;
+
+            uint allArrays = *(uint*)(t.StrArr + off)
+                & *(uint*)(t.BaseArr + off)
+                & *(uint*)(t.DerivedArr + off)
+                & *(uint*)(t.ObjArr + off)
+                & *(uint*)(t.IntArr + off)
+                & *(uint*)(t.EnumArr + off)
+                & *(uint*)(t.I1Arr + off)
+                & *(uint*)(t.ObjArrArr + off)
+                & *(uint*)(t.ArrayArr + off)
+                & *(uint*)(t.ValueTypeArr + off)
+                & *(uint*)(t.EnumTypeArr + off);
+
+            uint anyNonArray = *(uint*)(t.Obj + off)
+                | *(uint*)(t.Str + off)
+                | *(uint*)(t.Base + off)
+                | *(uint*)(t.Derived + off)
+                | *(uint*)(t.Sealed + off)
+                | *(uint*)(t.Impl1 + off)
+                | *(uint*)(t.Impl2 + off)
+                | *(uint*)(t.Impl2Virt + off)
+                | *(uint*)(t.BoxedInt + off)
+                | *(uint*)(t.BoxedLong + off)
+                | *(uint*)(t.BoxedEnum + off)
+                | *(uint*)(mtArrayBase + off)
+                | *(uint*)(mtValueType + off)
+                | *(uint*)(mtEnum + off)
+                | *(uint*)(mtI1 + off)
+                | *(uint*)(mtI2 + off);
+
+            uint exclusive = allArrays & ~anyNonArray;
+            if (exclusive != 0 && (exclusive & (exclusive - 1)) == 0)
+            {
+                if (foundOff >= 0)
+                    return false;
+                foundOff = off;
+                foundMask = exclusive;
+            }
+        }
+
+        if (foundOff < 0)
+            return false;
+
+        arrayFlagsOff = foundOff;
+        arrayFlagsMask = foundMask;
+        return true;
+    }
+
+    private static bool TryProbeInterfaceMapLayout(
+        in CovarianceProbeTokens t,
+        int elemOff,
+        out InterfaceMapLayoutMode ifaceMode,
+        out int numIfacesOff,
+        out int ifaceMapPtrOff,
+        out int numVtableOff,
+        out int ifaceHeaderBase)
+    {
+        ifaceMode = InterfaceMapLayoutMode.None;
+        numIfacesOff = -1;
+        ifaceMapPtrOff = 0;
+        numVtableOff = 0;
+        ifaceHeaderBase = 0;
+
+        nint mtI1 = *(nint*)(t.I1Arr + elemOff);
+        nint mtI2 = *(nint*)(t.I2Arr + elemOff);
+        nint mtI3 = *(nint*)(t.I3Arr + elemOff);
+        if (mtI1 == 0 || mtI2 == 0 || mtI3 == 0 || mtI1 == mtI2 || mtI1 == mtI3 || mtI2 == mtI3)
+            return false;
+
+        for (int off = 0; off <= 64; off += 2)
+        {
+            if (*(ushort*)(t.Base + off) == 0
+                && *(ushort*)(t.Impl1 + off) == 1
+                && *(ushort*)(t.Impl2 + off) == 2
+                && *(ushort*)(t.Impl2Virt + off) == 2)
+            {
+                if (numIfacesOff >= 0)
+                    return false;
+                numIfacesOff = off;
+            }
+        }
+        if (numIfacesOff < 0)
+            return false;
+
+        // Mode A: CoreCLR indirect pointer *(nint*)(mt + mapPtrOff) -> InterfaceInfo[count]
+        int foundIndirect = -1;
+        for (int mapOff = 0; mapOff <= 128; mapOff += IntPtr.Size)
+        {
+            nint p1 = *(nint*)(t.Impl1 + mapOff);
+            nint p2 = *(nint*)(t.Impl2 + mapOff);
+            nint p2v = *(nint*)(t.Impl2Virt + mapOff);
+            if (IsPlausibleAdjacentPtr(p1, t.Impl1)
+                && IsPlausibleAdjacentPtr(p2, t.Impl2)
+                && IsPlausibleAdjacentPtr(p2v, t.Impl2Virt)
+                && MatchesInterfaceList((nint*)p1, 1, mtI1, 0)
+                && MatchesInterfaceList((nint*)p2, 2, mtI1, mtI2)
+                && MatchesInterfaceList((nint*)p2v, 2, mtI1, mtI2))
+            {
+                if (foundIndirect >= 0)
+                {
+                    foundIndirect = -1;
+                    break;
+                }
+                foundIndirect = mapOff;
+            }
+        }
+
+        if (foundIndirect >= 0)
+        {
+            ifaceMode = InterfaceMapLayoutMode.IndirectPointer;
+            ifaceMapPtrOff = foundIndirect;
+            return true;
+        }
+
+        // Mode B: NativeAOT inline interface map at mt + headerBase + *(ushort*)(mt + vtblOff) * IntPtr.Size
+        return TryProbeInlineInterfaceMap(t, mtI1, mtI2, out ifaceMode, out numVtableOff, out ifaceHeaderBase);
+    }
+
+    private static bool TryProbeInlineInterfaceMap(
+        in CovarianceProbeTokens t,
+        nint mtI1,
+        nint mtI2,
+        out InterfaceMapLayoutMode ifaceMode,
+        out int numVtableOff,
+        out int ifaceHeaderBase)
+    {
+        ifaceMode = InterfaceMapLayoutMode.None;
+        numVtableOff = 0;
+        ifaceHeaderBase = 0;
+
+        int foundVtbl = -1;
+        int foundBase = -1;
+        for (int vOff = 0; vOff <= 64; vOff += 2)
+        {
+            ushort v1 = *(ushort*)(t.Impl1 + vOff);
+            ushort v2 = *(ushort*)(t.Impl2 + vOff);
+            ushort v2v = *(ushort*)(t.Impl2Virt + vOff);
+            if (v2v != v2 + 3 || v2 < 1 || v2 > 64 || v1 < 1 || v1 > 64)
+                continue;
+
+            for (int hBase = 16; hBase <= 64; hBase += IntPtr.Size)
+            {
+                nint* m1 = (nint*)(t.Impl1 + hBase + v1 * IntPtr.Size);
+                nint* m2 = (nint*)(t.Impl2 + hBase + v2 * IntPtr.Size);
+                nint* m2v = (nint*)(t.Impl2Virt + hBase + v2v * IntPtr.Size);
+                if (MatchesInterfaceList(m1, 1, mtI1, 0)
+                    && MatchesInterfaceList(m2, 2, mtI1, mtI2)
+                    && MatchesInterfaceList(m2v, 2, mtI1, mtI2))
+                {
+                    if (foundVtbl >= 0)
+                        return false;
+                    foundVtbl = vOff;
+                    foundBase = hBase;
+                }
+            }
+        }
+
+        if (foundVtbl < 0)
+            return false;
+
+        ifaceMode = InterfaceMapLayoutMode.InlineAfterVtable;
+        numVtableOff = foundVtbl;
+        ifaceHeaderBase = foundBase;
+        return true;
+    }
+
+    private static bool VerifyAllCovarianceProbeCases(in ArrayCovarianceProbeResult c, in CovarianceProbeTokens t)
+    {
+        bool ok = VerifyArrayCovarianceProbe(c, t.StrArr, t.Str)
+            && !VerifyArrayCovarianceProbe(c, t.StrArr, t.Base)
+            && VerifyArrayCovarianceProbe(c, t.BaseArr, t.Derived)
+            && !VerifyArrayCovarianceProbe(c, t.DerivedArr, t.Base)
+            && !VerifyArrayCovarianceProbe(c, t.DerivedArr, t.Sealed)
+            && VerifyArrayCovarianceProbe(c, t.ObjArr, t.Str)
+            && VerifyArrayCovarianceProbe(c, t.ObjArr, t.Derived)
+            && VerifyArrayCovarianceProbe(c, t.I1Arr, t.Impl1)
+            && VerifyArrayCovarianceProbe(c, t.I1Arr, t.Impl2)
+            && VerifyArrayCovarianceProbe(c, t.I1Arr, t.Impl2Virt)
+            && !VerifyArrayCovarianceProbe(c, t.I1Arr, t.Base);
+        if (!ok)
+            return false;
+
+        return VerifyArrayCovarianceProbe(c, t.I2Arr, t.Impl2)
+            && VerifyArrayCovarianceProbe(c, t.I2Arr, t.Impl2Virt)
+            && !VerifyArrayCovarianceProbe(c, t.I2Arr, t.Impl1)
+            && !VerifyArrayCovarianceProbe(c, t.I3Arr, t.Impl2)
+            && !VerifyArrayCovarianceProbe(c, t.IntArr, t.BoxedInt)
+            && !VerifyArrayCovarianceProbe(c, t.EnumArr, t.BoxedEnum)
+            && !VerifyArrayCovarianceProbe(c, t.Base, t.Base)
+            && VerifyArrayCovarianceProbe(c, t.ObjArrArr, t.StrArr)
+            && !VerifyArrayCovarianceProbe(c, t.ObjArrArr, t.IntArr)
+            && VerifyArrayCovarianceProbe(c, t.BaseArrArr, t.DerivedArr)
+            && !VerifyArrayCovarianceProbe(c, t.DerivedArrArr, t.BaseArr)
+            && VerifyArrayCovarianceProbe(c, t.ArrayArr, t.StrArr)
+            && !VerifyArrayCovarianceProbe(c, t.ArrayArr, t.Base)
+            && VerifyArrayCovarianceProbe(c, t.ValueTypeArr, t.BoxedInt)
+            && !VerifyArrayCovarianceProbe(c, t.ValueTypeArr, t.Str)
+            && VerifyArrayCovarianceProbe(c, t.EnumTypeArr, t.BoxedEnum)
+            && !VerifyArrayCovarianceProbe(c, t.EnumTypeArr, t.BoxedInt);
+    }
+
+    private static bool IsPlausibleAdjacentPtr(nint ptr, nint mt)
+    {
+        if (ptr == 0 || ((nuint)ptr & ((nuint)IntPtr.Size - 1)) != 0)
+            return false;
+        nuint a = (nuint)ptr;
+        nuint b = (nuint)mt;
+        nuint diff = a >= b ? a - b : b - a;
+        return diff < (64u * 1024u * 1024u);
+    }
+
+    private static bool MatchesInterfaceList(nint* list, int count, nint a, nint b)
+        => count == 1
+            ? list[0] == a
+            : count == 2 && ((list[0] == a && list[1] == b) || (list[0] == b && list[1] == a));
+
+    private static bool IsArrayMethodTable(in ArrayCovarianceProbeResult p, nint mt)
+        => p.ArrayFlagsMask != 0
+            ? (*(uint*)(mt + p.ArrayFlagsOffset) & p.ArrayFlagsMask) != 0
+            : *(nint*)(mt + p.ParentTypeOffset) == p.ArrayBaseToken;
+
+    private static bool VerifyArrayCovarianceProbe(in ArrayCovarianceProbeResult p, nint arrMt, nint valMt)
+    {
+        if (arrMt == p.ObjectArrayToken)
+            return true;
+        if (!IsArrayMethodTable(p, arrMt))
+            return false;
+
+        nint elemMt = *(nint*)(arrMt + p.ArrayElementTypeOffset);
+        if (elemMt == 0)
+            return false;
+        if (elemMt == p.ObjectToken)
+            return true;
+
+        if (!(p.ArrayFlagsMask != 0 && IsArrayMethodTable(p, elemMt)))
+        {
+            nint elemParent = *(nint*)(elemMt + p.ParentTypeOffset);
+            if (elemParent == p.EnumToken || (elemParent == p.ValueTypeToken && elemMt != p.EnumToken))
+                return false;
+        }
+
+        nint curValMt = valMt;
+        nint curElemMt = elemMt;
+        for (int depth = 0; depth < 8; depth++)
+        {
+            if (curValMt == curElemMt)
+                return true;
+
+            // Walk superclass chain (on NativeAOT, array MTs share +ParentTypeOffset with ElementType; their superclass is System.Array)
+            if (p.ArrayFlagsMask != 0 && IsArrayMethodTable(p, curValMt))
+            {
+                if (curElemMt == p.ArrayBaseToken)
+                    return true;
+            }
+            else
+            {
+                nint walk = *(nint*)(curValMt + p.ParentTypeOffset);
+                while (walk != 0)
+                {
+                    if (walk == curElemMt)
+                        return true;
+                    walk = *(nint*)(walk + p.ParentTypeOffset);
+                }
+            }
+
+            // Scan interface map
+            ushort numIfaces = *(ushort*)(curValMt + p.NumInterfacesOffset);
+            if (numIfaces > 0)
+            {
+                nint* map = p.InterfaceMode == InterfaceMapLayoutMode.IndirectPointer
+                    ? *(nint**)(curValMt + p.InterfaceMapPtrOffset)
+                    : (nint*)(curValMt + p.InterfaceMapHeaderBase + *(ushort*)(curValMt + p.NumVtableSlotsOffset) * IntPtr.Size);
+                if (map is not null)
+                {
+                    for (int i = 0; i < numIfaces; i++)
+                    {
+                        if (map[i] == curElemMt)
+                            return true;
+                    }
+                }
+            }
+
+            // Recursive single-dim reference-array covariance (e.g. Dog[] -> Animal[], string[] -> object[])
+            if (!IsArrayMethodTable(p, curElemMt) || !IsArrayMethodTable(p, curValMt))
+                return false;
+
+            curElemMt = *(nint*)(curElemMt + p.ArrayElementTypeOffset);
+            curValMt = *(nint*)(curValMt + p.ArrayElementTypeOffset);
+            if (curElemMt == 0 || curValMt == 0)
+                return false;
+
+            if (!(p.ArrayFlagsMask != 0 && IsArrayMethodTable(p, curValMt)))
+            {
+                nint vp = *(nint*)(curValMt + p.ParentTypeOffset);
+                if (vp == p.EnumToken || (vp == p.ValueTypeToken && curValMt != p.EnumToken))
+                    return false;
+            }
+
+            if (curElemMt == p.ObjectToken)
+                return true;
+        }
+        return false;
+    }
+#else
+    private static nint ProbeWriteBarrierPointer(int objectDataOffset) => 0;
+
+    private static ArrayCovarianceProbeResult ProbeArrayCovarianceLayout(int objectDataOffset, TypeTokenProbeResult typeProbe) => default;
+#endif
 }

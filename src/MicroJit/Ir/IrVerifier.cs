@@ -886,6 +886,7 @@ public static class IrVerifier
             int[]? windowByteLen = null;
             bool[]? windowWritable = null;
             bool[]? windowAllowsObjLoad = null;
+            int[]? windowOwnerObj = null;
             bool[]? objNonNull = null;
 
             // Pass 2: validate operands, types, data/helper/func IDs
@@ -1190,6 +1191,15 @@ public static class IrVerifier
                         ExpectObjOffset(fn, ins.Imm, requireRefAligned: false, i);
                         break;
 
+                    case IrOp.ObjStoreObj:
+                        usesObjPtr = true;
+                        if (ins.Dest != -1 || ins.ResultType != IrType.Void)
+                            throw new IrVerificationException(fn.Name, i, "ObjStoreObj must have Void result type and Dest = -1.");
+                        ExpectNonNullObj(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, objNonNull, ins.Src0, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.ObjPtr, i);
+                        ExpectObjOffset(fn, ins.Imm, requireRefAligned: true, i);
+                        break;
+
                     case IrOp.ObjSliceWindow:
                     {
                         usesObjPtr = true;
@@ -1207,8 +1217,6 @@ public static class IrVerifier
                         ClrObjectLayout.UnpackSliceMeta(ins.Src2, out int elemSize, out bool writable, out bool allowObjLoad);
                         if (elemSize <= 0 || elemSize > ClrObjectLayout.MaxObjectFieldOffset)
                             throw new IrVerificationException(fn.Name, i, $"ObjSliceWindow element size {elemSize} is out of range.");
-                        if (writable && allowObjLoad)
-                            throw new IrVerificationException(fn.Name, i, "ObjSliceWindow cannot be both writable and allowObjLoad (reference-array writes require GC write barriers).");
                         if (allowObjLoad && elemSize != ClrObjectLayout.ReferenceSize)
                             throw new IrVerificationException(fn.Name, i, $"ObjSliceWindow with allowObjLoad requires element size {ClrObjectLayout.ReferenceSize}, got {elemSize}.");
 
@@ -1231,6 +1239,12 @@ public static class IrVerifier
                             windowAllowsObjLoad ??= new bool[valCount];
                             windowAllowsObjLoad[ins.Dest] = true;
                         }
+                        if (windowOwnerObj is null)
+                        {
+                            windowOwnerObj = new int[valCount];
+                            windowOwnerObj.AsSpan().Fill(-1);
+                        }
+                        windowOwnerObj[ins.Dest] = ins.Src0;
                         break;
                     }
 
@@ -1287,17 +1301,25 @@ public static class IrVerifier
 
                     case IrOp.WindowLoadU8:
                         ExpectWindow(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, windowByteLen, windowWritable, ins.Src0, ins.Imm, 1, requireWritable: false, i);
+                        if (windowAllowsObjLoad != null && windowAllowsObjLoad[ins.Src0])
+                            throw new IrVerificationException(fn.Name, i, $"Primitive {ins.Op} is forbidden on reference-array window v{ins.Src0}; use WindowLoadObj.");
                         break;
                     case IrOp.WindowLoadU16:
                         ExpectWindow(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, windowByteLen, windowWritable, ins.Src0, ins.Imm, 2, requireWritable: false, i);
+                        if (windowAllowsObjLoad != null && windowAllowsObjLoad[ins.Src0])
+                            throw new IrVerificationException(fn.Name, i, $"Primitive {ins.Op} is forbidden on reference-array window v{ins.Src0}; use WindowLoadObj.");
                         break;
                     case IrOp.WindowLoadI32:
                     case IrOp.WindowLoadF32:
                         ExpectWindow(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, windowByteLen, windowWritable, ins.Src0, ins.Imm, 4, requireWritable: false, i);
+                        if (windowAllowsObjLoad != null && windowAllowsObjLoad[ins.Src0])
+                            throw new IrVerificationException(fn.Name, i, $"Primitive {ins.Op} is forbidden on reference-array window v{ins.Src0}; use WindowLoadObj.");
                         break;
                     case IrOp.WindowLoadI64:
                     case IrOp.WindowLoadF64:
                         ExpectWindow(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, windowByteLen, windowWritable, ins.Src0, ins.Imm, 8, requireWritable: false, i);
+                        if (windowAllowsObjLoad != null && windowAllowsObjLoad[ins.Src0])
+                            throw new IrVerificationException(fn.Name, i, $"Primitive {ins.Op} is forbidden on reference-array window v{ins.Src0}; use WindowLoadObj.");
                         break;
                     case IrOp.WindowLoadObj:
                         usesObjPtr = true;
@@ -1305,34 +1327,60 @@ public static class IrVerifier
                             throw new IrVerificationException(fn.Name, i, "WindowLoadObj must define an ObjPtr value.");
                         ExpectWindow(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, windowByteLen, windowWritable, ins.Src0, ins.Imm, ClrObjectLayout.ReferenceSize, requireWritable: false, i);
                         if (windowAllowsObjLoad == null || !windowAllowsObjLoad[ins.Src0])
-                            throw new IrVerificationException(fn.Name, i, $"Window v{ins.Src0} does not permit WindowLoadObj (requires a read-only reference-array ObjSliceWindow).");
+                            throw new IrVerificationException(fn.Name, i, $"Window v{ins.Src0} does not permit WindowLoadObj (requires a reference-array ObjSliceWindow).");
                         if ((ins.Imm % ClrObjectLayout.ReferenceSize) != 0)
                             throw new IrVerificationException(fn.Name, i, $"WindowLoadObj offset {ins.Imm} must be aligned to {ClrObjectLayout.ReferenceSize} bytes.");
                         break;
 
                     case IrOp.WindowStoreU8:
                         ExpectWindow(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, windowByteLen, windowWritable, ins.Src0, ins.Imm, 1, requireWritable: true, i);
+                        if (windowAllowsObjLoad != null && windowAllowsObjLoad[ins.Src0])
+                            throw new IrVerificationException(fn.Name, i, $"Primitive {ins.Op} is forbidden on reference-array window v{ins.Src0}; use WindowStoreObj.");
                         ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.I32, i);
                         break;
                     case IrOp.WindowStoreU16:
                         ExpectWindow(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, windowByteLen, windowWritable, ins.Src0, ins.Imm, 2, requireWritable: true, i);
+                        if (windowAllowsObjLoad != null && windowAllowsObjLoad[ins.Src0])
+                            throw new IrVerificationException(fn.Name, i, $"Primitive {ins.Op} is forbidden on reference-array window v{ins.Src0}; use WindowStoreObj.");
                         ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.I32, i);
                         break;
                     case IrOp.WindowStoreI32:
                         ExpectWindow(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, windowByteLen, windowWritable, ins.Src0, ins.Imm, 4, requireWritable: true, i);
+                        if (windowAllowsObjLoad != null && windowAllowsObjLoad[ins.Src0])
+                            throw new IrVerificationException(fn.Name, i, $"Primitive {ins.Op} is forbidden on reference-array window v{ins.Src0}; use WindowStoreObj.");
                         ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.I32, i);
                         break;
                     case IrOp.WindowStoreF32:
                         ExpectWindow(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, windowByteLen, windowWritable, ins.Src0, ins.Imm, 4, requireWritable: true, i);
+                        if (windowAllowsObjLoad != null && windowAllowsObjLoad[ins.Src0])
+                            throw new IrVerificationException(fn.Name, i, $"Primitive {ins.Op} is forbidden on reference-array window v{ins.Src0}; use WindowStoreObj.");
                         ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.F32, i);
                         break;
                     case IrOp.WindowStoreI64:
                         ExpectWindow(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, windowByteLen, windowWritable, ins.Src0, ins.Imm, 8, requireWritable: true, i);
+                        if (windowAllowsObjLoad != null && windowAllowsObjLoad[ins.Src0])
+                            throw new IrVerificationException(fn.Name, i, $"Primitive {ins.Op} is forbidden on reference-array window v{ins.Src0}; use WindowStoreObj.");
                         ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.I64, i);
                         break;
                     case IrOp.WindowStoreF64:
                         ExpectWindow(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, windowByteLen, windowWritable, ins.Src0, ins.Imm, 8, requireWritable: true, i);
+                        if (windowAllowsObjLoad != null && windowAllowsObjLoad[ins.Src0])
+                            throw new IrVerificationException(fn.Name, i, $"Primitive {ins.Op} is forbidden on reference-array window v{ins.Src0}; use WindowStoreObj.");
                         ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.F64, i);
+                        break;
+                    case IrOp.WindowStoreObj:
+                        usesObjPtr = true;
+                        if (ins.Dest != -1 || ins.ResultType != IrType.Void)
+                            throw new IrVerificationException(fn.Name, i, "WindowStoreObj must have Void result type and Dest = -1.");
+                        ExpectWindow(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, windowByteLen, windowWritable, ins.Src0, ins.Imm, ClrObjectLayout.ReferenceSize, requireWritable: true, i);
+                        if (windowAllowsObjLoad == null || !windowAllowsObjLoad[ins.Src0])
+                            throw new IrVerificationException(fn.Name, i, $"Window v{ins.Src0} does not permit WindowStoreObj (requires a writable reference-array ObjSliceWindow).");
+                        if ((ins.Imm % ClrObjectLayout.ReferenceSize) != 0)
+                            throw new IrVerificationException(fn.Name, i, $"WindowStoreObj offset {ins.Imm} must be aligned to {ClrObjectLayout.ReferenceSize} bytes.");
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.ObjPtr, i);
+                        ExpectNonNullObj(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, objNonNull, ins.Src2, i);
+                        if (windowOwnerObj == null || windowOwnerObj[ins.Src0] != ins.Src2)
+                            throw new IrVerificationException(fn.Name, i, $"WindowStoreObj owning array v{ins.Src2} does not match the non-null array defining window v{ins.Src0}.");
                         break;
 
                     case IrOp.DataLen:
@@ -1564,8 +1612,10 @@ public static class IrVerifier
                     or IrOp.ObjLoadU8 or IrOp.ObjLoadU16 or IrOp.ObjLoadI32 or IrOp.ObjLoadI64 or IrOp.ObjLoadF32 or IrOp.ObjLoadF64 or IrOp.ObjLoadObj)
                     sb.Append($" v{ins.Src0} + {ins.Imm}");
                 else if (ins.Op is IrOp.WindowStoreU8 or IrOp.WindowStoreU16 or IrOp.WindowStoreI32 or IrOp.WindowStoreI64 or IrOp.WindowStoreF32 or IrOp.WindowStoreF64
-                    or IrOp.ObjStoreU8 or IrOp.ObjStoreU16 or IrOp.ObjStoreI32 or IrOp.ObjStoreI64 or IrOp.ObjStoreF32 or IrOp.ObjStoreF64)
+                    or IrOp.ObjStoreU8 or IrOp.ObjStoreU16 or IrOp.ObjStoreI32 or IrOp.ObjStoreI64 or IrOp.ObjStoreF32 or IrOp.ObjStoreF64 or IrOp.ObjStoreObj)
                     sb.Append($" v{ins.Src0} + {ins.Imm}, v{ins.Src1}");
+                else if (ins.Op == IrOp.WindowStoreObj)
+                    sb.Append($" v{ins.Src0} + {ins.Imm}, v{ins.Src1} (arr=v{ins.Src2})");
                 else if (ins.Op is IrOp.CallLocal or IrOp.TailCallLocal or IrOp.CallHelper)
                 {
                     var callArgs = fn.CallArgs[ins.Src0].ArgValueIds;

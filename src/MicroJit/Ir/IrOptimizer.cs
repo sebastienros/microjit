@@ -527,6 +527,7 @@ internal static class IrOptimizer
 
             // Src0, Src1, Src2 are SSA
             IrOp.SelectI32 or IrOp.SelectI64 or IrOp.SelectF32 or IrOp.SelectF64 or IrOp.SelectObj
+                or IrOp.WindowStoreObj
                 or IrOp.FmaF32 or IrOp.FmaF64
                 or IrOp.MatchBytes or IrOp.CopyDataToBuf
                 or IrOp.FindCharRangeU16 or IrOp.SkipCharRangeU16 => 0b111,
@@ -618,8 +619,8 @@ internal static class IrOptimizer
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool MayMutateBufferMemory(IrOp op)
         => op is IrOp.BufStoreU8 or IrOp.BufStoreU16 or IrOp.BufStoreI32 or IrOp.BufStoreI64 or IrOp.BufStoreF32 or IrOp.BufStoreF64
-            or IrOp.WindowStoreU8 or IrOp.WindowStoreU16 or IrOp.WindowStoreI32 or IrOp.WindowStoreI64 or IrOp.WindowStoreF32 or IrOp.WindowStoreF64
-            or IrOp.ObjStoreU8 or IrOp.ObjStoreU16 or IrOp.ObjStoreI32 or IrOp.ObjStoreI64 or IrOp.ObjStoreF32 or IrOp.ObjStoreF64
+            or IrOp.WindowStoreU8 or IrOp.WindowStoreU16 or IrOp.WindowStoreI32 or IrOp.WindowStoreI64 or IrOp.WindowStoreF32 or IrOp.WindowStoreF64 or IrOp.WindowStoreObj
+            or IrOp.ObjStoreU8 or IrOp.ObjStoreU16 or IrOp.ObjStoreI32 or IrOp.ObjStoreI64 or IrOp.ObjStoreF32 or IrOp.ObjStoreF64 or IrOp.ObjStoreObj
             or IrOp.CopyDataToBuf or IrOp.CallLocal or IrOp.CallHelper or IrOp.TailCallLocal;
 
     /// <summary>
@@ -4016,7 +4017,7 @@ internal static class IrOptimizer
                             for (int e = 0; e < oEntries.Count; e++)
                             {
                                 var ent = oEntries[e];
-                                if (ent.DefIdx < i && ent.SliceCount >= sliceCount && (!rw || ent.Writable) && (!allowObjLoad || ent.AllowObjLoad))
+                                if (ent.DefIdx < i && ent.SliceCount >= sliceCount && (!rw || ent.Writable) && ent.AllowObjLoad == allowObjLoad)
                                 {
                                     RecordAlias(ins.Dest, ent.ValId);
                                     instrs[i] = NopInstr;

@@ -822,6 +822,185 @@ static void Require(bool condition, string message)
     Console.WriteLine($"  [PASS] Phase 3 GDV & inline caches (MethodTable* offset={ClrObjectLayout.TypeTokenOffset}, Mono->Bi->Mega deopts={compiledIc.DeoptCount}, 0 B alloc) in NativeAOT");
 }
 
+// 16. Phase 4: GC Write-Barrier Reference Field/Array Stores, Array Covariance & Embedded Struct-in-Class in NativeAOT
+{
+    Require(ClrObjectLayout.IsWriteBarrierSupported, "Expected ClrObjectLayout.IsWriteBarrierSupported == true in NativeAOT");
+    Require(ClrObjectLayout.IsArrayCovarianceSupported, "Expected ClrObjectLayout.IsArrayCovarianceSupported == true in NativeAOT");
+
+    var fBoxChild = JitField.Class((SmokeRefBox b) => ref b.Child, "Child");
+    var fBoxTag = JitField.Class((SmokeRefBox b) => ref b.Tag, "Tag");
+    var fBoxBounds = JitField.ClassStruct((SmokeRefBox b) => ref b.Bounds, "Bounds");
+    var fBoundsW = JitField.Struct((ref SmokeBounds b) => ref b.Width, "Width");
+    var fBoundsH = JitField.Struct((ref SmokeBounds b) => ref b.Height, "Height");
+    var boundsLayout = new JitStructLayout<SmokeBounds>(fBoundsW, fBoundsH);
+
+    // 16a. Gen 2 <- Gen 0 GC write-barrier stress on ObjStoreObj & WindowStoreObj in NativeAOT
+    const int StressN = 256;
+    var gen2Boxes = new SmokeRefBox[StressN];
+    var gen2Arr = new SmokePolyAlpha?[StressN];
+    for (int i = 0; i < StressN; i++)
+        gen2Boxes[i] = new SmokeRefBox { Id = i };
+
+    for (int g = 0; g < 16 && (GC.GetGeneration(gen2Boxes[0]) < 2 || GC.GetGeneration(gen2Arr) < 2); g++)
+        GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+    Require(GC.GetGeneration(gen2Boxes[0]) == 2 && GC.GetGeneration(gen2Arr) == 2, "Expected Gen 2 promotion in NativeAOT stress");
+
+    var pBox = JitExpression.Parameter<SmokeRefBox>("box");
+    var pChild = JitExpression.Parameter<SmokePolyAlpha>("child");
+    var pTag = JitExpression.Parameter<string>("tag");
+    var setRefFields = JitExpression.Action<SmokeRefBox, SmokePolyAlpha, string>(
+        JitExpression.Block(
+            JitExpression.Assign(JitExpression.Field(pBox, fBoxChild), pChild),
+            JitExpression.Assign(JitExpression.Field(pBox, fBoxTag), pTag),
+            JitExpression.Empty()),
+        pBox, pChild, pTag, "smoke_set_ref_fields");
+
+    var pAlphaArr = JitExpression.Parameter<SmokePolyAlpha[]>("arr");
+    var pIdx = JitExpression.Parameter<int>("idx");
+    var setAlphaElem = JitExpression.Action<SmokePolyAlpha[], int, SmokePolyAlpha>(
+        JitExpression.ArraySet<SmokePolyAlpha>(pAlphaArr, pIdx, pChild),
+        pAlphaArr, pIdx, pChild, "smoke_set_ref_elem");
+
+    using (var cSetFields = setRefFields.Compile(new JitCompileOptions { Backend = JitBackendKind.NativeJit, Optimization = OptimizationLevel.O2 }))
+    using (var cSetElem = setAlphaElem.Compile(new JitCompileOptions { Backend = JitBackendKind.NativeJit, Optimization = OptimizationLevel.O2 }))
+    {
+        var fnFields = cSetFields.Delegate;
+        var fnElem = cSetElem.Delegate;
+
+        for (int round = 1; round <= 4; round++)
+        {
+            for (int i = 0; i < StressN; i++)
+            {
+                var c = new SmokePolyAlpha { BaseId = round * 10_000 + i, Scale = i * 1.5 };
+                string tag = string.Create(null, $"aot-{round}-{i}");
+                fnFields(gen2Boxes[i], c, tag);
+                fnElem(gen2Arr!, i, c);
+            }
+
+            // Allocate Gen 0 noise and force full compacting GC
+            long noise = 0;
+            for (int k = 0; k < 2000; k++)
+                noise += (new byte[128 + (k & 31)])[0];
+            GC.KeepAlive(noise);
+            GC.Collect(0, GCCollectionMode.Forced, blocking: true, compacting: true);
+            GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+
+            for (int i = 0; i < StressN; i++)
+            {
+                int expId = round * 10_000 + i;
+                Require(gen2Boxes[i].Child is not null && gen2Boxes[i].Child!.BaseId == expId, $"Gen2 box child corrupted at {i}");
+                Require(gen2Boxes[i].Tag == $"aot-{round}-{i}", $"Gen2 box tag corrupted at {i}");
+                Require(ReferenceEquals(gen2Arr[i], gen2Boxes[i].Child), $"Gen2 array slot corrupted at {i}");
+            }
+        }
+    }
+
+    // 16b. Array covariance type safety in NativeAOT (class, interface & jagged value-type array rejection)
+    var pBaseArr = JitExpression.Parameter<SmokePolyBase[]>("baseArr");
+    var pBaseVal = JitExpression.Parameter<SmokePolyBase>("baseVal");
+    var setBaseElem = JitExpression.Action<SmokePolyBase[], int, SmokePolyBase>(
+        JitExpression.ArraySet<SmokePolyBase>(pBaseArr, pIdx, pBaseVal),
+        pBaseArr, pIdx, pBaseVal, "smoke_cov_base");
+
+    using (var cCov = setBaseElem.Compile(new JitCompileOptions { Backend = JitBackendKind.NativeJit, Optimization = OptimizationLevel.O2 }))
+    {
+        SmokePolyBase[] covAlphas = new SmokePolyAlpha[] { new() { BaseId = 1 }, new() { BaseId = 2 } };
+        var goodAlpha = new SmokePolyAlpha { BaseId = 99 };
+        cCov.Delegate(covAlphas, 0, goodAlpha);
+        Require(ReferenceEquals(covAlphas[0], goodAlpha), "Expected covariant SmokePolyAlpha store to succeed");
+        cCov.Delegate(covAlphas, 1, null!);
+        Require(covAlphas[1] is null, "Expected null store into covariant array to succeed");
+
+        bool trappedCov = false;
+        try { cCov.Delegate(covAlphas, 0, new SmokePolyBeta { BaseId = 7 }); }
+        catch (JitTrapException ex) when (ex.Trap == TrapKind.TypeMismatch) { trappedCov = true; }
+        Require(trappedCov, "Expected TrapKind.TypeMismatch storing SmokePolyBeta into SmokePolyAlpha[] in NativeAOT");
+        Require(ReferenceEquals(covAlphas[0], goodAlpha), "Expected slot unchanged after covariant trap");
+    }
+
+    // Interface array covariance (NativeAOT inline interface map!)
+    var pIfaceArr = JitExpression.Parameter<ISmokeTag[]>("iArr");
+    var pIfaceVal = JitExpression.Parameter<ISmokeTag>("iVal");
+    var setIfaceElem = JitExpression.Action<ISmokeTag[], int, ISmokeTag>(
+        JitExpression.ArraySet<ISmokeTag>(pIfaceArr, pIdx, pIfaceVal),
+        pIfaceArr, pIdx, pIfaceVal, "smoke_cov_iface");
+
+    using (var cIface = setIfaceElem.Compile(new JitCompileOptions { Backend = JitBackendKind.NativeJit, Optimization = OptimizationLevel.O2 }))
+    {
+        ISmokeTag[] subIfaceArr = new ISmokeSubTag[2];
+        var goodSub = new SmokeSubTagImpl();
+        cIface.Delegate(subIfaceArr, 0, goodSub);
+        Require(ReferenceEquals(subIfaceArr[0], goodSub), "Expected interface covariant store in NativeAOT");
+
+        bool trappedIface = false;
+        try { cIface.Delegate(subIfaceArr, 0, new SmokeBaseTagImpl()); }
+        catch (JitTrapException ex) when (ex.Trap == TrapKind.TypeMismatch) { trappedIface = true; }
+        Require(trappedIface, "Expected TrapKind.TypeMismatch on interface covariance mismatch in NativeAOT");
+    }
+
+    // Array[] superclass covariance & jagged object[][] vs int[] rejection (exercises NativeAOT union-MT array flags!)
+    var pObjArr = JitExpression.Parameter<object[]>("objArr");
+    var pObjVal = JitExpression.Parameter<object>("objVal");
+    var setObjElem = JitExpression.Action<object[], int, object>(
+        JitExpression.ArraySet<object>(pObjArr, pIdx, pObjVal),
+        pObjArr, pIdx, pObjVal, "smoke_cov_obj");
+
+    using (var cObj = setObjElem.Compile(new JitCompileOptions { Backend = JitBackendKind.NativeJit, Optimization = OptimizationLevel.O2 }))
+    {
+        object[] arrOfArray = new Array[2];
+        var strArr = new[] { "ok" };
+        cObj.Delegate(arrOfArray, 0, strArr);
+        Require(ReferenceEquals(arrOfArray[0], strArr), "Expected string[] into Array[] to succeed in NativeAOT");
+
+        bool trappedNonArr = false;
+        try { cObj.Delegate(arrOfArray, 1, new SmokePolyAlpha()); }
+        catch (JitTrapException ex) when (ex.Trap == TrapKind.TypeMismatch) { trappedNonArr = true; }
+        Require(trappedNonArr, "Expected TrapKind.TypeMismatch storing non-array into Array[] in NativeAOT");
+
+        object[] jaggedObj = new object[2][];
+        cObj.Delegate(jaggedObj, 0, strArr);
+        Require(ReferenceEquals(jaggedObj[0], strArr), "Expected string[] into object[][] to succeed in NativeAOT");
+
+        bool trappedIntArr = false;
+        try { cObj.Delegate(jaggedObj, 1, new int[] { 1, 2 }); }
+        catch (JitTrapException ex) when (ex.Trap == TrapKind.TypeMismatch) { trappedIntArr = true; }
+        Require(trappedIntArr, "Expected TrapKind.TypeMismatch storing int[] into object[][] in NativeAOT");
+    }
+
+    // 16c. Embedded struct-in-class zero-copy chained access + StructVariable + StoreStruct (0 B alloc)
+    var localB = JitExpression.StructVariable<SmokeBounds>("b");
+    var fSubWidth = fBoxBounds.SubField(fBoundsW);
+    var mutateEmbedded = JitExpression.Func<SmokeRefBox, double>(
+        JitExpression.Block(
+            [localB],
+            JitExpression.Assign(localB, JitExpression.Field(pBox, fBoxBounds)),
+            JitExpression.MultiplyAssign(JitExpression.Field(localB, fBoundsW), 2.0),
+            JitExpression.AddAssign(JitExpression.Field(localB, fBoundsH), 1.5),
+            JitExpression.StoreStruct(JitExpression.Field(pBox, fBoxBounds), localB, boundsLayout),
+            JitExpression.Field(pBox, fSubWidth) + JitExpression.Field(JitExpression.Field(pBox, fBoxBounds), fBoundsH)),
+        pBox, "smoke_embedded_struct");
+
+    using (var cEmb = mutateEmbedded.Compile(new JitCompileOptions { Backend = JitBackendKind.NativeJit, Optimization = OptimizationLevel.O2 }))
+    {
+        var sampleBox = new SmokeRefBox { Bounds = new SmokeBounds { Width = 3.0, Height = 4.0 } };
+        double areaSum = cEmb.Delegate(sampleBox); // Width=6.0, Height=5.5 => 11.5
+        Require(Math.Abs(areaSum - 11.5) < 1e-12, $"Expected embedded struct result 11.5, got {areaSum}");
+        Require(Math.Abs(sampleBox.Bounds.Width - 6.0) < 1e-12 && Math.Abs(sampleBox.Bounds.Height - 5.5) < 1e-12, "Embedded struct mutation mismatch");
+
+        long a0 = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 500; i++)
+        {
+            sampleBox.Bounds.Width = 3.0;
+            sampleBox.Bounds.Height = 4.0;
+            _ = cEmb.Delegate(sampleBox);
+        }
+        long a1 = GC.GetAllocatedBytesForCurrentThread();
+        Require(a1 - a0 == 0, $"Expected 0 B allocated across 500 embedded struct calls in NativeAOT, got {a1 - a0} B");
+    }
+
+    Console.WriteLine("  [PASS] Phase 4 GC write barriers (Gen2<-Gen0 stress), class/interface array covariance, and embedded struct-in-class (0 B alloc) in NativeAOT");
+}
+
 Console.WriteLine("=== ALL NATIVEAOT CHECKS PASSED! ===");
 
 sealed record SmokeOrder(string Customer, double UnitPrice, int Quantity);
@@ -876,6 +1055,25 @@ sealed class SmokePolyGamma : SmokePolyBase
 {
     public int Multiplier;
 }
+
+struct SmokeBounds
+{
+    public double Width;
+    public double Height;
+}
+
+sealed class SmokeRefBox
+{
+    public int Id;
+    public SmokePolyAlpha? Child;
+    public string? Tag;
+    public SmokeBounds Bounds;
+}
+
+interface ISmokeTag { }
+interface ISmokeSubTag : ISmokeTag { }
+sealed class SmokeBaseTagImpl : ISmokeTag { }
+sealed class SmokeSubTagImpl : ISmokeSubTag { }
 
 static class SmokeClassAccessors
 {

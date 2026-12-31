@@ -655,6 +655,9 @@ public enum IrOp : byte
     /// <summary>Stores a 64-bit IEEE-754 double (<see cref="IrInstruction.Src1"/>) into verified non-null object <see cref="IrInstruction.Src0"/> at byte offset <see cref="IrInstruction.Imm"/>.</summary>
     ObjStoreF64,
 
+    /// <summary>Stores a managed object reference (<see cref="IrInstruction.Src1"/>) into verified non-null object <see cref="IrInstruction.Src0"/> at pointer-aligned byte offset <see cref="IrInstruction.Imm"/> through the runtime GC write barrier (with a zero-barrier fast path for <see langword="null"/>).</summary>
+    ObjStoreObj,
+
     /// <summary>
     /// Validates a contiguous slice of <see cref="IrInstruction.Aux"/> elements starting at index <see cref="IrInstruction.Src1"/> inside
     /// a verified non-null <see cref="string"/> or <c>T[]</c> object <see cref="IrInstruction.Src0"/> (with runtime-measured
@@ -665,6 +668,14 @@ public enum IrOp : byte
 
     /// <summary>Zero-bounds-check load of a managed object reference (<see cref="IrType.ObjPtr"/>) from a reference-array <see cref="ObjSliceWindow"/> (<see cref="IrInstruction.Src0"/>) at pointer-aligned byte offset <see cref="IrInstruction.Imm"/>.</summary>
     WindowLoadObj,
+
+    /// <summary>
+    /// Zero-bounds-check, covariance-verified, GC-write-barrier-protected store of a managed object reference
+    /// (<see cref="IrInstruction.Src1"/>) into a writable reference-array <see cref="ObjSliceWindow"/>
+    /// (<see cref="IrInstruction.Src0"/>, owned by array <see cref="IrInstruction.Src2"/>) at pointer-aligned byte offset
+    /// <see cref="IrInstruction.Imm"/>. Traps with <see cref="TrapKind.TypeMismatch"/> on array covariance mismatch.
+    /// </summary>
+    WindowStoreObj,
 
     // Guarded Devirtualization (GDV) & Inline-Cache Type Profiling (Phase 3)
 

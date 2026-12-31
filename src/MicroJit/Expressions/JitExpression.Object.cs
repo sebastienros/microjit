@@ -104,20 +104,24 @@ public abstract partial class JitExpression
     {
         RequireObjectClrType(array, typeof(T[]), nameof(array));
         RequireType(index, JitType.Int32, nameof(index));
-        var (storageKind, jitType, _) = ClassifyArrayElementType<T>(forWrite: false);
+        var (storageKind, jitType, _) = ClassifyArrayElementType<T>();
         var layout = ClrObjectLayout.GetArrayLayout<T>();
         return new JitArrayGetExpression(array, index, typeof(T), jitType, storageKind, layout);
     }
 
     /// <summary>
-    /// Performs a null- and bounds-checked scalar element store into a managed single-dimensional array
-    /// <typeparamref name="T"/>[] at <paramref name="index"/>.
+    /// Performs a null- and bounds-checked element store into a managed single-dimensional array
+    /// <typeparamref name="T"/>[] at <paramref name="index"/>, supporting primitives, <see cref="bool"/>,
+    /// <see cref="char"/>, primitive-backed <see cref="Enum"/>s, and managed reference types (<c>class</c>,
+    /// <see cref="string"/>, <c>interface</c>, and nested reference arrays).
     /// </summary>
     /// <remarks>
-    /// Storing managed reference elements into reference-type arrays requires GC write barriers, which are scheduled
-    /// for Phase 4 and throw <see cref="NotSupportedException"/> in Phase 2.
+    /// For reference-type arrays, stores execute through a GC-sound card-table write barrier with full runtime
+    /// CLR array covariance checking, trapping cleanly with <see cref="Ir.TrapKind.TypeMismatch"/> when writing an
+    /// incompatible object into a covariant array (for example, storing a <c>Cat</c> into an <c>Animal[]</c> backed
+    /// by <c>new Dog[n]</c>). Storing <see cref="Null"/> uses a fast-path zero store without invoking the write barrier.
     /// </remarks>
-    /// <typeparam name="T">The scalar or enum array element type.</typeparam>
+    /// <typeparam name="T">The scalar, enum, or managed reference array element type.</typeparam>
     /// <param name="array">A <see cref="JitType.Object"/> expression referring to a <typeparamref name="T"/>[].</param>
     /// <param name="index">The <see cref="JitType.Int32"/> zero-based element index expression.</param>
     /// <param name="value">The value expression matching the element's <see cref="JitType"/>.</param>
@@ -126,8 +130,11 @@ public abstract partial class JitExpression
     {
         RequireObjectClrType(array, typeof(T[]), nameof(array));
         RequireType(index, JitType.Int32, nameof(index));
-        var (storageKind, jitType, _) = ClassifyArrayElementType<T>(forWrite: true);
-        RequireType(value, jitType, nameof(value));
+        var (storageKind, jitType, _) = ClassifyArrayElementType<T>();
+        if (storageKind == JitFieldStorageKind.ObjectRef)
+            ValidateArrayElementAssignability(value, typeof(T), nameof(value));
+        else
+            RequireType(value, jitType, nameof(value));
         var layout = ClrObjectLayout.GetArrayLayout<T>();
         return new JitArraySetExpression(array, index, value, typeof(T), storageKind, layout);
     }
@@ -411,15 +418,10 @@ public abstract partial class JitExpression
                 paramName);
     }
 
-    private static (JitFieldStorageKind StorageKind, JitType JitType, int ByteSize) ClassifyArrayElementType<T>(bool forWrite)
+    private static (JitFieldStorageKind StorageKind, JitType JitType, int ByteSize) ClassifyArrayElementType<T>()
     {
         if (!typeof(T).IsValueType)
-        {
-            if (forWrite)
-                throw new NotSupportedException(
-                    $"Writing managed reference elements into '{typeof(T).Name}[]' requires GC write barriers, which are scheduled for Phase 4.");
             return (JitFieldStorageKind.ObjectRef, JitType.Object, ClrObjectLayout.ReferenceSize);
-        }
 
         if (JitField.TryClassifyScalarFieldType(typeof(T), out var storageKind, out var jitType, out int byteSize))
             return (storageKind, jitType, byteSize);

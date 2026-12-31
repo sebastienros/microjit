@@ -278,7 +278,9 @@ internal static class BuiltInHelperIndex
     public const int CopyDataToBuf = 10;      // (ctx, packedBufDataIds, packedOffsets, byteLen) -> 0 (traps on error)
     public const int FloorF32 = 11;           // (ctx, floatBits, 0, 0) -> floatBits
     public const int CeilF32 = 12;            // (ctx, floatBits, 0, 0) -> floatBits
-    public const int Count = 13;
+    public const int WriteBarrierObj = 13;    // (ref object? slot, object? value) -> void (direct cooperative GC write barrier)
+    public const int WriteBarrierArrayElem = 14; // (ctx, arrayObj, slotAddr, valueObj) -> 0 (checks array covariance + tail-jumps to WriteBarrierObj)
+    public const int Count = 15;
 }
 
 /// <summary>

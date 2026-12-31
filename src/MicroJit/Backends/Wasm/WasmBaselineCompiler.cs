@@ -420,7 +420,7 @@ internal static class WasmBaselineCompiler
             case IrOp.ObjLoadU8: case IrOp.ObjLoadU16: case IrOp.ObjLoadI32: case IrOp.ObjLoadI64:
             case IrOp.ObjLoadF32: case IrOp.ObjLoadF64: case IrOp.ObjLoadObj:
             case IrOp.ObjStoreU8: case IrOp.ObjStoreU16: case IrOp.ObjStoreI32: case IrOp.ObjStoreI64:
-            case IrOp.ObjStoreF32: case IrOp.ObjStoreF64:
+            case IrOp.ObjStoreF32: case IrOp.ObjStoreF64: case IrOp.ObjStoreObj:
             case IrOp.ObjSliceWindow:
             case IrOp.BufLoadU8: case IrOp.BufLoadU16: case IrOp.BufLoadI32: case IrOp.BufLoadI64:
             case IrOp.BufLoadF32: case IrOp.BufLoadF64:
@@ -430,7 +430,7 @@ internal static class WasmBaselineCompiler
             case IrOp.WindowLoadU8: case IrOp.WindowLoadU16: case IrOp.WindowLoadI32: case IrOp.WindowLoadI64:
             case IrOp.WindowLoadF32: case IrOp.WindowLoadF64: case IrOp.WindowLoadObj:
             case IrOp.WindowStoreU8: case IrOp.WindowStoreU16: case IrOp.WindowStoreI32: case IrOp.WindowStoreI64:
-            case IrOp.WindowStoreF32: case IrOp.WindowStoreF64:
+            case IrOp.WindowStoreF32: case IrOp.WindowStoreF64: case IrOp.WindowStoreObj:
             case IrOp.DataLoadU8: case IrOp.DataLoadU16: case IrOp.DataLoadI64: case IrOp.DataLoadF32:
             case IrOp.BranchIfTrue: case IrOp.BranchIfFalse: case IrOp.GuardTypeToken:
                 return next.Src0 == v;
@@ -685,9 +685,9 @@ internal static class WasmBaselineCompiler
                         IncUse(useCount, ins.Src0);
                         break;
                     case IrOp.WindowStoreU8: case IrOp.WindowStoreU16: case IrOp.WindowStoreI32: case IrOp.WindowStoreI64:
-                    case IrOp.WindowStoreF32: case IrOp.WindowStoreF64:
+                    case IrOp.WindowStoreF32: case IrOp.WindowStoreF64: case IrOp.WindowStoreObj:
                     case IrOp.ObjStoreU8: case IrOp.ObjStoreU16: case IrOp.ObjStoreI32: case IrOp.ObjStoreI64:
-                    case IrOp.ObjStoreF32: case IrOp.ObjStoreF64:
+                    case IrOp.ObjStoreF32: case IrOp.ObjStoreF64: case IrOp.ObjStoreObj:
                     case IrOp.ObjSliceWindow:
                         IncUse(useCount, ins.Src0);
                         IncUse(useCount, ins.Src1);
@@ -1652,6 +1652,7 @@ internal static class WasmBaselineCompiler
                 case IrOp.WindowStoreI64: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I64Store((uint)ins.Imm);   break;
                 case IrOp.WindowStoreF32: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.F32Store((uint)ins.Imm);   break;
                 case IrOp.WindowStoreF64: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.F64Store((uint)ins.Imm);   break;
+                case IrOp.WindowStoreObj: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I32Store((uint)ins.Imm);   break;
 
                 // --- Managed Object Access (Phase 2) ---
                 case IrOp.CheckNotNull:
@@ -1712,6 +1713,7 @@ internal static class WasmBaselineCompiler
                 case IrOp.ObjStoreI64: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I64Store((uint)ins.Imm);   break;
                 case IrOp.ObjStoreF32: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.F32Store((uint)ins.Imm);   break;
                 case IrOp.ObjStoreF64: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.F64Store((uint)ins.Imm);   break;
+                case IrOp.ObjStoreObj: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I32Store((uint)ins.Imm);   break;
                 case IrOp.ObjSliceWindow:
                 {
                     ClrObjectLayout.UnpackSliceOffsets(ins.Imm, out int lenOff, out int dataOff);

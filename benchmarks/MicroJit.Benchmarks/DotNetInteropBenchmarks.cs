@@ -85,6 +85,34 @@ public class DotNetInteropBenchmarks
         public double Y;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct BenchBounds
+    {
+        public double Width;
+        public double Height;
+        public double Scale;
+        public int Revision;
+    }
+
+    public sealed class BenchWidget
+    {
+        public int Id;
+        public BenchBounds Bounds;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct BenchFrame
+    {
+        public BenchBounds Source;
+        public BenchBounds Target;
+    }
+
+    public sealed class BenchCanvasNode
+    {
+        public int Id;
+        public BenchFrame Frame;
+    }
+
     public interface IPricedLine
     {
         double ComputeNet(double taxRate);
@@ -159,6 +187,16 @@ public class DotNetInteropBenchmarks
     private static readonly JitField<BenchOrderEnvelope, BenchCustomer> FEnvCustomer = JitField.Class((BenchOrderEnvelope e) => ref e.Customer, "Customer");
     private static readonly JitField<BenchOrderEnvelope, BenchOrderLineClass> FEnvLine = JitField.Class((BenchOrderEnvelope e) => ref e.Line, "Line");
 
+    private static readonly JitField<BenchBounds, double> FBoundsW = JitField.Struct((ref BenchBounds b) => ref b.Width, "Width");
+    private static readonly JitField<BenchBounds, double> FBoundsH = JitField.Struct((ref BenchBounds b) => ref b.Height, "Height");
+    private static readonly JitField<BenchBounds, double> FBoundsScale = JitField.Struct((ref BenchBounds b) => ref b.Scale, "Scale");
+    private static readonly JitField<BenchBounds, int> FBoundsRev = JitField.Struct((ref BenchBounds b) => ref b.Revision, "Revision");
+    private static readonly JitStructLayout<BenchBounds> BoundsLayout = new(FBoundsW, FBoundsH, FBoundsScale, FBoundsRev);
+    private static readonly JitField<BenchWidget, BenchBounds> FWidgetBounds = JitField.ClassStruct((BenchWidget w) => ref w.Bounds, "Bounds");
+    private static readonly JitField<BenchFrame, BenchBounds> FFrameSource = JitField.NestedStruct((ref BenchFrame f) => ref f.Source, "Source");
+    private static readonly JitField<BenchFrame, BenchBounds> FFrameTarget = JitField.NestedStruct((ref BenchFrame f) => ref f.Target, "Target");
+    private static readonly JitField<BenchCanvasNode, BenchFrame> FNodeFrame = JitField.ClassStruct((BenchCanvasNode n) => ref n.Frame, "Frame");
+
     private static readonly JitField<StandardLine, double> FStdPrice = JitField.Class((StandardLine l) => ref l.UnitPrice, "UnitPrice");
     private static readonly JitField<StandardLine, int> FStdQty = JitField.Class((StandardLine l) => ref l.Quantity, "Quantity");
 
@@ -202,6 +240,13 @@ public class DotNetInteropBenchmarks
     private static readonly JitLambdaExpression s_spanTransformLambda = BuildStructOrderTransformLambda();
     private static readonly JitLambdaExpression<Func<double, double, double>> s_promotedVec2Lambda = BuildPromotedVec2Lambda();
     private static readonly JitLambdaExpression<Func<IPricedLine[], double, double>> s_polyScanLambda = BuildPolymorphicOrderScanLambda();
+    private static readonly JitLambdaExpression<Func<BenchOrderEnvelope[], BenchCustomer, int>> s_refFieldMutateLambda = BuildRefFieldMutateLambda();
+    private static readonly JitLambdaExpression<Func<BenchOrderEnvelope[], int>> s_refFieldClearNullLambda = BuildRefFieldClearNullLambda();
+    private static readonly JitLambdaExpression<Func<BenchOrderLineClass[], int>> s_refArraySwapLambda = BuildRefArraySwapLambda();
+    private static readonly JitLambdaExpression<Func<IPricedLine[], int>> s_covariantInterfaceArraySwapLambda = BuildCovariantInterfaceArraySwapLambda();
+    private static readonly JitLambdaExpression<Func<object[], BenchCustomer, int>> s_covariantObjectArrayStoreLambda = BuildCovariantObjectArrayStoreLambda();
+    private static readonly JitLambdaExpression<Func<BenchWidget[], double>> s_embeddedStructInClassLambda = BuildEmbeddedStructInClassLambda();
+    private static readonly JitLambdaExpression<Func<BenchCanvasNode[], double>> s_embeddedStructTransformLambda = BuildEmbeddedStructTransformLambda();
 
     private BenchOrderLine[] _lines = null!;
     private BenchOrderLine[] _mutateWork = null!;
@@ -210,6 +255,14 @@ public class DotNetInteropBenchmarks
     private int[] _lookupIndices = null!;
     private BenchOrderLineClass[] _classMutateWork = null!;
     private BenchOrderEnvelope[] _envelopes = null!;
+    private BenchOrderEnvelope[] _refFieldWork = null!;
+    private BenchOrderEnvelope[] _refFieldClearWork = null!;
+    private BenchCustomer _replacementCustomer = null!;
+    private BenchOrderLineClass[] _refArraySwapWork = null!;
+    private IPricedLine[] _covIfaceSwapWork = null!;
+    private object[] _covObjArrayWork = null!;
+    private BenchWidget[] _widgets = null!;
+    private BenchCanvasNode[] _canvasNodes = null!;
     private IPricedLine[] _polyMonoLines = null!;
     private IPricedLine[] _polyBimorphicLines = null!;
     private IPricedLine[] _polyMixLines = null!;
@@ -253,6 +306,30 @@ public class DotNetInteropBenchmarks
     private ExecutionHandle _polyBimorphicGdvHandle = null!;
     private CompiledExpression<Func<IPricedLine[], double, double>> _polyMixGdvCompiled = null!;
     private ExecutionHandle _polyMixGdvHandle = null!;
+
+    private CompiledExpression<Func<BenchOrderEnvelope[], BenchCustomer, int>> _refFieldMutateDelegateCompiled = null!;
+    private CompiledExpression<Func<BenchOrderEnvelope[], BenchCustomer, int>> _refFieldMutateCompiled = null!;
+    private ExecutionHandle _refFieldMutateHandle = null!;
+
+    private CompiledExpression<Func<BenchOrderEnvelope[], int>> _refFieldClearNullCompiled = null!;
+    private ExecutionHandle _refFieldClearNullHandle = null!;
+
+    private CompiledExpression<Func<BenchOrderLineClass[], int>> _refArraySwapDelegateCompiled = null!;
+    private CompiledExpression<Func<BenchOrderLineClass[], int>> _refArraySwapCompiled = null!;
+    private ExecutionHandle _refArraySwapHandle = null!;
+
+    private CompiledExpression<Func<IPricedLine[], int>> _covIfaceSwapCompiled = null!;
+    private ExecutionHandle _covIfaceSwapHandle = null!;
+
+    private CompiledExpression<Func<object[], BenchCustomer, int>> _covObjStoreCompiled = null!;
+    private ExecutionHandle _covObjStoreHandle = null!;
+
+    private CompiledExpression<Func<BenchWidget[], double>> _embeddedStructDelegateCompiled = null!;
+    private CompiledExpression<Func<BenchWidget[], double>> _embeddedStructCompiled = null!;
+    private ExecutionHandle _embeddedStructHandle = null!;
+
+    private CompiledExpression<Func<BenchCanvasNode[], double>> _embeddedStructTransformCompiled = null!;
+    private ExecutionHandle _embeddedStructTransformHandle = null!;
 
     private CompiledExpression<Func<double, double, double>> _promotedVec2Compiled = null!;
     private ExecutionHandle _promotedVec2Handle = null!;
@@ -470,6 +547,145 @@ public class DotNetInteropBenchmarks
             arrParam, taxRate, "polymorphic_order_scan");
     }
 
+    public static JitLambdaExpression<Func<BenchOrderEnvelope[], BenchCustomer, int>> BuildRefFieldMutateLambda()
+    {
+        var arrParam = JitExpression.Parameter<BenchOrderEnvelope[]>("envelopes");
+        var custParam = JitExpression.Parameter<BenchCustomer>("customer");
+        return JitExpression.Func<BenchOrderEnvelope[], BenchCustomer, int>(
+            JitExpression.Block(
+                JitExpression.ForEachArray<BenchOrderEnvelope>(arrParam, env =>
+                    JitExpression.Assign(JitExpression.Field(env, FEnvCustomer), custParam),
+                    fuelPerIteration: 0),
+                JitExpression.ArrayLength<BenchOrderEnvelope>(arrParam)),
+            arrParam, custParam, "ref_field_mutate");
+    }
+
+    public static JitLambdaExpression<Func<BenchOrderEnvelope[], int>> BuildRefFieldClearNullLambda()
+    {
+        var arrParam = JitExpression.Parameter<BenchOrderEnvelope[]>("envelopes");
+        return JitExpression.Func<BenchOrderEnvelope[], int>(
+            JitExpression.Block(
+                JitExpression.ForEachArray<BenchOrderEnvelope>(arrParam, env =>
+                    JitExpression.Assign(JitExpression.Field(env, FEnvCustomer), JitExpression.Null()),
+                    fuelPerIteration: 0),
+                JitExpression.ArrayLength<BenchOrderEnvelope>(arrParam)),
+            arrParam, "ref_field_clear_null");
+    }
+
+    public static JitLambdaExpression<Func<BenchOrderLineClass[], int>> BuildRefArraySwapLambda()
+    {
+        var arrParam = JitExpression.Parameter<BenchOrderLineClass[]>("lines");
+        var lo = JitExpression.Variable<int>("lo");
+        var hi = JitExpression.Variable<int>("hi");
+        var tmp = JitExpression.Variable<BenchOrderLineClass>("tmp");
+        return JitExpression.Func<BenchOrderLineClass[], int>(
+            JitExpression.Block(
+                [lo, hi, tmp],
+                JitExpression.Assign(lo, 0),
+                JitExpression.Assign(hi, JitExpression.ArrayLength<BenchOrderLineClass>(arrParam) - 1),
+                JitExpression.While(
+                    JitExpression.LessThan(lo, hi),
+                    JitExpression.Block(
+                        JitExpression.Assign(tmp, JitExpression.ArrayGet<BenchOrderLineClass>(arrParam, lo)),
+                        JitExpression.ArraySet<BenchOrderLineClass>(arrParam, lo, JitExpression.ArrayGet<BenchOrderLineClass>(arrParam, hi)),
+                        JitExpression.ArraySet<BenchOrderLineClass>(arrParam, hi, tmp),
+                        JitExpression.PreIncrementAssign(lo),
+                        JitExpression.PreDecrementAssign(hi)),
+                    fuelPerIteration: 0),
+                JitExpression.ArrayLength<BenchOrderLineClass>(arrParam)),
+            arrParam, "ref_array_swap");
+    }
+
+    public static JitLambdaExpression<Func<IPricedLine[], int>> BuildCovariantInterfaceArraySwapLambda()
+    {
+        var arrParam = JitExpression.Parameter<IPricedLine[]>("lines");
+        var lo = JitExpression.Variable<int>("lo");
+        var hi = JitExpression.Variable<int>("hi");
+        var tmp = JitExpression.Variable<IPricedLine>("tmp");
+        return JitExpression.Func<IPricedLine[], int>(
+            JitExpression.Block(
+                [lo, hi, tmp],
+                JitExpression.Assign(lo, 0),
+                JitExpression.Assign(hi, JitExpression.ArrayLength<IPricedLine>(arrParam) - 1),
+                JitExpression.While(
+                    JitExpression.LessThan(lo, hi),
+                    JitExpression.Block(
+                        JitExpression.Assign(tmp, JitExpression.ArrayGet<IPricedLine>(arrParam, lo)),
+                        JitExpression.ArraySet<IPricedLine>(arrParam, lo, JitExpression.ArrayGet<IPricedLine>(arrParam, hi)),
+                        JitExpression.ArraySet<IPricedLine>(arrParam, hi, tmp),
+                        JitExpression.PreIncrementAssign(lo),
+                        JitExpression.PreDecrementAssign(hi)),
+                    fuelPerIteration: 0),
+                JitExpression.ArrayLength<IPricedLine>(arrParam)),
+            arrParam, "covariant_iface_array_swap");
+    }
+
+    public static JitLambdaExpression<Func<object[], BenchCustomer, int>> BuildCovariantObjectArrayStoreLambda()
+    {
+        var arrParam = JitExpression.Parameter<object[]>("items");
+        var valParam = JitExpression.Parameter<BenchCustomer>("value");
+        var idx = JitExpression.Variable<int>("i");
+        var len = JitExpression.Variable<int>("len");
+        return JitExpression.Func<object[], BenchCustomer, int>(
+            JitExpression.Block(
+                [len],
+                JitExpression.Assign(len, JitExpression.ArrayLength<object>(arrParam)),
+                JitExpression.For(
+                    idx, 0, JitExpression.LessThan(idx, len), JitExpression.PreIncrementAssign(idx),
+                    JitExpression.ArraySet<object>(arrParam, idx, valParam),
+                    fuelPerIteration: 0),
+                len),
+            arrParam, valParam, "covariant_obj_array_store");
+    }
+
+    public static JitLambdaExpression<Func<BenchWidget[], double>> BuildEmbeddedStructInClassLambda()
+    {
+        var arrParam = JitExpression.Parameter<BenchWidget[]>("widgets");
+        var total = JitExpression.Variable<double>("total");
+        return JitExpression.Func<BenchWidget[], double>(
+            JitExpression.Block(
+                [total],
+                JitExpression.ForEachArray<BenchWidget>(arrParam, w =>
+                {
+                    var b = JitExpression.Field(w, FWidgetBounds);
+                    return JitExpression.Block(
+                        JitExpression.PreIncrementAssign(JitExpression.Field(b, FBoundsRev)),
+                        JitExpression.AddAssign(
+                            total,
+                            JitExpression.Field(b, FBoundsW) * JitExpression.Field(b, FBoundsH) * JitExpression.Field(b, FBoundsScale)));
+                },
+                fuelPerIteration: 0),
+                total),
+            arrParam, "embedded_struct_in_class");
+    }
+
+    public static JitLambdaExpression<Func<BenchCanvasNode[], double>> BuildEmbeddedStructTransformLambda()
+    {
+        var arrParam = JitExpression.Parameter<BenchCanvasNode[]>("nodes");
+        var total = JitExpression.Variable<double>("total");
+        var local = JitExpression.StructVariable<BenchBounds>("b");
+        return JitExpression.Func<BenchCanvasNode[], double>(
+            JitExpression.Block(
+                [total],
+                JitExpression.ForEachArray<BenchCanvasNode>(arrParam, node =>
+                {
+                    var frame = JitExpression.Field(node, FNodeFrame);
+                    var src = JitExpression.Field(frame, FFrameSource);
+                    var dst = JitExpression.Field(frame, FFrameTarget);
+                    return JitExpression.Block(
+                        [local],
+                        JitExpression.Assign(local, src),
+                        JitExpression.MultiplyAssign(JitExpression.Field(local, FBoundsW), JitExpression.Field(local, FBoundsScale)),
+                        JitExpression.MultiplyAssign(JitExpression.Field(local, FBoundsH), JitExpression.Field(local, FBoundsScale)),
+                        JitExpression.PreIncrementAssign(JitExpression.Field(local, FBoundsRev)),
+                        JitExpression.StoreStruct(dst, local, BoundsLayout),
+                        JitExpression.AddAssign(total, JitExpression.Field(local, FBoundsW) + JitExpression.Field(local, FBoundsH)));
+                },
+                fuelPerIteration: 0),
+                total),
+            arrParam, "embedded_struct_transform");
+    }
+
     public static IrModule BuildSingleStructPriceIr() => s_singleStructLambda.ToIrModule();
     public static IrModule BuildIndexedStructLookupIr() => s_indexedStructLambda.ToIrModule();
     public static IrModule BuildStructOrderScanIr() => s_spanScanLambda.ToIrModule();
@@ -477,6 +693,13 @@ public class DotNetInteropBenchmarks
     public static IrModule BuildStructOrderTransformIr() => s_spanTransformLambda.ToIrModule();
     public static IrModule BuildPromotedVec2Ir() => s_promotedVec2Lambda.ToIrModule();
     public static IrModule BuildPolymorphicOrderScanIr() => s_polyScanLambda.ToIrModule();
+    public static IrModule BuildRefFieldMutateIr() => s_refFieldMutateLambda.ToIrModule();
+    public static IrModule BuildRefFieldClearNullIr() => s_refFieldClearNullLambda.ToIrModule();
+    public static IrModule BuildRefArraySwapIr() => s_refArraySwapLambda.ToIrModule();
+    public static IrModule BuildCovariantInterfaceArraySwapIr() => s_covariantInterfaceArraySwapLambda.ToIrModule();
+    public static IrModule BuildCovariantObjectArrayStoreIr() => s_covariantObjectArrayStoreLambda.ToIrModule();
+    public static IrModule BuildEmbeddedStructInClassIr() => s_embeddedStructInClassLambda.ToIrModule();
+    public static IrModule BuildEmbeddedStructTransformIr() => s_embeddedStructTransformLambda.ToIrModule();
 
     // =========================================================================
     // Setup & Parity Verification
@@ -491,6 +714,14 @@ public class DotNetInteropBenchmarks
         _lookupIndices = new int[SingleOps];
         _classMutateWork = new BenchOrderLineClass[SpanLength];
         _envelopes = new BenchOrderEnvelope[SpanLength];
+        _refFieldWork = new BenchOrderEnvelope[SpanLength];
+        _refFieldClearWork = new BenchOrderEnvelope[SpanLength];
+        _replacementCustomer = new BenchCustomer { Name = "Updated_VIP", LoyaltyTier = 4 };
+        _refArraySwapWork = new BenchOrderLineClass[SpanLength];
+        _covIfaceSwapWork = new IPricedLine[SpanLength];
+        _covObjArrayWork = new object[SpanLength];
+        _widgets = new BenchWidget[SpanLength];
+        _canvasNodes = new BenchCanvasNode[SpanLength];
         _polyMonoLines = new IPricedLine[SpanLength];
         _polyBimorphicLines = new IPricedLine[SpanLength];
         _polyMixLines = new IPricedLine[SpanLength];
@@ -542,6 +773,39 @@ public class DotNetInteropBenchmarks
                 Customer = new BenchCustomer { Name = sampleNames[i % sampleNames.Length], LoyaltyTier = i % 5 },
                 Line = _classLines[i],
             };
+            _refFieldWork[i] = new BenchOrderEnvelope
+            {
+                Customer = _envelopes[i].Customer,
+                Line = _classLines[i],
+            };
+            _refFieldClearWork[i] = new BenchOrderEnvelope
+            {
+                Customer = _envelopes[i].Customer,
+                Line = _classLines[i],
+            };
+            _refArraySwapWork[i] = _classLines[i];
+            _covObjArrayWork[i] = _envelopes[i].Customer;
+            var initialBounds = new BenchBounds
+            {
+                Width = 10.0 + (i % 17) * 1.5,
+                Height = 6.0 + (i % 13) * 0.75,
+                Scale = 1.0 + (i % 5) * 0.125,
+                Revision = i,
+            };
+            _widgets[i] = new BenchWidget
+            {
+                Id = i,
+                Bounds = initialBounds,
+            };
+            _canvasNodes[i] = new BenchCanvasNode
+            {
+                Id = i,
+                Frame = new BenchFrame
+                {
+                    Source = initialBounds,
+                    Target = default,
+                },
+            };
             _polyMonoLines[i] = new VipLine
             {
                 VipLevel = 1 + (i % 3),
@@ -553,6 +817,7 @@ public class DotNetInteropBenchmarks
             _polyBimorphicLines[i] = (i & 1) == 0
                 ? new VipLine { VipLevel = 1 + (i % 3), LoyaltyBonus = 2.5 + (i % 4) * 0.75, Discount = discount, Quantity = qty, UnitPrice = price }
                 : new EnterpriseLine { ContractId = 1000L + i, Seats = 5 + qty, SeatPrice = price, SlaMultiplier = 1.15 };
+            _covIfaceSwapWork[i] = _polyBimorphicLines[i];
             _polyMixLines[i] = (i % 6) switch
             {
                 0 => new StandardLine { UnitPrice = price, Quantity = qty },
@@ -811,6 +1076,88 @@ public class DotNetInteropBenchmarks
             }
         }
 
+        // 4d. Phase 4: GC write-barrier reference field mutation, covariant reference-array swap, and embedded struct-in-class
+        {
+            var envArr = JitExpression.Parameter<BenchOrderEnvelope[]>("envelopes");
+            var custArg = JitExpression.Parameter<BenchCustomer>("customer");
+            var fi = JitExpression.Variable<int>("i");
+            var flen = JitExpression.Variable<int>("len");
+            var curEnv = JitExpression.Variable<BenchOrderEnvelope>("env");
+            var refFieldDelegateExpr = JitExpression.Func<BenchOrderEnvelope[], BenchCustomer, int>(
+                JitExpression.Block(
+                    [flen, curEnv],
+                    JitExpression.Assign(flen, JitExpression.Invoke((BenchOrderEnvelope[] a) => a.Length, envArr)),
+                    JitExpression.For(
+                        fi, 0, JitExpression.LessThan(fi, flen), JitExpression.PreIncrementAssign(fi),
+                        JitExpression.Block(
+                            JitExpression.Assign(curEnv, JitExpression.Invoke((BenchOrderEnvelope[] a, int k) => a[k], envArr, fi)),
+                            JitExpression.Invoke((BenchOrderEnvelope e, BenchCustomer c) => e.Customer = c, curEnv, custArg)),
+                        fuelPerIteration: 0),
+                    flen),
+                envArr, custArg, "ref_field_mutate_delegate");
+            _refFieldMutateDelegateCompiled = refFieldDelegateExpr.Compile(_o2CompileOptions);
+            _refFieldMutateCompiled = s_refFieldMutateLambda.Compile(_o2CompileOptions);
+            _refFieldMutateHandle = _refFieldMutateCompiled.CreateHandle();
+
+            var swapArr = JitExpression.Parameter<BenchOrderLineClass[]>("lines");
+            var slo = JitExpression.Variable<int>("lo");
+            var shi = JitExpression.Variable<int>("hi");
+            var stmp = JitExpression.Variable<BenchOrderLineClass>("tmp");
+            var swapDelegateExpr = JitExpression.Func<BenchOrderLineClass[], int>(
+                JitExpression.Block(
+                    [slo, shi, stmp],
+                    JitExpression.Assign(slo, 0),
+                    JitExpression.Assign(shi, JitExpression.Invoke((BenchOrderLineClass[] a) => a.Length, swapArr) - 1),
+                    JitExpression.While(
+                        JitExpression.LessThan(slo, shi),
+                        JitExpression.Block(
+                            JitExpression.Assign(stmp, JitExpression.Invoke((BenchOrderLineClass[] a, int k) => a[k], swapArr, slo)),
+                            JitExpression.Invoke((BenchOrderLineClass[] a, int k, BenchOrderLineClass v) => a[k] = v, swapArr, slo, JitExpression.Invoke((BenchOrderLineClass[] a, int k) => a[k], swapArr, shi)),
+                            JitExpression.Invoke((BenchOrderLineClass[] a, int k, BenchOrderLineClass v) => a[k] = v, swapArr, shi, stmp),
+                            JitExpression.PreIncrementAssign(slo),
+                            JitExpression.PreDecrementAssign(shi)),
+                        fuelPerIteration: 0),
+                    JitExpression.Invoke((BenchOrderLineClass[] a) => a.Length, swapArr)),
+                swapArr, "ref_array_swap_delegate");
+            _refArraySwapDelegateCompiled = swapDelegateExpr.Compile(_o2CompileOptions);
+            _refArraySwapCompiled = s_refArraySwapLambda.Compile(_o2CompileOptions);
+            _refArraySwapHandle = _refArraySwapCompiled.CreateHandle();
+
+            var wArr = JitExpression.Parameter<BenchWidget[]>("widgets");
+            var wi = JitExpression.Variable<int>("i");
+            var wlen = JitExpression.Variable<int>("len");
+            var wcur = JitExpression.Variable<BenchWidget>("w");
+            var wsum = JitExpression.Variable<double>("sum");
+            var widgetDelegateExpr = JitExpression.Func<BenchWidget[], double>(
+                JitExpression.Block(
+                    [wlen, wcur, wsum],
+                    JitExpression.Assign(wlen, JitExpression.Invoke((BenchWidget[] a) => a.Length, wArr)),
+                    JitExpression.For(
+                        wi, 0, JitExpression.LessThan(wi, wlen), JitExpression.PreIncrementAssign(wi),
+                        JitExpression.Block(
+                            JitExpression.Assign(wcur, JitExpression.Invoke((BenchWidget[] a, int k) => a[k], wArr, wi)),
+                            JitExpression.Invoke((BenchWidget w) => w.Bounds.Revision++, wcur),
+                            JitExpression.AddAssign(wsum, JitExpression.Invoke((BenchWidget w) => w.Bounds.Width * w.Bounds.Height * w.Bounds.Scale, wcur))),
+                        fuelPerIteration: 0),
+                    wsum),
+                wArr, "embedded_struct_delegate");
+            _embeddedStructDelegateCompiled = widgetDelegateExpr.Compile(_o2CompileOptions);
+            _embeddedStructCompiled = s_embeddedStructInClassLambda.Compile(_o2CompileOptions);
+            _embeddedStructHandle = _embeddedStructCompiled.CreateHandle();
+
+            _refFieldClearNullCompiled = s_refFieldClearNullLambda.Compile(_o2CompileOptions);
+            _refFieldClearNullHandle = _refFieldClearNullCompiled.CreateHandle();
+
+            _covIfaceSwapCompiled = s_covariantInterfaceArraySwapLambda.Compile(_o2CompileOptions);
+            _covIfaceSwapHandle = _covIfaceSwapCompiled.CreateHandle();
+
+            _covObjStoreCompiled = s_covariantObjectArrayStoreLambda.Compile(_o2CompileOptions);
+            _covObjStoreHandle = _covObjStoreCompiled.CreateHandle();
+
+            _embeddedStructTransformCompiled = s_embeddedStructTransformLambda.Compile(_o2CompileOptions);
+            _embeddedStructTransformHandle = _embeddedStructTransformCompiled.CreateHandle();
+        }
+
         // 5. Pure scalar physical promotion (Vec2 -> Direct-F64 ABI + columnar SIMD InvokeBatch)
         _promotedVec2Compiled = s_promotedVec2Lambda.Compile(_o2CompileOptions);
         _promotedVec2Handle = _promotedVec2Compiled.CreateHandle();
@@ -848,6 +1195,88 @@ public class DotNetInteropBenchmarks
 
         double expectedPolyMix = PolymorphicScan_1024_CSharp_PolyMix();
         BenchmarkWorkloads.VerifyParityF64Close("PolymorphicScan_GdvPolyMix", PolymorphicScan_1024_MicroJit_GdvPolyMix(), expectedPolyMix, 1e-9);
+
+        // Phase 4 parity checks
+        BenchmarkWorkloads.VerifyParityI64("RefFieldMutate_CSharp", RefFieldMutate_1024_CSharp_Direct(), SpanLength);
+        BenchmarkWorkloads.VerifyParityI64("RefFieldMutate_Delegate", RefFieldMutate_1024_MicroJit_DelegateCallback(), SpanLength);
+        BenchmarkWorkloads.VerifyParityI64("RefFieldMutate_ObjStoreObj", RefFieldMutate_1024_MicroJit_ObjStoreObj(), SpanLength);
+        for (int i = 0; i < SpanLength; i++)
+        {
+            if (!ReferenceEquals(_refFieldWork[i].Customer, _replacementCustomer))
+                throw new InvalidOperationException($"RefFieldMutate parity failure at index {i}.");
+        }
+
+        BenchmarkWorkloads.VerifyParityI64("RefFieldClearNull_CSharp", RefFieldClearNull_1024_CSharp_Direct(), SpanLength);
+        for (int i = 0; i < SpanLength; i++)
+        {
+            if (_refFieldClearWork[i].Customer is not null)
+                throw new InvalidOperationException($"RefFieldClearNull_CSharp parity failure at index {i}.");
+            _refFieldClearWork[i].Customer = _envelopes[i].Customer;
+        }
+        BenchmarkWorkloads.VerifyParityI64("RefFieldClearNull_ObjStoreNull", RefFieldClearNull_1024_MicroJit_ObjStoreNull(), SpanLength);
+        for (int i = 0; i < SpanLength; i++)
+        {
+            if (_refFieldClearWork[i].Customer is not null)
+                throw new InvalidOperationException($"RefFieldClearNull_ObjStoreNull parity failure at index {i}.");
+            _refFieldClearWork[i].Customer = _envelopes[i].Customer;
+        }
+
+        var firstBefore = _refArraySwapWork[0];
+        var lastBefore = _refArraySwapWork[^1];
+        BenchmarkWorkloads.VerifyParityI64("RefArraySwap_CSharp", RefArraySwap_1024_CSharp_Direct(), SpanLength);
+        if (!ReferenceEquals(_refArraySwapWork[0], lastBefore) || !ReferenceEquals(_refArraySwapWork[^1], firstBefore))
+            throw new InvalidOperationException("RefArraySwap_CSharp did not reverse array.");
+        BenchmarkWorkloads.VerifyParityI64("RefArraySwap_WindowStoreObj", RefArraySwap_1024_MicroJit_WindowStoreObj(), SpanLength);
+        if (!ReferenceEquals(_refArraySwapWork[0], firstBefore) || !ReferenceEquals(_refArraySwapWork[^1], lastBefore))
+            throw new InvalidOperationException("RefArraySwap_WindowStoreObj did not reverse array back.");
+        BenchmarkWorkloads.VerifyParityI64("RefArraySwap_Delegate", RefArraySwap_1024_MicroJit_DelegateCallback(), SpanLength);
+        BenchmarkWorkloads.VerifyParityI64("RefArraySwap_Restore", RefArraySwap_1024_MicroJit_WindowStoreObj(), SpanLength);
+
+        var firstIface = _covIfaceSwapWork[0];
+        var lastIface = _covIfaceSwapWork[^1];
+        BenchmarkWorkloads.VerifyParityI64("CovariantInterfaceArraySwap_CSharp", CovariantInterfaceArraySwap_1024_CSharp_Direct(), SpanLength);
+        if (!ReferenceEquals(_covIfaceSwapWork[0], lastIface) || !ReferenceEquals(_covIfaceSwapWork[^1], firstIface))
+            throw new InvalidOperationException("CovariantInterfaceArraySwap_CSharp did not reverse array.");
+        BenchmarkWorkloads.VerifyParityI64("CovariantInterfaceArraySwap_WindowStoreObj", CovariantInterfaceArraySwap_1024_MicroJit_WindowStoreObj(), SpanLength);
+        if (!ReferenceEquals(_covIfaceSwapWork[0], firstIface) || !ReferenceEquals(_covIfaceSwapWork[^1], lastIface))
+            throw new InvalidOperationException("CovariantInterfaceArraySwap_WindowStoreObj did not reverse array back.");
+
+        BenchmarkWorkloads.VerifyParityI64("CovariantObjectArrayStore_CSharp", CovariantObjectArrayStore_1024_CSharp_Direct(), SpanLength);
+        for (int i = 0; i < SpanLength; i++)
+        {
+            if (!ReferenceEquals(_covObjArrayWork[i], _replacementCustomer))
+                throw new InvalidOperationException($"CovariantObjectArrayStore_CSharp parity failure at index {i}.");
+            _covObjArrayWork[i] = _envelopes[i].Customer;
+        }
+        BenchmarkWorkloads.VerifyParityI64("CovariantObjectArrayStore_WindowStoreObj", CovariantObjectArrayStore_1024_MicroJit_WindowStoreObj(), SpanLength);
+        for (int i = 0; i < SpanLength; i++)
+        {
+            if (!ReferenceEquals(_covObjArrayWork[i], _replacementCustomer))
+                throw new InvalidOperationException($"CovariantObjectArrayStore_WindowStoreObj parity failure at index {i}.");
+        }
+
+        double expectedWidget = EmbeddedStructInClass_1024_CSharp_Direct();
+        BenchmarkWorkloads.VerifyParityF64Close("EmbeddedStructInClass_Delegate", EmbeddedStructInClass_1024_MicroJit_DelegateCallback(), expectedWidget, 1e-9);
+        BenchmarkWorkloads.VerifyParityF64Close("EmbeddedStructInClass_ClassStruct", EmbeddedStructInClass_1024_MicroJit_ClassStruct(), expectedWidget, 1e-9);
+
+        var expectedCanvasTargets = new BenchBounds[SpanLength];
+        double expectedCanvasSum = EmbeddedStructTransform_1024_CSharp_Direct();
+        for (int i = 0; i < SpanLength; i++)
+        {
+            expectedCanvasTargets[i] = _canvasNodes[i].Frame.Target;
+            _canvasNodes[i].Frame.Target = default;
+        }
+        double gotCanvasSum = EmbeddedStructTransform_1024_MicroJit_StoreStruct();
+        BenchmarkWorkloads.VerifyParityF64Close("EmbeddedStructTransform_StoreStruct", gotCanvasSum, expectedCanvasSum, 1e-9);
+        for (int i = 0; i < SpanLength; i++)
+        {
+            ref readonly var exp = ref expectedCanvasTargets[i];
+            ref readonly var got = ref _canvasNodes[i].Frame.Target;
+            BenchmarkWorkloads.VerifyParityF64Close($"EmbeddedStructTransform[{i}].Width", got.Width, exp.Width, 1e-12);
+            BenchmarkWorkloads.VerifyParityF64Close($"EmbeddedStructTransform[{i}].Height", got.Height, exp.Height, 1e-12);
+            BenchmarkWorkloads.VerifyParityF64Close($"EmbeddedStructTransform[{i}].Scale", got.Scale, exp.Scale, 1e-12);
+            BenchmarkWorkloads.VerifyParityI64($"EmbeddedStructTransform[{i}].Revision", got.Revision, exp.Revision);
+        }
 
         var expectedTransform = new BenchOrderSummary[SpanLength];
         int expTransCount = StructSpanTransform_1024_CSharp_Direct();
@@ -898,6 +1327,23 @@ public class DotNetInteropBenchmarks
         _polyBimorphicGdvCompiled.Dispose();
         _polyMixGdvHandle.Dispose();
         _polyMixGdvCompiled.Dispose();
+        _refFieldMutateDelegateCompiled.Dispose();
+        _refFieldMutateHandle.Dispose();
+        _refFieldMutateCompiled.Dispose();
+        _refFieldClearNullHandle.Dispose();
+        _refFieldClearNullCompiled.Dispose();
+        _refArraySwapDelegateCompiled.Dispose();
+        _refArraySwapHandle.Dispose();
+        _refArraySwapCompiled.Dispose();
+        _covIfaceSwapHandle.Dispose();
+        _covIfaceSwapCompiled.Dispose();
+        _covObjStoreHandle.Dispose();
+        _covObjStoreCompiled.Dispose();
+        _embeddedStructDelegateCompiled.Dispose();
+        _embeddedStructHandle.Dispose();
+        _embeddedStructCompiled.Dispose();
+        _embeddedStructTransformHandle.Dispose();
+        _embeddedStructTransformCompiled.Dispose();
         _promotedVec2Handle.Dispose();
         _promotedVec2Compiled.Dispose();
     }
@@ -1297,8 +1743,174 @@ public class DotNetInteropBenchmarks
         => _polyMixGdvHandle.InvokeF64WithObject(_polyMixLines, BitConverter.DoubleToInt64Bits(TaxRate));
 
     // -------------------------------------------------------------------------
-    // 9. Expression-tree lowering + O2 compile latency/alloc (struct & polymorphic GDV)
+    // 8b. Phase 4: GC write-barrier reference field mutation, covariant reference-array
+    //     in-place swap, and zero-copy embedded struct-in-class access (1,024 elements)
     // -------------------------------------------------------------------------
+
+    [Benchmark]
+    public int RefFieldMutate_1024_CSharp_Direct()
+    {
+        var envs = _refFieldWork;
+        var cust = _replacementCustomer;
+        for (int i = 0; i < envs.Length; i++)
+            envs[i].Customer = cust;
+        return envs.Length;
+    }
+
+    [Benchmark]
+    public int RefFieldMutate_1024_MicroJit_DelegateCallback()
+        => _refFieldMutateDelegateCompiled.Delegate(_refFieldWork, _replacementCustomer);
+
+    [Benchmark]
+    [BenchmarkCategory("pr", "pr-runtime")]
+    public int RefFieldMutate_1024_MicroJit_ObjStoreObj()
+        => _refFieldMutateHandle.InvokeI32WithObjects(_refFieldWork, _replacementCustomer);
+
+    [Benchmark]
+    public int RefFieldClearNull_1024_CSharp_Direct()
+    {
+        var envs = _refFieldClearWork;
+        for (int i = 0; i < envs.Length; i++)
+            envs[i].Customer = null!;
+        return envs.Length;
+    }
+
+    [Benchmark]
+    [BenchmarkCategory("pr", "pr-runtime")]
+    public int RefFieldClearNull_1024_MicroJit_ObjStoreNull()
+        => _refFieldClearNullHandle.InvokeI32WithObject(_refFieldClearWork);
+
+    [Benchmark]
+    public int RefArraySwap_1024_CSharp_Direct()
+    {
+        var arr = _refArraySwapWork;
+        int lo = 0;
+        int hi = arr.Length - 1;
+        while (lo < hi)
+        {
+            var tmp = arr[lo];
+            arr[lo] = arr[hi];
+            arr[hi] = tmp;
+            lo++;
+            hi--;
+        }
+        return arr.Length;
+    }
+
+    [Benchmark]
+    public int RefArraySwap_1024_MicroJit_DelegateCallback()
+        => _refArraySwapDelegateCompiled.Delegate(_refArraySwapWork);
+
+    [Benchmark]
+    [BenchmarkCategory("pr", "pr-runtime")]
+    public int RefArraySwap_1024_MicroJit_WindowStoreObj()
+        => _refArraySwapHandle.InvokeI32WithObject(_refArraySwapWork);
+
+    [Benchmark]
+    public int CovariantInterfaceArraySwap_1024_CSharp_Direct()
+    {
+        var arr = _covIfaceSwapWork;
+        int lo = 0;
+        int hi = arr.Length - 1;
+        while (lo < hi)
+        {
+            var tmp = arr[lo];
+            arr[lo] = arr[hi];
+            arr[hi] = tmp;
+            lo++;
+            hi--;
+        }
+        return arr.Length;
+    }
+
+    [Benchmark]
+    [BenchmarkCategory("pr", "pr-runtime")]
+    public int CovariantInterfaceArraySwap_1024_MicroJit_WindowStoreObj()
+        => _covIfaceSwapHandle.InvokeI32WithObject(_covIfaceSwapWork);
+
+    [Benchmark]
+    public int CovariantObjectArrayStore_1024_CSharp_Direct()
+    {
+        var arr = _covObjArrayWork;
+        var val = _replacementCustomer;
+        for (int i = 0; i < arr.Length; i++)
+            arr[i] = val;
+        return arr.Length;
+    }
+
+    [Benchmark]
+    [BenchmarkCategory("pr", "pr-runtime")]
+    public int CovariantObjectArrayStore_1024_MicroJit_WindowStoreObj()
+        => _covObjStoreHandle.InvokeI32WithObjects(_covObjArrayWork, _replacementCustomer);
+
+    [Benchmark]
+    public double EmbeddedStructInClass_1024_CSharp_Direct()
+    {
+        var widgets = _widgets;
+        double total = 0.0;
+        for (int i = 0; i < widgets.Length; i++)
+        {
+            ref var b = ref widgets[i].Bounds;
+            b.Revision++;
+            total += b.Width * b.Height * b.Scale;
+        }
+        return total;
+    }
+
+    [Benchmark]
+    public double EmbeddedStructInClass_1024_MicroJit_DelegateCallback()
+        => _embeddedStructDelegateCompiled.Delegate(_widgets);
+
+    [Benchmark]
+    [BenchmarkCategory("pr", "pr-runtime")]
+    public double EmbeddedStructInClass_1024_MicroJit_ClassStruct()
+        => _embeddedStructHandle.InvokeF64WithObject(_widgets);
+
+    [Benchmark]
+    public double EmbeddedStructTransform_1024_CSharp_Direct()
+    {
+        var nodes = _canvasNodes;
+        double total = 0.0;
+        for (int i = 0; i < nodes.Length; i++)
+        {
+            var b = nodes[i].Frame.Source;
+            b.Width *= b.Scale;
+            b.Height *= b.Scale;
+            b.Revision++;
+            nodes[i].Frame.Target = b;
+            total += b.Width + b.Height;
+        }
+        return total;
+    }
+
+    [Benchmark]
+    [BenchmarkCategory("pr", "pr-runtime")]
+    public double EmbeddedStructTransform_1024_MicroJit_StoreStruct()
+        => _embeddedStructTransformHandle.InvokeF64WithObject(_canvasNodes);
+
+    // -------------------------------------------------------------------------
+    // 9. Expression-tree lowering + O2 compile latency/alloc (Phases 1-4)
+    // -------------------------------------------------------------------------
+
+    [GlobalSetup(Targets = [
+        nameof(Compile_StructOrderScan_O2),
+        nameof(Compile_PolymorphicOrderScan_O2),
+        nameof(Compile_RefFieldMutate_O2),
+        nameof(Compile_RefArraySwap_O2),
+        nameof(Compile_EmbeddedStructInClass_O2),
+    ])]
+    public void SetupCompileBenchmarks()
+    {
+        Setup();
+        BenchmarkPresets.WarmupTier1(() =>
+        {
+            using var c1 = s_spanScanLambda.Compile(_o2CompileOptions);
+            using var c2 = s_polyScanLambda.Compile(_o2CompileOptions);
+            using var c3 = s_refFieldMutateLambda.Compile(_o2CompileOptions);
+            using var c4 = s_refArraySwapLambda.Compile(_o2CompileOptions);
+            using var c5 = s_embeddedStructInClassLambda.Compile(_o2CompileOptions);
+        }, callsPerWave: 35, waves: 3);
+    }
 
     [Benchmark]
     [BenchmarkCategory("pr", "pr-codegen", "compile", "codegen")]
@@ -1313,6 +1925,30 @@ public class DotNetInteropBenchmarks
     public int Compile_PolymorphicOrderScan_O2()
     {
         using var compiled = s_polyScanLambda.Compile(_o2CompileOptions);
+        return compiled.MachineCodeBytes;
+    }
+
+    [Benchmark]
+    [BenchmarkCategory("pr", "pr-codegen", "compile", "codegen")]
+    public int Compile_RefFieldMutate_O2()
+    {
+        using var compiled = s_refFieldMutateLambda.Compile(_o2CompileOptions);
+        return compiled.MachineCodeBytes;
+    }
+
+    [Benchmark]
+    [BenchmarkCategory("pr", "pr-codegen", "compile", "codegen")]
+    public int Compile_RefArraySwap_O2()
+    {
+        using var compiled = s_refArraySwapLambda.Compile(_o2CompileOptions);
+        return compiled.MachineCodeBytes;
+    }
+
+    [Benchmark]
+    [BenchmarkCategory("pr", "pr-codegen", "compile", "codegen")]
+    public int Compile_EmbeddedStructInClass_O2()
+    {
+        using var compiled = s_embeddedStructInClassLambda.Compile(_o2CompileOptions);
         return compiled.MachineCodeBytes;
     }
 }

@@ -181,12 +181,14 @@ public abstract partial class JitExpression
 
     /// <summary>
     /// Creates a <see cref="JitFieldAccessExpression"/> reading (or targeting for assignment) <paramref name="field"/>
-    /// on <paramref name="target"/> (a managed class instance for <see cref="JitField.Class{TClass, TField}(ClassFieldRef{TClass, TField}, string?)"/>,
-    /// or a scoped struct window, physically-promoted <see cref="StructVariable{TStruct}"/>, or inline
+    /// on <paramref name="target"/> (a managed class instance for <see cref="JitField.Class{TClass, TField}(ClassFieldRef{TClass, TField}, string?)"/>
+    /// or <see cref="JitField.ClassStruct{TClass, TStruct}(ClassFieldRef{TClass, TStruct}, string?)"/>,
+    /// an embedded struct field access for chained zero-copy sub-field access, or a scoped struct window,
+    /// physically-promoted <see cref="StructVariable{TStruct}"/>, or inline
     /// <see cref="NewStruct{TStruct}(ValueTuple{JitField, JitExpression}[])"/> for <see cref="JitField.Struct{TStruct, TField}"/>).
     /// </summary>
-    /// <param name="target">The managed class expression, struct window, local struct variable, or struct constructor expression.</param>
-    /// <param name="field">The verified field descriptor created via <see cref="JitField.Struct{TStruct, TField}"/>, <see cref="JitField.ReadOnlyStruct{TStruct, TField}"/>, <see cref="JitField.Class{TClass, TField}(ClassFieldRef{TClass, TField}, string?)"/>, or <see cref="JitField.ReadOnlyClass{TClass, TField}(ReadOnlyClassFieldRef{TClass, TField}, string?)"/>.</param>
+    /// <param name="target">The managed class expression, embedded struct field expression, struct window, local struct variable, or struct constructor expression.</param>
+    /// <param name="field">The verified field descriptor.</param>
     /// <returns>A <see cref="JitFieldAccessExpression"/> of type <see cref="JitField.JitType"/>.</returns>
     public static JitFieldAccessExpression Field(JitExpression target, JitField field)
     {
@@ -207,8 +209,9 @@ public abstract partial class JitExpression
         {
             JitParameterExpression { Type: JitType.BufferWindow or JitType.Struct } p => p.ClrType,
             JitNewStructExpression ns => ns.StructType,
+            JitFieldAccessExpression { Field.StorageKind: JitFieldStorageKind.Struct } parentFa => parentFa.Field.FieldType,
             _ => throw new ArgumentException(
-                $"Struct field access target must be a scoped struct window, a StructVariable<T>, or a NewStruct<T> expression (got {target.NodeType} of type {target.Type}).",
+                $"Struct field access target must be a scoped struct window, a StructVariable<T>, a NewStruct<T>, or an embedded struct field access (got {target.NodeType} of type {target.Type}).",
                 nameof(target)),
         };
 
@@ -237,6 +240,8 @@ public abstract partial class JitExpression
         ArgumentNullException.ThrowIfNull(field);
         if (!field.IsValueTypeOwner)
             throw new NotSupportedException($"Field '{field}' must belong to an unmanaged struct.");
+        if (field.StorageKind == JitFieldStorageKind.Struct)
+            throw new ArgumentException($"Field '{field}' is an embedded struct; StructLoad requires a scalar leaf field (compose via SubField).", nameof(field));
 
         var structVar = new JitParameterExpression(JitType.BufferWindow, $"struct_{field.OwnerType.Name}", field.OwnerType);
         return new JitStructScopeExpression(
@@ -256,6 +261,8 @@ public abstract partial class JitExpression
         ArgumentNullException.ThrowIfNull(field);
         if (!field.IsValueTypeOwner)
             throw new NotSupportedException($"Field '{field}' must belong to an unmanaged struct.");
+        if (field.StorageKind == JitFieldStorageKind.Struct)
+            throw new ArgumentException($"Field '{field}' is an embedded struct; StructStore requires a scalar leaf field (compose via SubField).", nameof(field));
         if (field.IsReadOnly)
             throw new ArgumentException($"Field '{field}' is read-only and cannot be assigned.", nameof(field));
         RequireType(value, field.JitType, nameof(value));
@@ -304,6 +311,8 @@ public abstract partial class JitExpression
             ArgumentNullException.ThrowIfNull(init.Value, nameof(initializers));
             if (!init.Field.IsValueTypeOwner || init.Field.OwnerType != typeof(TStruct))
                 throw new ArgumentException($"Field '{init.Field}' does not belong to struct '{typeof(TStruct).Name}'.", nameof(initializers));
+            if (init.Field.StorageKind == JitFieldStorageKind.Struct)
+                throw new ArgumentException($"Initializer field '{init.Field}' is an embedded struct; NewStruct requires scalar leaf fields (compose via SubField).", nameof(initializers));
             if (init.Value.Type != init.Field.JitType)
                 throw new ArgumentException($"Initializer for field '{init.Field}' has type {init.Value.Type}, expected {init.Field.JitType}.", nameof(initializers));
 
@@ -338,7 +347,8 @@ public abstract partial class JitExpression
     /// <summary>
     /// Writes all fields described by <paramref name="layout"/> from <paramref name="value"/> (a physically-promoted
     /// <see cref="StructVariable{TStruct}"/>, a <see cref="NewStruct{TStruct}(ValueTuple{JitField, JitExpression}[])"/>,
-    /// or another struct window of <typeparamref name="TStruct"/>) into writable struct window <paramref name="window"/>.
+    /// an embedded struct field, or another struct window of <typeparamref name="TStruct"/>) into writable struct window
+    /// <paramref name="window"/>.
     /// </summary>
     public static JitStoreStructExpression StoreStruct<TStruct>(
         JitParameterExpression window,
@@ -355,7 +365,7 @@ public abstract partial class JitExpression
 
         Type? srcType = GetExpressionClrType(value);
         if ((value.Type is not (JitType.Struct or JitType.BufferWindow)) || srcType != typeof(TStruct))
-            throw new ArgumentException($"Source value must be a struct variable, NewStruct, or struct window of type '{typeof(TStruct).Name}'.", nameof(value));
+            throw new ArgumentException($"Source value must be a struct variable, NewStruct, embedded struct field, or struct window of type '{typeof(TStruct).Name}'.", nameof(value));
 
         foreach (var f in layout.Fields)
         {
@@ -366,14 +376,161 @@ public abstract partial class JitExpression
         return new JitStoreStructExpression(window, value, layout.Fields);
     }
 
+    /// <summary>
+    /// Writes every initialized field of <paramref name="value"/> directly into a mutable embedded unmanaged struct field
+    /// <paramref name="target"/> (inside a managed class or outer struct) with zero intermediate copies.
+    /// </summary>
+    public static JitBinaryExpression StoreStruct(JitFieldAccessExpression target, JitNewStructExpression value)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentNullException.ThrowIfNull(value);
+        if (target.Field.StorageKind != JitFieldStorageKind.Struct)
+            throw new ArgumentException($"Target field '{target.Field}' is not an embedded struct field (StorageKind.Struct).", nameof(target));
+        return Assign(target, value);
+    }
+
+    /// <summary>
+    /// Writes all fields described by <paramref name="layout"/> from <paramref name="value"/> (a physically-promoted
+    /// <see cref="StructVariable{TStruct}"/>, a <see cref="NewStruct{TStruct}(ValueTuple{JitField, JitExpression}[])"/>,
+    /// a scoped struct window, or another embedded struct field of <typeparamref name="TStruct"/>) directly into a
+    /// mutable embedded unmanaged struct field <paramref name="target"/> with zero intermediate heap allocations.
+    /// </summary>
+    public static JitBlockExpression StoreStruct<TStruct>(
+        JitFieldAccessExpression target,
+        JitExpression value,
+        JitStructLayout<TStruct> layout)
+        where TStruct : unmanaged
+    {
+        RequireAssignableField(target, nameof(target));
+        ArgumentNullException.ThrowIfNull(value);
+        ArgumentNullException.ThrowIfNull(layout);
+
+        if (target.Field.StorageKind != JitFieldStorageKind.Struct || target.Field.FieldType != typeof(TStruct))
+            throw new ArgumentException(
+                $"Target field '{target.Field}' must be an embedded struct field of type '{typeof(TStruct).Name}'.",
+                nameof(target));
+
+        Type? srcType = GetExpressionClrType(value);
+        if ((value.Type is not (JitType.Struct or JitType.BufferWindow)) || srcType != typeof(TStruct))
+            throw new ArgumentException(
+                $"Source value must be a struct variable, NewStruct, embedded struct field, or struct window of type '{typeof(TStruct).Name}'.",
+                nameof(value));
+
+        foreach (var f in layout.Fields)
+        {
+            if (f.IsReadOnly)
+                throw new ArgumentException($"Layout field '{f}' is read-only and cannot be written.", nameof(layout));
+        }
+
+        var vars = ImmutableArray.CreateBuilder<JitParameterExpression>();
+        var stmts = ImmutableArray.CreateBuilder<JitExpression>();
+
+        // Evaluate target object root at most once if it is an arbitrary non-parameter expression
+        var effectiveTarget = BindFieldChainRootIfNeeded(target, vars, stmts, "dst_owner");
+
+        JitExpression effectiveSource = value;
+        if (value is JitNewStructExpression ns)
+        {
+            var tmpStruct = StructVariable<TStruct>("tmp_struct");
+            vars.Add(tmpStruct);
+            stmts.Add(Assign(tmpStruct, ns));
+            effectiveSource = tmpStruct;
+        }
+        else if (value is JitFieldAccessExpression srcFa)
+        {
+            effectiveSource = BindFieldChainRootIfNeeded(srcFa, vars, stmts, "src_owner");
+        }
+
+        // Snapshot source fields into scalar locals if source may alias destination (window/embedded field)
+        if (effectiveSource is JitFieldAccessExpression || (effectiveSource is JitParameterExpression ep && ep.Type == JitType.BufferWindow))
+        {
+            var temps = new JitParameterExpression[layout.Fields.Length];
+            for (int i = 0; i < layout.Fields.Length; i++)
+            {
+                var f = layout.Fields[i];
+                var tv = new JitParameterExpression(f.JitType, $"tmp_{i}", f.FieldType);
+                vars.Add(tv);
+                temps[i] = tv;
+                stmts.Add(Assign(tv, Field(effectiveSource, f)));
+            }
+            for (int i = 0; i < layout.Fields.Length; i++)
+                stmts.Add(Assign(Field(effectiveTarget, layout.Fields[i]), temps[i]));
+        }
+        else
+        {
+            for (int i = 0; i < layout.Fields.Length; i++)
+            {
+                var f = layout.Fields[i];
+                stmts.Add(Assign(Field(effectiveTarget, f), Field(effectiveSource, f)));
+            }
+        }
+
+        return new JitBlockExpression(vars.ToImmutable(), stmts.ToImmutable(), JitType.Void);
+    }
+
+    private static JitFieldAccessExpression BindFieldChainRootIfNeeded(
+        JitFieldAccessExpression chain,
+        ImmutableArray<JitParameterExpression>.Builder vars,
+        ImmutableArray<JitExpression>.Builder stmts,
+        string tempName)
+    {
+        var links = new List<JitField>(4);
+        JitFieldAccessExpression cur = chain;
+        while (cur.Field.IsValueTypeOwner && cur.Target is JitFieldAccessExpression parent)
+        {
+            links.Add(cur.Field);
+            cur = parent;
+        }
+
+        if (cur.Field.IsValueTypeOwner || cur.Target is JitParameterExpression)
+            return chain;
+
+        var tmpObj = new JitParameterExpression(JitType.Object, tempName, GetExpressionClrType(cur.Target));
+        vars.Add(tmpObj);
+        stmts.Add(Assign(tmpObj, cur.Target));
+
+        var rebuilt = new JitFieldAccessExpression(tmpObj, cur.Field);
+        for (int i = links.Count - 1; i >= 0; i--)
+            rebuilt = new JitFieldAccessExpression(rebuilt, links[i]);
+        return rebuilt;
+    }
+
     // =========================================================================
     // Assignments & Compound Assignments Targeting JitFieldAccessExpression
     // =========================================================================
 
-    /// <summary>Creates an assignment expression (<c>left = right</c>) writing <paramref name="right"/> into a mutable struct field.</summary>
+    /// <summary>
+    /// Creates an assignment expression (<c>left = right</c>) writing <paramref name="right"/> into a mutable
+    /// scalar, managed object-reference (GC write-barrier safe), or embedded unmanaged struct field.
+    /// </summary>
     public static JitBinaryExpression Assign(JitFieldAccessExpression left, JitExpression right)
     {
         RequireAssignableField(left, nameof(left));
+        ArgumentNullException.ThrowIfNull(right);
+
+        if (left.Field.StorageKind == JitFieldStorageKind.ObjectRef)
+        {
+            ValidateObjectFieldAssignability(right, left.Field.FieldType, $"field '{left.Field}'", nameof(right));
+            return new JitBinaryExpression(JitExpressionType.Assign, left, right, left.Type);
+        }
+
+        if (left.Field.StorageKind == JitFieldStorageKind.Struct)
+        {
+            if (right is not JitNewStructExpression ns || ns.StructType != left.Field.FieldType)
+                throw new ArgumentException(
+                    $"Assigning directly to embedded struct field '{left.Field}' requires a NewStruct<{left.Field.FieldType.Name}> initializer " +
+                    $"(or use StoreStruct with a JitStructLayout<{left.Field.FieldType.Name}> to copy from a StructVariable or window).",
+                    nameof(right));
+
+            foreach (var init in ns.Initializers)
+            {
+                if (init.Field.IsReadOnly)
+                    throw new ArgumentException($"Field '{init.Field}' is read-only and cannot be written.", nameof(right));
+            }
+
+            return new JitBinaryExpression(JitExpressionType.Assign, left, right, JitType.Void);
+        }
+
         RequireType(right, left.Type, nameof(right));
         return new JitBinaryExpression(JitExpressionType.Assign, left, right, left.Type);
     }
@@ -437,13 +594,26 @@ public abstract partial class JitExpression
     private static void RequireAssignableField(JitFieldAccessExpression fieldExpr, string paramName)
     {
         ArgumentNullException.ThrowIfNull(fieldExpr, paramName);
-        if (fieldExpr.Field.IsReadOnly)
-            throw new ArgumentException($"Field '{fieldExpr.Field}' is read-only and cannot be assigned.", paramName);
-        if (fieldExpr.Field.StorageKind == JitFieldStorageKind.ObjectRef)
-            throw new NotSupportedException(
-                $"Assigning managed reference field '{fieldExpr.Field}' requires GC write barriers, which are scheduled for Phase 4.");
-        if (fieldExpr.Field.IsValueTypeOwner && fieldExpr.Target is not JitParameterExpression)
-            throw new ArgumentException($"Cannot assign to field '{fieldExpr.Field}' on a temporary r-value '{fieldExpr.Target.NodeType}'.", paramName);
+        JitFieldAccessExpression cur = fieldExpr;
+        while (true)
+        {
+            if (cur.Field.IsReadOnly)
+                throw new ArgumentException($"Field '{cur.Field}' is read-only and cannot be assigned.", paramName);
+
+            if (!cur.Field.IsValueTypeOwner)
+                return;
+
+            if (cur.Target is JitFieldAccessExpression parent)
+            {
+                cur = parent;
+                continue;
+            }
+
+            if (cur.Target is not JitParameterExpression)
+                throw new ArgumentException($"Cannot assign to field '{fieldExpr.Field}' on a temporary r-value '{cur.Target.NodeType}'.", paramName);
+
+            return;
+        }
     }
 
     private static JitBinaryExpression MakeNumericFieldCompoundAssign(JitExpressionType op, JitFieldAccessExpression left, JitExpression right)

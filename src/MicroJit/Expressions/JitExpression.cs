@@ -1784,8 +1784,64 @@ public abstract partial class JitExpression
         JitCheckNotNullExpression cn => GetExpressionClrType(cn.Target),
         JitCheckExactTypeExpression cet => cet.TypeToken.ClrType,
         JitArrayGetExpression ag => ag.ElementType,
+        JitBinaryExpression { NodeType: JitExpressionType.Assign } b => GetExpressionClrType(b.Left) ?? GetExpressionClrType(b.Right),
+        JitBlockExpression blk when blk.Type != JitType.Void => GetExpressionClrType(blk.Expressions[^1]),
+        JitConditionalExpression cond when cond.Type != JitType.Void => CombineBranchClrTypes(cond.IfTrue, cond.IfFalse),
+        JitGuardTypeExpression gt when gt.Type != JitType.Void => CombineBranchClrTypes(gt.FastPath, gt.Fallback),
+        JitTypeDispatchExpression td when td.Type != JitType.Void => CombineDispatchClrTypes(td),
         _ => null,
     };
+
+    internal static bool IsNullObjectConstant(JitExpression expr) => expr switch
+    {
+        JitDefaultExpression { Type: JitType.Object } => true,
+        JitBlockExpression { Type: JitType.Object } blk => IsNullObjectConstant(blk.Expressions[^1]),
+        _ => false,
+    };
+
+    private static Type? CombineBranchClrTypes(JitExpression a, JitExpression b)
+    {
+        if (IsNullObjectConstant(a)) return GetExpressionClrType(b);
+        if (IsNullObjectConstant(b)) return GetExpressionClrType(a);
+        return MergeClrTypes(GetExpressionClrType(a), GetExpressionClrType(b));
+    }
+
+    private static Type? CombineDispatchClrTypes(JitTypeDispatchExpression td)
+    {
+        Type? acc = IsNullObjectConstant(td.Fallback) ? null : GetExpressionClrType(td.Fallback);
+        bool hasNonNull = !IsNullObjectConstant(td.Fallback);
+        for (int i = 0; i < td.Cases.Length; i++)
+        {
+            var body = td.Cases[i].Body;
+            if (IsNullObjectConstant(body))
+                continue;
+            var t = GetExpressionClrType(body);
+            if (!hasNonNull)
+            {
+                acc = t;
+                hasNonNull = true;
+            }
+            else
+            {
+                acc = MergeClrTypes(acc, t);
+            }
+        }
+        return acc;
+    }
+
+    private static Type? MergeClrTypes(Type? a, Type? b)
+    {
+        if (a is null || b is null) return null;
+        if (a == b) return a;
+        if (a.IsAssignableFrom(b)) return a;
+        if (b.IsAssignableFrom(a)) return b;
+        for (Type? cur = a.BaseType; cur is not null; cur = cur.BaseType)
+        {
+            if (cur.IsAssignableFrom(b))
+                return cur;
+        }
+        return typeof(object);
+    }
 
     internal static void ValidateClrCompatibility(Type? actualClrType, Type expectedClrType, string description)
     {
@@ -1794,6 +1850,40 @@ public abstract partial class JitExpression
         if (!expectedClrType.IsAssignableFrom(actualClrType) && !actualClrType.IsAssignableFrom(expectedClrType))
             throw new ArgumentException(
                 $"{description} has CLR type '{actualClrType.Name}', which is incompatible with expected type '{expectedClrType.Name}'.");
+    }
+
+    internal static void ValidateObjectFieldAssignability(JitExpression value, Type targetClrType, string targetDescription, string paramName)
+    {
+        RequireType(value, JitType.Object, paramName);
+        if (IsNullObjectConstant(value) || targetClrType == typeof(object))
+            return;
+
+        Type? actual = GetExpressionClrType(value);
+        if (actual is null)
+            throw new ArgumentException(
+                $"Cannot assign untyped Object expression to {targetDescription} of CLR type '{targetClrType.Name}'. " +
+                $"Use a strongly-typed Parameter<{targetClrType.Name}> / Variable<{targetClrType.Name}>, CheckExactType<{targetClrType.Name}>, GuardType<{targetClrType.Name}>, or Null().",
+                paramName);
+
+        if (!targetClrType.IsAssignableFrom(actual))
+            throw new ArgumentException(
+                $"Cannot assign expression of CLR type '{actual.Name}' to {targetDescription} of CLR type '{targetClrType.Name}'.",
+                paramName);
+    }
+
+    internal static void ValidateArrayElementAssignability(JitExpression value, Type elementClrType, string paramName)
+    {
+        RequireType(value, JitType.Object, paramName);
+        if (IsNullObjectConstant(value) || elementClrType == typeof(object))
+            return;
+
+        // Runtime WindowStoreObj enforces full CLR array covariance against the live array element MethodTable*
+        // (trapping TrapKind.TypeMismatch on incompatible dynamic stores), so reject only statically disjoint types.
+        Type? actual = GetExpressionClrType(value);
+        if (actual is not null && !elementClrType.IsAssignableFrom(actual) && !actual.IsAssignableFrom(elementClrType))
+            throw new ArgumentException(
+                $"Cannot store expression of CLR type '{actual.Name}' into '{elementClrType.Name}[]'.",
+                paramName);
     }
 
     internal static ImmutableArray<JitParameterExpression> ValidateLambdaParams(JitExpression body, IEnumerable<JitParameterExpression> parameters)

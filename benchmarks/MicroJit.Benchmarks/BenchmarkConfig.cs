@@ -24,6 +24,31 @@ internal static class BenchmarkPresets
     public static bool IsSmokeMode =>
         string.Equals(Environment.GetEnvironmentVariable(ModeEnvVar), "smoke", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// Drives RyuJIT tiered compilation / Dynamic PGO past Tier-0 before BenchmarkDotNet's Pilot stage
+    /// so compile-latency benchmarks select a consistent InvokeCount and measure converged Tier-1 throughput
+    /// rather than ramping down mid-measurement. Skipped in smoke mode to keep dry runs fast.
+    /// </summary>
+    public static void WarmupTier1(Action action, int callsPerWave = 40, int waves = 3)
+    {
+        if (IsSmokeMode || string.Equals(Environment.GetEnvironmentVariable("DOTNET_TieredCompilation"), "0", StringComparison.Ordinal))
+            return;
+
+        // CoreCLR Dynamic PGO promotes in ~100ms call-counting waves (threshold = 30 calls):
+        //   Initial calls -> Tier-0 -> (+100ms, 30+ calls) -> Tier-0-Instrumented -> (+100ms, 30+ calls) -> Tier-1-PGO.
+        // Spaced bursts let the background JIT thread finish all promotion waves before BDN's Pilot stage.
+        for (int i = 0; i < 4; i++)
+            action();
+
+        for (int w = 0; w < waves; w++)
+        {
+            Thread.Sleep(120);
+            for (int i = 0; i < callsPerWave; i++)
+                action();
+        }
+        Thread.Sleep(80);
+    }
+
 #if MICROJIT_LEGACY_BASE
     public static IEnumerable<OptimizationLevel> AllLevels => [OptimizationLevel.O1];
     public static IEnumerable<OptimizationLevel> SpeedLevels => [OptimizationLevel.O1];
@@ -99,14 +124,16 @@ internal static class MicroJitBenchmarkConfig
         if (string.Equals(mode, "pr", StringComparison.OrdinalIgnoreCase))
         {
             // Tuned out-of-process job for PR regression checks:
-            // fresh process isolation per benchmark, 8 measured iterations (~100ms each) for Mann-Whitney U power.
+            // fresh process isolation per benchmark, adaptive warmup (3..6), and 8 measured iterations
+            // (~100ms each) for Mann-Whitney U power.
             // Disable RyuJIT TieredCompilation/Dynamic PGO in PR mode so large compiler methods (X64BaselineCompiler,
             // IrOptimizer, Arm64BaselineCompiler) compile deterministically at Tier-1 during WorkloadJitting instead
-            // of racing background Tier-0->Tier-1 recompilation or PGO bimodality across the 3-iteration warmup.
+            // of racing background Tier-0->Tier-1 recompilation or PGO bimodality across warmup/actual iterations.
             var prJob = Job.Default
                 .WithId("PR")
                 .WithLaunchCount(1)
-                .WithWarmupCount(3)
+                .WithMinWarmupCount(3)
+                .WithMaxWarmupCount(6)
                 .WithIterationCount(8)
                 .WithMinIterationTime(TimeInterval.FromMilliseconds(100))
                 .WithArguments(buildArgs)
@@ -230,7 +257,14 @@ internal sealed class CodeBytesColumn : IColumn
                 || method.Contains("PromotedVec2", StringComparison.OrdinalIgnoreCase)
                 || method.Contains("StructOrderScan", StringComparison.OrdinalIgnoreCase)
                 || method.Contains("PolymorphicScan", StringComparison.OrdinalIgnoreCase)
-                || method.Contains("PolymorphicOrderScan", StringComparison.OrdinalIgnoreCase))
+                || method.Contains("PolymorphicOrderScan", StringComparison.OrdinalIgnoreCase)
+                || method.Contains("RefFieldMutate", StringComparison.OrdinalIgnoreCase)
+                || method.Contains("RefFieldClearNull", StringComparison.OrdinalIgnoreCase)
+                || method.Contains("RefArraySwap", StringComparison.OrdinalIgnoreCase)
+                || method.Contains("CovariantInterfaceArraySwap", StringComparison.OrdinalIgnoreCase)
+                || method.Contains("CovariantObjectArrayStore", StringComparison.OrdinalIgnoreCase)
+                || method.Contains("EmbeddedStructInClass", StringComparison.OrdinalIgnoreCase)
+                || method.Contains("EmbeddedStructTransform", StringComparison.OrdinalIgnoreCase))
             {
                 level = OptimizationLevel.O2;
             }
@@ -306,6 +340,23 @@ internal sealed class CodeBytesColumn : IColumn
         if (method.Contains("PolymorphicOrderScan", StringComparison.OrdinalIgnoreCase)
             || (method.Contains("PolymorphicScan", StringComparison.OrdinalIgnoreCase) && (method.Contains("Gdv", StringComparison.OrdinalIgnoreCase) || method.Contains("MonoIc", StringComparison.OrdinalIgnoreCase))))
             return BenchmarkWorkloads.PolymorphicOrderScan;
+        if (method.Contains("RefFieldMutate", StringComparison.OrdinalIgnoreCase)
+            && (method.Contains("ObjStoreObj", StringComparison.OrdinalIgnoreCase) || method.Contains("Compile_", StringComparison.OrdinalIgnoreCase)))
+            return BenchmarkWorkloads.RefFieldMutate;
+        if (method.Contains("RefFieldClearNull", StringComparison.OrdinalIgnoreCase) && method.Contains("ObjStoreNull", StringComparison.OrdinalIgnoreCase))
+            return BenchmarkWorkloads.RefFieldClearNull;
+        if (method.Contains("RefArraySwap", StringComparison.OrdinalIgnoreCase)
+            && (method.Contains("WindowStoreObj", StringComparison.OrdinalIgnoreCase) || method.Contains("Compile_", StringComparison.OrdinalIgnoreCase)))
+            return BenchmarkWorkloads.RefArraySwap;
+        if (method.Contains("CovariantInterfaceArraySwap", StringComparison.OrdinalIgnoreCase) && method.Contains("WindowStoreObj", StringComparison.OrdinalIgnoreCase))
+            return BenchmarkWorkloads.CovariantInterfaceArraySwap;
+        if (method.Contains("CovariantObjectArrayStore", StringComparison.OrdinalIgnoreCase) && method.Contains("WindowStoreObj", StringComparison.OrdinalIgnoreCase))
+            return BenchmarkWorkloads.CovariantObjectArrayStore;
+        if (method.Contains("EmbeddedStructInClass", StringComparison.OrdinalIgnoreCase)
+            && (method.Contains("ClassStruct", StringComparison.OrdinalIgnoreCase) || method.Contains("Compile_", StringComparison.OrdinalIgnoreCase)))
+            return BenchmarkWorkloads.EmbeddedStructInClass;
+        if (method.Contains("EmbeddedStructTransform", StringComparison.OrdinalIgnoreCase) && method.Contains("StoreStruct", StringComparison.OrdinalIgnoreCase))
+            return BenchmarkWorkloads.EmbeddedStructTransform;
         return null;
     }
 }

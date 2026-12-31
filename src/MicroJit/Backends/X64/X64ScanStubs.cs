@@ -25,6 +25,7 @@ internal static class X64ScanStubs
         public nint SkipCharBitmapU16 { get; }
         public nint FindByteU8 { get; }
         public nint CopyDataToBuf { get; }
+        public nint WriteBarrierArrayElem { get; }
 
         public StubTable(
             ExecutableCodeBlock block,
@@ -36,7 +37,8 @@ internal static class X64ScanStubs
             int offSkipCharRangeU16,
             int offSkipCharBitmapU16,
             int offFindByteU8,
-            int offCopyDataToBuf)
+            int offCopyDataToBuf,
+            int offWriteBarrierArrayElem)
         {
             CodeBlock = block;
             UsesAvx2 = usesAvx2;
@@ -49,6 +51,7 @@ internal static class X64ScanStubs
             SkipCharBitmapU16 = b + offSkipCharBitmapU16;
             FindByteU8 = b + offFindByteU8;
             CopyDataToBuf = b + offCopyDataToBuf;
+            WriteBarrierArrayElem = b + offWriteBarrierArrayElem;
         }
     }
 
@@ -80,10 +83,11 @@ internal static class X64ScanStubs
         asm.Align(16); int offSkipCharBmp = asm.Position; EmitCharBitmapU16(asm, isWindows, useAvx2, isSkip: true, lblBitMaskLut);
         asm.Align(16); int offFindByteU8 = asm.Position; EmitFindByteU8(asm, isWindows, useAvx2);
         asm.Align(16); int offCopyDataToBuf = asm.Position; EmitCopyDataToBuf(asm, isWindows, useAvx2);
+        asm.Align(16); int offWriteBarrierArrayElem = asm.Position; EmitWriteBarrierArrayElem(asm, isWindows);
 
         asm.PatchAllLabels();
         var block = ExecutableCodeBlock.AllocateAndSeal(asm.WrittenSpan);
-        return new StubTable(block, useAvx2, offMatchBytes, offFindCharU16, offFindCharRange, offFindCharBmp, offSkipCharRange, offSkipCharBmp, offFindByteU8, offCopyDataToBuf);
+        return new StubTable(block, useAvx2, offMatchBytes, offFindCharU16, offFindCharRange, offFindCharBmp, offSkipCharRange, offSkipCharBmp, offFindByteU8, offCopyDataToBuf, offWriteBarrierArrayElem);
     }
 
     private static void NormalizeArgs(X64Assembler asm, bool isWindows)
@@ -1200,6 +1204,205 @@ internal static class X64ScanStubs
 
         asm.BindLabel(lblDataOob);
         asm.MovStoreMemImm32(X64Reg.R11, NativeExecContext.OffsetTrapCode, (int)TrapKind.DataOutOfBounds);
+        asm.Xor32(X64Reg.Rax, X64Reg.Rax);
+        asm.Ret();
+    }
+
+    // (ctx, arrayObj, slotAddr, valueObj) -> 0 (or sets ctx->TrapCode = TypeMismatch)
+    // Pure zero-GC-poll native array covariance check + tail-jump into CoreCLR/NativeAOT checked write barrier.
+    private static void EmitWriteBarrierArrayElem(X64Assembler asm, bool isWindows)
+    {
+        NormalizeArgs(asm, isWindows); // R11=ctx, R8=arrayObj, R9=slotAddr, R10=valueObj
+
+        if (!ClrObjectLayout.IsWriteBarrierSupported || !ClrObjectLayout.IsArrayCovarianceSupported)
+        {
+            asm.MovStoreMemImm32(X64Reg.R11, NativeExecContext.OffsetTrapCode, (int)TrapKind.TypeMismatch);
+            asm.Xor32(X64Reg.Rax, X64Reg.Rax);
+            asm.Ret();
+            return;
+        }
+
+        var cov = ClrObjectLayout.ArrayCovarianceLayout;
+        int typeOff = ClrObjectLayout.TypeTokenOffset;
+        nint wbPtr = ClrObjectLayout.WriteBarrierFunctionPointer;
+
+        int lblStoreNull = asm.CreateLabel();
+        int lblDoBarrier = asm.CreateLabel();
+        int lblTrapMismatch = asm.CreateLabel();
+        int lblElemNotVt = asm.CreateLabel();
+        int lblCheckAssign = asm.CreateLabel();
+        int lblParentLoop = asm.CreateLabel();
+        int lblValIsArraySuper = cov.ArrayFlagsMask != 0 ? asm.CreateLabel() : -1;
+        int lblCheckInterfaces = asm.CreateLabel();
+        int lblIfaceLoop = asm.CreateLabel();
+        int lblCheckNestedArray = asm.CreateLabel();
+        int lblNestedValOk = asm.CreateLabel();
+
+        void EmitJumpIfArray(X64Reg mtReg, X64Reg scratchA, X64Reg scratchB, int targetLabel, bool branchIfArray)
+        {
+            if (cov.ArrayFlagsMask != 0)
+            {
+                asm.MovLoad32(scratchA, mtReg, cov.ArrayFlagsOffset);
+                asm.TestImm32(scratchA, unchecked((int)cov.ArrayFlagsMask));
+                asm.Jcc(branchIfArray ? X64Cond.NE : X64Cond.E, targetLabel);
+            }
+            else
+            {
+                asm.MovLoad64(scratchA, mtReg, cov.ParentTypeOffset);
+                asm.MovImm64(scratchB, cov.ArrayBaseToken);
+                asm.Cmp64(scratchA, scratchB);
+                asm.Jcc(branchIfArray ? X64Cond.E : X64Cond.NE, targetLabel);
+            }
+        }
+
+        // 0. Null value is always assignable to any reference array (no write barrier needed)
+        asm.Test64(X64Reg.R10, X64Reg.R10);
+        asm.Jcc(X64Cond.E, lblStoreNull);
+
+        // 1. Load arrMt = *(nint*)(arrayObj + typeOff)
+        asm.MovLoad64(X64Reg.Rax, X64Reg.R8, typeOff);
+
+        // 2. Ultra-fast path: object[] accepts any managed reference
+        asm.MovImm64(X64Reg.Rcx, cov.ObjectArrayToken);
+        asm.Cmp64(X64Reg.Rax, X64Reg.Rcx);
+        asm.Jcc(X64Cond.E, lblDoBarrier);
+
+        // 3. Verify arrayObj is an array (CoreCLR: parent == System.Array; NativeAOT: array flag bit)
+        EmitJumpIfArray(X64Reg.Rax, X64Reg.Rcx, X64Reg.Rdx, lblTrapMismatch, branchIfArray: false);
+
+        // 4. Load elemMt = *(nint*)(arrMt + elemOff); verify non-null and not a value type
+        asm.MovLoad64(X64Reg.Rax, X64Reg.Rax, cov.ArrayElementTypeOffset);
+        asm.Test64(X64Reg.Rax, X64Reg.Rax);
+        asm.Jcc(X64Cond.E, lblTrapMismatch);
+
+        asm.MovImm64(X64Reg.Rcx, cov.ObjectToken);
+        asm.Cmp64(X64Reg.Rax, X64Reg.Rcx);
+        asm.Jcc(X64Cond.E, lblDoBarrier);
+
+        if (cov.ArrayFlagsMask != 0)
+            EmitJumpIfArray(X64Reg.Rax, X64Reg.Rcx, X64Reg.Rdx, lblElemNotVt, branchIfArray: true);
+
+        asm.MovLoad64(X64Reg.Rcx, X64Reg.Rax, cov.ParentTypeOffset);
+        asm.MovImm64(X64Reg.Rdx, cov.EnumToken);
+        asm.Cmp64(X64Reg.Rcx, X64Reg.Rdx);
+        asm.Jcc(X64Cond.E, lblTrapMismatch);
+        asm.MovImm64(X64Reg.Rdx, cov.ValueTypeToken);
+        asm.Cmp64(X64Reg.Rcx, X64Reg.Rdx);
+        asm.Jcc(X64Cond.NE, lblElemNotVt);
+        asm.MovImm64(X64Reg.Rdx, cov.EnumToken);
+        asm.Cmp64(X64Reg.Rax, X64Reg.Rdx);
+        asm.Jcc(X64Cond.NE, lblTrapMismatch);
+
+        asm.BindLabel(lblElemNotVt);
+        // 5. Load valMt = *(nint*)(valueObj + typeOff)
+        asm.MovLoad64(X64Reg.Rcx, X64Reg.R10, typeOff);
+
+        // Loop invariant at lblCheckAssign: Rax = curElemMt, Rcx = curValMt; R8/Rdx are free volatile scratch
+        asm.BindLabel(lblCheckAssign);
+        // 6. Fast path: exact element type match (curValMt == curElemMt)
+        asm.Cmp64(X64Reg.Rcx, X64Reg.Rax);
+        asm.Jcc(X64Cond.E, lblDoBarrier);
+
+        // 7. Walk superclass chain of curValMt (on NativeAOT, array MTs share ParentTypeOffset with ElementType; superclass is System.Array)
+        if (cov.ArrayFlagsMask != 0)
+            EmitJumpIfArray(X64Reg.Rcx, X64Reg.Rdx, X64Reg.R8, lblValIsArraySuper, branchIfArray: true);
+
+        asm.Mov64(X64Reg.Rdx, X64Reg.Rcx);
+        asm.BindLabel(lblParentLoop);
+        asm.MovLoad64(X64Reg.Rdx, X64Reg.Rdx, cov.ParentTypeOffset);
+        asm.Test64(X64Reg.Rdx, X64Reg.Rdx);
+        asm.Jcc(X64Cond.E, lblCheckInterfaces);
+        asm.Cmp64(X64Reg.Rdx, X64Reg.Rax);
+        asm.Jcc(X64Cond.E, lblDoBarrier);
+        asm.Jmp(lblParentLoop);
+
+        if (cov.ArrayFlagsMask != 0)
+        {
+            asm.BindLabel(lblValIsArraySuper);
+            asm.MovImm64(X64Reg.Rdx, cov.ArrayBaseToken);
+            asm.Cmp64(X64Reg.Rax, X64Reg.Rdx);
+            asm.Jcc(X64Cond.E, lblDoBarrier);
+        }
+
+        // 8. Scan interface map of curValMt
+        asm.BindLabel(lblCheckInterfaces);
+        asm.MovLoadU16(X64Reg.Rdx, X64Reg.Rcx, cov.NumInterfacesOffset);
+        asm.Test64(X64Reg.Rdx, X64Reg.Rdx);
+        asm.Jcc(X64Cond.E, lblCheckNestedArray);
+
+        if (cov.InterfaceMode == ClrObjectLayout.InterfaceMapLayoutMode.IndirectPointer)
+        {
+            asm.MovLoad64(X64Reg.R8, X64Reg.Rcx, cov.InterfaceMapPtrOffset);
+            asm.Test64(X64Reg.R8, X64Reg.R8);
+            asm.Jcc(X64Cond.E, lblCheckNestedArray);
+        }
+        else
+        {
+            asm.MovLoadU16(X64Reg.R8, X64Reg.Rcx, cov.NumVtableSlotsOffset);
+            asm.LeaSib(X64Reg.R8, X64Reg.Rcx, X64Reg.R8, scaleShift: 3, disp: cov.InterfaceMapHeaderBase);
+        }
+
+        asm.BindLabel(lblIfaceLoop);
+        asm.CmpMem64Reg(X64Reg.R8, 0, X64Reg.Rax);
+        asm.Jcc(X64Cond.E, lblDoBarrier);
+        asm.AddImm64(X64Reg.R8, 8);
+        asm.SubImm64(X64Reg.Rdx, 1);
+        asm.Jcc(X64Cond.NE, lblIfaceLoop);
+
+        // 9. Recursive single-dim reference-array covariance (e.g. Dog[] -> Animal[][], string[] -> object[][])
+        asm.BindLabel(lblCheckNestedArray);
+        EmitJumpIfArray(X64Reg.Rax, X64Reg.Rdx, X64Reg.R8, lblTrapMismatch, branchIfArray: false);
+        EmitJumpIfArray(X64Reg.Rcx, X64Reg.Rdx, X64Reg.R8, lblTrapMismatch, branchIfArray: false);
+
+        asm.MovLoad64(X64Reg.Rax, X64Reg.Rax, cov.ArrayElementTypeOffset);
+        asm.MovLoad64(X64Reg.Rcx, X64Reg.Rcx, cov.ArrayElementTypeOffset);
+        asm.Test64(X64Reg.Rax, X64Reg.Rax);
+        asm.Jcc(X64Cond.E, lblTrapMismatch);
+        asm.Test64(X64Reg.Rcx, X64Reg.Rcx);
+        asm.Jcc(X64Cond.E, lblTrapMismatch);
+
+        // Value-type arrays (e.g. int[]) are NOT covariant with object[]
+        if (cov.ArrayFlagsMask != 0)
+            EmitJumpIfArray(X64Reg.Rcx, X64Reg.Rdx, X64Reg.R8, lblNestedValOk, branchIfArray: true);
+
+        asm.MovLoad64(X64Reg.Rdx, X64Reg.Rcx, cov.ParentTypeOffset);
+        asm.MovImm64(X64Reg.R8, cov.EnumToken);
+        asm.Cmp64(X64Reg.Rdx, X64Reg.R8);
+        asm.Jcc(X64Cond.E, lblTrapMismatch);
+        asm.MovImm64(X64Reg.R8, cov.ValueTypeToken);
+        asm.Cmp64(X64Reg.Rdx, X64Reg.R8);
+        asm.Jcc(X64Cond.NE, lblNestedValOk);
+        asm.MovImm64(X64Reg.R8, cov.EnumToken);
+        asm.Cmp64(X64Reg.Rcx, X64Reg.R8);
+        asm.Jcc(X64Cond.NE, lblTrapMismatch);
+
+        asm.BindLabel(lblNestedValOk);
+        asm.MovImm64(X64Reg.R8, cov.ObjectToken);
+        asm.Cmp64(X64Reg.Rax, X64Reg.R8);
+        asm.Jcc(X64Cond.E, lblDoBarrier);
+        asm.Jmp(lblCheckAssign);
+
+        asm.BindLabel(lblStoreNull);
+        asm.MovStoreMem64Imm32(X64Reg.R9, 0, 0);
+        asm.Xor32(X64Reg.Rax, X64Reg.Rax);
+        asm.Ret();
+
+        asm.BindLabel(lblDoBarrier);
+        if (isWindows)
+        {
+            asm.Mov64(X64Reg.Rcx, X64Reg.R9);
+            asm.Mov64(X64Reg.Rdx, X64Reg.R10);
+        }
+        else
+        {
+            asm.Mov64(X64Reg.Rdi, X64Reg.R9);
+            asm.Mov64(X64Reg.Rsi, X64Reg.R10);
+        }
+        asm.MovImm64(X64Reg.Rax, wbPtr);
+        asm.JmpReg(X64Reg.Rax);
+
+        asm.BindLabel(lblTrapMismatch);
+        asm.MovStoreMemImm32(X64Reg.R11, NativeExecContext.OffsetTrapCode, (int)TrapKind.TypeMismatch);
         asm.Xor32(X64Reg.Rax, X64Reg.Rax);
         asm.Ret();
     }

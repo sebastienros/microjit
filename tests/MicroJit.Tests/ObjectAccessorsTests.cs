@@ -291,17 +291,22 @@ public sealed class ObjectAccessorsTests
         Assert.Throws<ArgumentException>(() =>
             JitExpression.Assign(JitExpression.Field(pRo, fId), 99));
 
-        // Reject writing to ObjectRef field (deferred to Phase 4 GC write barriers)
+        // Phase 4: writable ObjectRef field & ArraySet<string> are supported via GC write barriers;
+        // mismatched CLR types and untyped Object values assigned to typed reference fields are rejected.
         var pLine = JitExpression.Parameter<OrderLineClass>("line");
-        Assert.Throws<NotSupportedException>(() =>
-            JitExpression.Assign(JitExpression.Field(pLine, FLineName), JitExpression.Null()));
-        Assert.Throws<NotSupportedException>(() =>
-            JitExpression.Assign(JitExpression.Field(pLine, FLineNext), JitExpression.Null()));
+        var pBadCust = JitExpression.Parameter<CustomerNode>("badCust");
+        var pUntypedObj = JitExpression.Parameter(JitType.Object, "untyped");
+        Assert.NotNull(JitExpression.Assign(JitExpression.Field(pLine, FLineName), JitExpression.Null()));
+        Assert.NotNull(JitExpression.Assign(JitExpression.Field(pLine, FLineNext), JitExpression.Null()));
+        Assert.Throws<ArgumentException>(() =>
+            JitExpression.Assign(JitExpression.Field(pLine, FLineName), pBadCust));
+        Assert.Throws<ArgumentException>(() =>
+            JitExpression.Assign(JitExpression.Field(pLine, FLineName), pUntypedObj));
 
-        // Reject writing into reference-type array (deferred to Phase 4 GC write barriers)
         var pArr = JitExpression.Parameter<string[]>("arr");
-        Assert.Throws<NotSupportedException>(() =>
-            JitExpression.ArraySet<string>(pArr, 0, JitExpression.Null()));
+        Assert.NotNull(JitExpression.ArraySet<string>(pArr, 0, JitExpression.Null()));
+        Assert.Throws<ArgumentException>(() =>
+            JitExpression.ArraySet<string>(pArr, 0, pBadCust));
 
         // Reject mismatched CLR type on JitExpression.Field
         var pCust = JitExpression.Parameter<CustomerNode>("cust");
@@ -1091,14 +1096,15 @@ public sealed class ObjectAccessorsTests
             Assert.Throws<IrVerificationException>(() => mb.Build(verify: true));
         }
 
-        // 4. ObjSliceWindow with both writable=true and allowObjLoad=true
+        // 4. Primitive WindowStoreI64 / WindowLoadI64 on an allowObjLoad=true reference-array window is forbidden (anti-forgery)
         {
             var mb = new IrModuleBuilder();
-            var fn = mb.DefineFunction("writable_obj_slice", IrType.ObjPtr, IrType.ObjPtr);
+            var fn = mb.DefineFunction("forge_obj_slice_store", IrType.Void, IrType.ObjPtr);
             var nn = fn.CheckNotNull(fn.ArgObj(0));
             var layout = ClrObjectLayout.GetArrayLayout<string>();
             var win = fn.ObjSliceWindow(nn, fn.ConstI32(0), 1, layout.LengthOffset, layout.DataOffset, layout.ElementSize, writable: true, allowObjLoad: true);
-            fn.Return(fn.WindowLoadObj(win, 0));
+            fn.WindowStoreI64(win, 0, fn.ConstI64(0x12345678));
+            fn.Return();
             Assert.Throws<IrVerificationException>(() => mb.Build(verify: true));
         }
 

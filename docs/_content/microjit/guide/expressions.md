@@ -311,7 +311,9 @@ static readonly JitField<OrderLine, bool>     FTaxable  = JitField.Class((OrderL
 - **Null safety + GVN elimination**: Every dereference (`Field`, `StringLength`, `StringChar`, `ArrayLength`, `ArrayGet`, `ArraySet`, `ForEachArray`, or explicit `CheckNotNull`) is verified by `IrVerifier` to be dominated by a `CheckNotNull` instruction trapping cleanly with `TrapKind.NullReference`. At `O1+`, GVN collapses repeated null checks on the same object to a single check.
 - **Zero-copy `string` & `T[]` slices**: `StringLength(s)`, `StringChar(s, i)`, `UsingStringSlice(s, start, count, win => ...)` (enabling 4-char `WindowLoadInt64` bulk UTF-16 reads), `ArrayLength<T>(a)`, `ArrayGet<T>(a, i)`, `ArraySet<T>(a, i, val)`, `UsingArraySlice<T>`, `UsingArrayElement<TStruct>`, and `ForEachArray<T>` lower to hoisted `ObjSliceWindow` range checks.
 - **GC-sound cooperative execution**: Functions using direct managed object access automatically compile to cooperative no-GC `IrType.ObjPtr` mode (`[SuppressGCTransition]` with pinned root arguments and stack-rooted `ReturnObjectSlot` for returned objects), executing with **0 bytes allocated per call** via `Func<...>` delegates, `ExecutionHandle.Invoke*WithObject`, or `ExecutionSession.Invoke*WithObject` (including `InvokeWithCharsAndObject` for zero-copy template rendering directly into `Span<char>`).
-- **Current safety boundaries**: Because direct object access runs inside a cooperative no-GC region without GC safepoints or card-table write barriers, combining `JitField.Class`/string/array accessors with managed host helpers (`JitExpression.Invoke` / `AddHelper`) in the same function is disallowed, and writes to managed reference fields or reference-type array elements throw `NotSupportedException` (scheduled for Phase 4 GC write barriers).
+- **GC write-barrier reference stores**: Assigning writable managed reference fields (`JitExpression.Assign(JitExpression.Field(obj, refField), newValue)`) and reference-type array elements (`JitExpression.ArraySet<T>(arr, index, newValue)`) routes non-null writes through the runtime's native card-table write barrier (`JIT_CheckedWriteBarrier` on CoreCLR / `RhpCheckedAssignRef` on NativeAOT), uses a zero-barrier fast path for `null` stores, and enforces full runtime CLR array covariance checks on reference-array writes (trapping cleanly with `TrapKind.TypeMismatch` instead of corrupting the heap when writing an incompatible object into a covariant array).
+- **Embedded struct-inside-class zero-copy access**: Probe embedded unmanaged `TStruct` fields inside a class via `JitField.ClassStruct<TClass, TStruct>` / `JitField.ReadOnlyClassStruct<TClass, TStruct>` (or `JitField.Class<TClass, TStruct>` on .NET 8+), then read and mutate sub-fields directly at `classFieldOffset + structSubfieldOffset` with zero copying via `JitField.SubField`, chained `JitExpression.Field(JitExpression.Field(obj, structField), subField)` expressions, or `Assign`/`StoreStruct` transfers with physically-promoted `StructVariable<TStruct>` locals.
+- **Cooperative-mode boundary**: Because direct object access runs inside a cooperative no-GC region without GC safepoints, combining `JitField.Class`/string/array accessors with arbitrary managed host helpers (`JitExpression.Invoke` / `AddHelper`) in the same function is disallowed.
 
 ```csharp
 var linesParam = JitExpression.Parameter<OrderLine[]>("lines");
@@ -332,6 +334,48 @@ var scanExpr = JitExpression.Func<OrderLine[], double>(
 
 using var compiled = scanExpr.Compile();
 double sum = compiled.Delegate(orderLines); // Zero HandleTable, zero reflection, 0 B allocated!
+```
+
+### 3. GC-Safe Reference Mutations & Embedded Struct-in-Class Access
+
+```csharp
+struct Bounds { public double Width; public double Height; }
+sealed class Widget
+{
+    public string Label = "";
+    public Bounds Bounds;
+}
+
+static readonly JitField<Widget, string> FLabel  = JitField.Class((Widget w) => ref w.Label, "Label");
+static readonly JitField<Widget, Bounds> FBounds = JitField.ClassStruct((Widget w) => ref w.Bounds, "Bounds");
+static readonly JitField<Bounds, double> FWidth  = JitField.Struct((ref Bounds b) => ref b.Width, "Width");
+static readonly JitField<Bounds, double> FHeight = JitField.Struct((ref Bounds b) => ref b.Height, "Height");
+
+// 1. Write-barrier-safe reference field store + zero-copy embedded struct subfield mutation:
+var wParam = JitExpression.Parameter<Widget>("w");
+var labelParam = JitExpression.Parameter<string>("label");
+var scaleParam = JitExpression.Parameter<double>("scale");
+
+var updateWidget = JitExpression.Action<Widget, string, double>(
+    JitExpression.Block(
+        JitExpression.Assign(JitExpression.Field(wParam, FLabel), labelParam),
+        JitExpression.MultiplyAssign(JitExpression.Field(JitExpression.Field(wParam, FBounds), FWidth), scaleParam),
+        JitExpression.MultiplyAssign(JitExpression.Field(JitExpression.Field(wParam, FBounds), FHeight), scaleParam)),
+    wParam, labelParam, scaleParam);
+
+// 2. Covariance-safe & GC-write-barrier-safe reference-array swap (traps TrapKind.TypeMismatch on bad covariant writes):
+var arrParam = JitExpression.Parameter<Widget[]>("arr");
+var iParam = JitExpression.Parameter<int>("i");
+var jParam = JitExpression.Parameter<int>("j");
+var tmp = JitExpression.Variable<Widget>("tmp");
+
+var swapWidgets = JitExpression.Action<Widget[], int, int>(
+    JitExpression.Block(
+        [tmp],
+        JitExpression.Assign(tmp, JitExpression.ArrayGet<Widget>(arrParam, iParam)),
+        JitExpression.ArraySet<Widget>(arrParam, iParam, JitExpression.ArrayGet<Widget>(arrParam, jParam)),
+        JitExpression.ArraySet<Widget>(arrParam, jParam, tmp)),
+    arrParam, iParam, jParam);
 ```
 
 ## Guarded Devirtualization (GDV) & Inline Caches
