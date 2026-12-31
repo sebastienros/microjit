@@ -312,6 +312,9 @@ jobs:
         if [[ "$BENCH_SLICE" == "runtime" ]] && grep -q '"--skip-codesize"' "$BASE_DIR/benchmarks/MicroJit.Benchmarks/Program.cs"; then
           ARGS+=("--skip-codesize")
         fi
+        if [[ "$BENCH_MODE" == "pr" ]]; then
+          export DOTNET_TieredCompilation=0
+        fi
         dotnet run -c Release --no-build --project "$BASE_DIR/benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj" -- "${ARGS[@]}"
 
     - name: Run benchmarks on head branch (${{ steps.refs.outputs.head_ref || 'head' }})
@@ -331,6 +334,9 @@ jobs:
         fi
         if [[ "$BENCH_SLICE" == "runtime" ]]; then
           ARGS+=("--skip-codesize")
+        fi
+        if [[ "$BENCH_MODE" == "pr" ]]; then
+          export DOTNET_TieredCompilation=0
         fi
         dotnet run -c Release --no-build --project benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj -- "${ARGS[@]}"
 

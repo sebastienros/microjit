@@ -99,8 +99,10 @@ internal static class MicroJitBenchmarkConfig
         if (string.Equals(mode, "pr", StringComparison.OrdinalIgnoreCase))
         {
             // Tuned out-of-process job for PR regression checks:
-            // fresh process isolation per benchmark, 8 measured iterations (~100ms each) for Mann-Whitney U power,
-            // completing the curated PR suite in ~2-3 min per commit on GitHub-hosted runners.
+            // fresh process isolation per benchmark, 8 measured iterations (~100ms each) for Mann-Whitney U power.
+            // Disable RyuJIT TieredCompilation/Dynamic PGO in PR mode so large compiler methods (X64BaselineCompiler,
+            // IrOptimizer, Arm64BaselineCompiler) compile deterministically at Tier-1 during WorkloadJitting instead
+            // of racing background Tier-0->Tier-1 recompilation or PGO bimodality across the 3-iteration warmup.
             var prJob = Job.Default
                 .WithId("PR")
                 .WithLaunchCount(1)
@@ -108,7 +110,8 @@ internal static class MicroJitBenchmarkConfig
                 .WithIterationCount(8)
                 .WithMinIterationTime(TimeInterval.FromMilliseconds(100))
                 .WithArguments(buildArgs)
-                .WithEnvironmentVariable(BenchmarkPresets.ModeEnvVar, "pr");
+                .WithEnvironmentVariable(BenchmarkPresets.ModeEnvVar, "pr")
+                .WithEnvironmentVariable("DOTNET_TieredCompilation", "0");
             config = config.AddJob(prJob);
         }
         else if (string.Equals(mode, "smoke", StringComparison.OrdinalIgnoreCase))
