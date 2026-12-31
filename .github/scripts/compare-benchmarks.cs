@@ -699,6 +699,7 @@ static string FormatSuiteName(string suiteType) => suiteType switch
     "RuntimeBufferAndSimdBenchmarks" => "Runtime Buffer & SIMD",
     "InterpreterBenchmarks" => "Runtime Interpreter",
     "TieringAndStartupBenchmarks" => "Startup & Tiering",
+    "DotNetInteropBenchmarks" => ".NET Interop",
     _ => string.IsNullOrWhiteSpace(suiteType) ? "Other" : suiteType,
 };
 
