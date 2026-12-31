@@ -211,6 +211,7 @@ public class DotNetInteropBenchmarks
     private BenchOrderLineClass[] _classMutateWork = null!;
     private BenchOrderEnvelope[] _envelopes = null!;
     private IPricedLine[] _polyMonoLines = null!;
+    private IPricedLine[] _polyBimorphicLines = null!;
     private IPricedLine[] _polyMixLines = null!;
     private double[] _vecX = null!;
     private double[] _vecY = null!;
@@ -248,6 +249,8 @@ public class DotNetInteropBenchmarks
     private CompiledExpression<Func<IPricedLine[], double, double>> _polyDelegateCompiled = null!;
     private CompiledExpression<Func<IPricedLine[], double, double>> _polyMonoGdvCompiled = null!;
     private ExecutionHandle _polyMonoGdvHandle = null!;
+    private CompiledExpression<Func<IPricedLine[], double, double>> _polyBimorphicGdvCompiled = null!;
+    private ExecutionHandle _polyBimorphicGdvHandle = null!;
     private CompiledExpression<Func<IPricedLine[], double, double>> _polyMixGdvCompiled = null!;
     private ExecutionHandle _polyMixGdvHandle = null!;
 
@@ -489,6 +492,7 @@ public class DotNetInteropBenchmarks
         _classMutateWork = new BenchOrderLineClass[SpanLength];
         _envelopes = new BenchOrderEnvelope[SpanLength];
         _polyMonoLines = new IPricedLine[SpanLength];
+        _polyBimorphicLines = new IPricedLine[SpanLength];
         _polyMixLines = new IPricedLine[SpanLength];
         _vecX = new double[SingleOps];
         _vecY = new double[SingleOps];
@@ -546,6 +550,9 @@ public class DotNetInteropBenchmarks
                 Quantity = qty,
                 UnitPrice = price,
             };
+            _polyBimorphicLines[i] = (i & 1) == 0
+                ? new VipLine { VipLevel = 1 + (i % 3), LoyaltyBonus = 2.5 + (i % 4) * 0.75, Discount = discount, Quantity = qty, UnitPrice = price }
+                : new EnterpriseLine { ContractId = 1000L + i, Seats = 5 + qty, SeatPrice = price, SlaMultiplier = 1.15 };
             _polyMixLines[i] = (i % 6) switch
             {
                 0 => new StandardLine { UnitPrice = price, Quantity = qty },
@@ -773,6 +780,24 @@ public class DotNetInteropBenchmarks
                 throw new InvalidOperationException($"Expected Tier-1 O2 Monomorphic VipLine IC, got opt={_polyMonoGdvCompiled.Function.CurrentOptimizationLevel}, state={monoProf.State}.");
             }
 
+            _polyBimorphicGdvCompiled = s_polyScanLambda.Compile(tieredOpts);
+            _polyBimorphicGdvHandle = _polyBimorphicGdvCompiled.CreateHandle();
+            for (int w = 0; w < 8; w++)
+                _ = _polyBimorphicGdvHandle.InvokeF64WithObject(_polyBimorphicLines, BitConverter.DoubleToInt64Bits(TaxRate));
+
+            var biProf = _polyBimorphicGdvCompiled.GetTypeProfile(0);
+            nint tokVip = ClrObjectLayout.GetExactTypeToken<VipLine>().RawToken;
+            nint tokEnt = ClrObjectLayout.GetExactTypeToken<EnterpriseLine>().RawToken;
+            bool hasBothBimorphicTokens =
+                (biProf.PrimaryToken == tokVip && biProf.SecondaryToken == tokEnt)
+                || (biProf.PrimaryToken == tokEnt && biProf.SecondaryToken == tokVip);
+            if (_polyBimorphicGdvCompiled.Function.CurrentOptimizationLevel != OptimizationLevel.O2
+                || biProf.State != TypeProfileState.Bimorphic
+                || !hasBothBimorphicTokens)
+            {
+                throw new InvalidOperationException($"Expected Tier-1 O2 Bimorphic VipLine/EnterpriseLine IC, got opt={_polyBimorphicGdvCompiled.Function.CurrentOptimizationLevel}, state={biProf.State}.");
+            }
+
             _polyMixGdvCompiled = s_polyScanLambda.Compile(tieredOpts);
             _polyMixGdvHandle = _polyMixGdvCompiled.CreateHandle();
             for (int w = 0; w < 8; w++)
@@ -817,6 +842,9 @@ public class DotNetInteropBenchmarks
         double expectedPolyMono = PolymorphicScan_1024_CSharp_MonoHit();
         BenchmarkWorkloads.VerifyParityF64Close("PolymorphicScan_DelegateCallback", PolymorphicScan_1024_MicroJit_DelegateCallback(), expectedPolyMono, 1e-9);
         BenchmarkWorkloads.VerifyParityF64Close("PolymorphicScan_GdvMonoIc", PolymorphicScan_1024_MicroJit_GdvMonoIc(), expectedPolyMono, 1e-9);
+
+        double expectedPolyBi = PolymorphicScan_1024_CSharp_BimorphicHit();
+        BenchmarkWorkloads.VerifyParityF64Close("PolymorphicScan_GdvBimorphicIc", PolymorphicScan_1024_MicroJit_GdvBimorphicIc(), expectedPolyBi, 1e-9);
 
         double expectedPolyMix = PolymorphicScan_1024_CSharp_PolyMix();
         BenchmarkWorkloads.VerifyParityF64Close("PolymorphicScan_GdvPolyMix", PolymorphicScan_1024_MicroJit_GdvPolyMix(), expectedPolyMix, 1e-9);
@@ -866,6 +894,8 @@ public class DotNetInteropBenchmarks
         _polyDelegateCompiled.Dispose();
         _polyMonoGdvHandle.Dispose();
         _polyMonoGdvCompiled.Dispose();
+        _polyBimorphicGdvHandle.Dispose();
+        _polyBimorphicGdvCompiled.Dispose();
         _polyMixGdvHandle.Dispose();
         _polyMixGdvCompiled.Dispose();
         _promotedVec2Handle.Dispose();
@@ -1237,6 +1267,21 @@ public class DotNetInteropBenchmarks
         => _polyMonoGdvHandle.InvokeF64WithObject(_polyMonoLines, BitConverter.DoubleToInt64Bits(TaxRate));
 
     [Benchmark]
+    public double PolymorphicScan_1024_CSharp_BimorphicHit()
+    {
+        var lines = _polyBimorphicLines;
+        double total = 0.0;
+        for (int i = 0; i < lines.Length; i++)
+            total += lines[i].ComputeNet(TaxRate);
+        return total;
+    }
+
+    [Benchmark]
+    [BenchmarkCategory("pr")]
+    public double PolymorphicScan_1024_MicroJit_GdvBimorphicIc()
+        => _polyBimorphicGdvHandle.InvokeF64WithObject(_polyBimorphicLines, BitConverter.DoubleToInt64Bits(TaxRate));
+
+    [Benchmark]
     public double PolymorphicScan_1024_CSharp_PolyMix()
     {
         var lines = _polyMixLines;
@@ -1252,7 +1297,7 @@ public class DotNetInteropBenchmarks
         => _polyMixGdvHandle.InvokeF64WithObject(_polyMixLines, BitConverter.DoubleToInt64Bits(TaxRate));
 
     // -------------------------------------------------------------------------
-    // 9. Expression-tree struct lowering + physical promotion + O2 compile latency/alloc
+    // 9. Expression-tree lowering + O2 compile latency/alloc (struct & polymorphic GDV)
     // -------------------------------------------------------------------------
 
     [Benchmark]
@@ -1260,6 +1305,14 @@ public class DotNetInteropBenchmarks
     public int Compile_StructOrderScan_O2()
     {
         using var compiled = s_spanScanLambda.Compile(_o2CompileOptions);
+        return compiled.MachineCodeBytes;
+    }
+
+    [Benchmark]
+    [BenchmarkCategory("pr")]
+    public int Compile_PolymorphicOrderScan_O2()
+    {
+        using var compiled = s_polyScanLambda.Compile(_o2CompileOptions);
         return compiled.MachineCodeBytes;
     }
 }

@@ -204,10 +204,13 @@ internal sealed class CodeBytesColumn : IColumn
             else if (method.Contains("_Oz", StringComparison.Ordinal)) level = OptimizationLevel.Oz;
             else if (method.Contains("UsingStruct", StringComparison.OrdinalIgnoreCase)
                 || method.Contains("ForEachStruct", StringComparison.OrdinalIgnoreCase)
+                || method.Contains("ForEachArray", StringComparison.OrdinalIgnoreCase)
                 || method.Contains("StoreStruct", StringComparison.OrdinalIgnoreCase)
                 || method.Contains("StructVariable", StringComparison.OrdinalIgnoreCase)
                 || method.Contains("PromotedVec2", StringComparison.OrdinalIgnoreCase)
-                || method.Contains("StructOrderScan", StringComparison.OrdinalIgnoreCase))
+                || method.Contains("StructOrderScan", StringComparison.OrdinalIgnoreCase)
+                || method.Contains("PolymorphicScan", StringComparison.OrdinalIgnoreCase)
+                || method.Contains("PolymorphicOrderScan", StringComparison.OrdinalIgnoreCase))
             {
                 level = OptimizationLevel.O2;
             }
@@ -266,6 +269,9 @@ internal sealed class CodeBytesColumn : IColumn
             return BenchmarkWorkloads.TwentyFunctions;
         if (method.Contains("ForEachArray", StringComparison.OrdinalIgnoreCase) && method.Contains("ArrayScan", StringComparison.OrdinalIgnoreCase))
             return BenchmarkWorkloads.ClassOrderScan;
+        if (method.Contains("PolymorphicOrderScan", StringComparison.OrdinalIgnoreCase)
+            || (method.Contains("PolymorphicScan", StringComparison.OrdinalIgnoreCase) && (method.Contains("Gdv", StringComparison.OrdinalIgnoreCase) || method.Contains("MonoIc", StringComparison.OrdinalIgnoreCase))))
+            return BenchmarkWorkloads.PolymorphicOrderScan;
         return null;
     }
 }

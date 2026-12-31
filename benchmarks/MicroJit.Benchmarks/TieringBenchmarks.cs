@@ -18,11 +18,13 @@ public class TieringAndStartupBenchmarks
     private CompilationOptions _tieredDefaultOpts;
     private CompilationOptions _tieredInterpOpts;
     private CompilationOptions _tieredSyncPromoOpts;
+    private CompilationOptions _tieredPolyIcOpts;
 
     private double[] _batchX = null!;
     private double[] _batchY = null!;
     private double[] _batchZ = null!;
     private double[] _batchOut = null!;
+    private DotNetInteropBenchmarks.IPricedLine[] _polyMonoSample = null!;
 #endif
 
     [GlobalSetup]
@@ -60,8 +62,34 @@ public class TieringAndStartupBenchmarks
             Tiering = TieringOptions.Default with { HotThreshold = 16, BackgroundCompilation = false },
         };
 
+        _tieredPolyIcOpts = new CompilationOptions
+        {
+            Backend = JitBackendKind.NativeJit,
+            Tiering = new TieringOptions
+            {
+                Enabled = true,
+                InitialTier = ExecutionTier.O0,
+                LoopInitialTier = ExecutionTier.O0,
+                TargetOptimization = OptimizationOptions.O2,
+                HotThreshold = 4,
+                BackgroundCompilation = false,
+            },
+        };
+
         (_batchX, _batchY, _batchZ) = BenchmarkWorkloads.BatchInputs4096;
         _batchOut = new double[_batchX.Length];
+        _polyMonoSample = new DotNetInteropBenchmarks.IPricedLine[16];
+        for (int i = 0; i < _polyMonoSample.Length; i++)
+        {
+            _polyMonoSample[i] = new DotNetInteropBenchmarks.VipLine
+            {
+                VipLevel = 1 + (i % 3),
+                LoyaltyBonus = 2.5,
+                Discount = 0.08f,
+                Quantity = 1 + (i % 5),
+                UnitPrice = 15.0 + i * 1.5,
+            };
+        }
 #endif
     }
 
@@ -134,6 +162,19 @@ public class TieringAndStartupBenchmarks
         long acc = 0;
         for (int i = 0; i < 64; i++)
             acc ^= sess.InvokeI64(200, 13, 7);
+        return acc;
+    }
+
+    [Benchmark]
+    [BenchmarkCategory("pr")]
+    public double TierUp_PolymorphicScan_MonoIc_Sync()
+    {
+        using var mod = JitCompiler.Compile(BenchmarkWorkloads.PolymorphicOrderScan, _tieredPolyIcOpts);
+        using var handle = mod.GetFunction("polymorphic_order_scan").CreateHandle();
+        long taxBits = BitConverter.DoubleToInt64Bits(0.0825);
+        double acc = 0.0;
+        for (int i = 0; i < 8; i++)
+            acc += handle.InvokeF64WithObject(_polyMonoSample, taxBits);
         return acc;
     }
 #endif
