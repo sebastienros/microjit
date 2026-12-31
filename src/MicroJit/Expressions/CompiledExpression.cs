@@ -86,6 +86,26 @@ public class CompiledExpression : IDisposable
     public OptimizationLevel CurrentOptimizationLevel => _function.CurrentOptimizationLevel;
 
     /// <summary>
+    /// Gets the number of inline-cache miss-triggered deoptimization re-specializations performed on this expression.
+    /// </summary>
+    public int DeoptCount => _function.DeoptCount;
+
+    /// <summary>
+    /// Gets the number of polymorphic type-profiling / inline-cache sites registered in this expression's module.
+    /// </summary>
+    public int TypeProfileSiteCount => _module.TypeProfileSiteCount;
+
+    /// <summary>
+    /// Returns a point-in-time diagnostic snapshot of the polymorphic type-profiling site at <paramref name="siteId"/>.
+    /// </summary>
+    public TypeProfileSnapshot GetTypeProfile(int siteId) => _module.GetTypeProfile(siteId);
+
+    /// <summary>
+    /// Returns point-in-time diagnostic snapshots for all polymorphic type-profiling sites in this expression's module.
+    /// </summary>
+    public TypeProfileSnapshot[] GetTypeProfiles() => _module.GetTypeProfiles();
+
+    /// <summary>
     /// Asynchronously waits for all currently queued or in-progress background tiered-compilation promotions
     /// on the underlying module to complete.
     /// </summary>

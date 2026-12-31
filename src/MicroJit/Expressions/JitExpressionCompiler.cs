@@ -262,6 +262,26 @@ internal static class JitExpressionCompiler
                     Scan(fea.Target);
                     Scan(fea.Body);
                     break;
+                case JitIsExactTypeExpression iet:
+                    directObj = true;
+                    Scan(iet.Target);
+                    break;
+                case JitCheckExactTypeExpression cet:
+                    directObj = true;
+                    Scan(cet.Target);
+                    break;
+                case JitGuardTypeExpression gt:
+                    directObj = true;
+                    Scan(gt.Target);
+                    Scan(gt.FastPath);
+                    Scan(gt.Fallback);
+                    break;
+                case JitTypeDispatchExpression td:
+                    directObj = true;
+                    Scan(td.Target);
+                    foreach (var c in td.Cases) Scan(c.Body);
+                    Scan(td.Fallback);
+                    break;
             }
         }
     }
@@ -290,7 +310,7 @@ internal static class JitExpressionCompiler
 
         private readonly record struct LocalSlot(JitType Type, LocalI32 I32, LocalI64 I64, LocalF32 F32, LocalF64 F64, LocalObj Obj);
 
-        private readonly record struct VarBinding(bool IsParam, int ParamIndex, LocalSlot Local);
+        private readonly record struct VarBinding(bool IsParam, int ParamIndex, LocalSlot Local, IrValue SsaValue = default, bool IsSsaValue = false);
 
         private readonly record struct StructFieldKey(int ByteOffset, JitFieldStorageKind StorageKind);
 
@@ -616,6 +636,27 @@ internal static class JitExpressionCompiler
                     PreScan(fea.Body);
                     break;
 
+                case JitIsExactTypeExpression iet:
+                    PreScan(iet.Target);
+                    break;
+
+                case JitCheckExactTypeExpression cet:
+                    PreScan(cet.Target);
+                    break;
+
+                case JitGuardTypeExpression gt:
+                    PreScan(gt.Target);
+                    PreScan(gt.FastPath);
+                    PreScan(gt.Fallback);
+                    break;
+
+                case JitTypeDispatchExpression td:
+                    PreScan(td.Target);
+                    for (int i = 0; i < td.Cases.Length; i++)
+                        PreScan(td.Cases[i].Body);
+                    PreScan(td.Fallback);
+                    break;
+
                 case JitLambdaExpression:
                     throw new NotSupportedException("Nested lambdas are not supported inside MicroJit expressions. Declare separate functions via JitProgramBuilder instead.");
             }
@@ -754,6 +795,7 @@ internal static class JitExpressionCompiler
                     if (!needValue) return IrValue.None;
                     if (!TryGetVar(p, out var binding))
                         throw new InvalidOperationException($"Variable or parameter '{p}' is not in scope in lambda '{_lambda.Name}'.");
+                    if (binding.IsSsaValue) return binding.SsaValue;
                     return binding.IsParam ? EmitArg(binding.ParamIndex, p.Type) : LoadLocal(binding.Local);
 
                 case JitUnaryExpression u:
@@ -877,6 +919,18 @@ internal static class JitExpressionCompiler
 
                 case JitForEachArrayExpression fea:
                     return EmitForEachArray(fea, needValue);
+
+                case JitIsExactTypeExpression iet:
+                    return EmitIsExactType(iet, needValue);
+
+                case JitCheckExactTypeExpression cet:
+                    return EmitCheckExactType(cet, needValue);
+
+                case JitGuardTypeExpression gt:
+                    return EmitGuardType(gt, needValue);
+
+                case JitTypeDispatchExpression td:
+                    return EmitTypeDispatch(td, needValue);
 
                 default:
                     throw new NotSupportedException($"Unsupported expression node '{expr.GetType().Name}'.");
@@ -1240,14 +1294,25 @@ internal static class JitExpressionCompiler
             bool producesValue = needValue && cond.Type != JitType.Void;
             var resultLocal = producesValue ? DeclareLocal(cond.Type) : default;
 
-            var testVal = Emit(cond.Test, needValue: true);
-            if (_terminated) return IrValue.None;
-
             bool hasElse = !(cond.IfFalse is JitDefaultExpression d && d.Type == JitType.Void && !producesValue);
             var lblElse = _fn.DefineLabel();
             var lblEnd = hasElse ? _fn.DefineLabel() : lblElse;
 
-            _fn.BranchIfFalse(AsI32(testVal), lblElse);
+            if (cond.Test is JitIsExactTypeExpression iet)
+            {
+                var rawTarget = Emit(iet.Target, needValue: true);
+                if (_terminated) return IrValue.None;
+                var rawObj = AsObj(rawTarget);
+                _fn.BranchIfTrue(_fn.Eq(rawObj, _fn.ConstNullObj()), lblElse);
+                var nonNull = _fn.CheckNotNull(rawObj);
+                _fn.GuardTypeToken(nonNull, iet.TypeToken.TokenValue, lblElse);
+            }
+            else
+            {
+                var testVal = Emit(cond.Test, needValue: true);
+                if (_terminated) return IrValue.None;
+                _fn.BranchIfFalse(AsI32(testVal), lblElse);
+            }
 
             var trueVal = Emit(cond.IfTrue, needValue: producesValue);
             bool trueTerminated = _terminated;
@@ -2633,6 +2698,166 @@ internal static class JitExpressionCompiler
             _ => val,
         };
 
+        private IrValue EmitIsExactType(JitIsExactTypeExpression iet, bool needValue)
+        {
+            var rawVal = Emit(iet.Target, needValue: true);
+            if (_terminated) return IrValue.None;
+            if (!needValue) return IrValue.None;
+
+            var rawObj = AsObj(rawVal);
+            var resLoc = _fn.DeclareLocalI32();
+            var lblNull = _fn.DefineLabel();
+            var lblDone = _fn.DefineLabel();
+            _fn.BranchIfTrue(_fn.Eq(rawObj, _fn.ConstNullObj()), lblNull);
+            var nonNull = _fn.CheckNotNull(rawObj);
+            var mt = _fn.ObjLoadTypeToken(nonNull);
+            _fn.StoreLocal(resLoc, _fn.Eq(mt, _fn.ConstI64(iet.TypeToken.TokenValue)));
+            _fn.Jump(lblDone);
+            _fn.MarkLabel(lblNull);
+            _fn.StoreLocal(resLoc, _fn.ConstI32(0));
+            _fn.MarkLabel(lblDone);
+            _terminated = false;
+            return _fn.LoadLocal(resLoc).AsValue();
+        }
+
+        private IrValue EmitCheckExactType(JitCheckExactTypeExpression cet, bool needValue)
+        {
+            var rawVal = Emit(cet.Target, needValue: true);
+            if (_terminated) return IrValue.None;
+            var nonNull = _fn.CheckNotNull(AsObj(rawVal));
+            var checkedObj = _fn.CheckExactType(nonNull, cet.TypeToken);
+            return needValue ? checkedObj.AsValue() : IrValue.None;
+        }
+
+        private IrValue EmitGuardType(JitGuardTypeExpression gt, bool needValue)
+        {
+            var rawVal = Emit(gt.Target, needValue: true);
+            if (_terminated) return IrValue.None;
+
+            bool produceValue = needValue && gt.Type != JitType.Void;
+            LocalSlot resultSlot = produceValue ? DeclareLocal(gt.Type) : default;
+
+            var rawObj = AsObj(rawVal);
+            var lblFallback = _fn.DefineLabel();
+            var lblDone = _fn.DefineLabel();
+
+            _fn.BranchIfTrue(_fn.Eq(rawObj, _fn.ConstNullObj()), lblFallback);
+            var nonNull = _fn.CheckNotNull(rawObj);
+            _fn.GuardTypeToken(nonNull, gt.TypeToken, lblFallback);
+
+            _vars ??= new(ReferenceEqualityComparer.Instance);
+            bool hadPrev = _vars.TryGetValue(gt.TypedVariable, out var prevBinding);
+            _vars[gt.TypedVariable] = new VarBinding(IsParam: false, ParamIndex: -1, Local: default, SsaValue: nonNull.AsValue(), IsSsaValue: true);
+            bool fastTerminated;
+            try
+            {
+                var fastVal = Emit(gt.FastPath, produceValue);
+                fastTerminated = _terminated;
+                if (!fastTerminated)
+                {
+                    if (produceValue) StoreLocal(resultSlot, fastVal);
+                    _fn.Jump(lblDone);
+                }
+            }
+            finally
+            {
+                if (hadPrev) _vars[gt.TypedVariable] = prevBinding;
+                else _vars.Remove(gt.TypedVariable);
+            }
+
+            _fn.MarkLabel(lblFallback);
+            _terminated = false;
+            var fallbackVal = Emit(gt.Fallback, produceValue);
+            bool fallbackTerminated = _terminated;
+            if (!fallbackTerminated && produceValue)
+                StoreLocal(resultSlot, fallbackVal);
+
+            if (fastTerminated && fallbackTerminated)
+            {
+                _terminated = true;
+                return IrValue.None;
+            }
+
+            _fn.MarkLabel(lblDone);
+            _terminated = false;
+            return produceValue ? LoadLocal(resultSlot) : IrValue.None;
+        }
+
+        private IrValue EmitTypeDispatch(JitTypeDispatchExpression td, bool needValue)
+        {
+            var rawVal = Emit(td.Target, needValue: true);
+            if (_terminated) return IrValue.None;
+
+            bool produceValue = needValue && td.Type != JitType.Void;
+            LocalSlot resultSlot = produceValue ? DeclareLocal(td.Type) : default;
+
+            var rawObj = AsObj(rawVal);
+            var lblFallback = _fn.DefineLabel();
+            var lblDone = _fn.DefineLabel();
+
+            _fn.BranchIfTrue(_fn.Eq(rawObj, _fn.ConstNullObj()), lblFallback);
+            var nonNull = _fn.CheckNotNull(rawObj);
+
+            if (td.EnableInlineCache)
+            {
+                int siteId = _fn.AllocateTypeProfileSite();
+                _fn.ProfileTypeToken(nonNull, siteId);
+            }
+
+            _vars ??= new(ReferenceEqualityComparer.Instance);
+            bool anyFallthrough = false;
+            var cases = td.Cases;
+            for (int k = 0; k < cases.Length; k++)
+            {
+                var c = cases[k];
+                var lblNext = k == cases.Length - 1 ? lblFallback : _fn.DefineLabel();
+                _fn.GuardTypeToken(nonNull, c.TypeToken, lblNext);
+
+                bool hadPrev = _vars.TryGetValue(c.Variable, out var prevBinding);
+                _vars[c.Variable] = new VarBinding(IsParam: false, ParamIndex: -1, Local: default, SsaValue: nonNull.AsValue(), IsSsaValue: true);
+                try
+                {
+                    var bodyVal = Emit(c.Body, produceValue);
+                    if (!_terminated)
+                    {
+                        if (produceValue) StoreLocal(resultSlot, bodyVal);
+                        _fn.Jump(lblDone);
+                        anyFallthrough = true;
+                    }
+                }
+                finally
+                {
+                    if (hadPrev) _vars[c.Variable] = prevBinding;
+                    else _vars.Remove(c.Variable);
+                }
+
+                if (k < cases.Length - 1)
+                {
+                    _fn.MarkLabel(lblNext);
+                    _terminated = false;
+                }
+            }
+
+            _fn.MarkLabel(lblFallback);
+            _terminated = false;
+            var fallbackVal = Emit(td.Fallback, produceValue);
+            if (!_terminated)
+            {
+                if (produceValue) StoreLocal(resultSlot, fallbackVal);
+                anyFallthrough = true;
+            }
+
+            if (!anyFallthrough)
+            {
+                _terminated = true;
+                return IrValue.None;
+            }
+
+            _fn.MarkLabel(lblDone);
+            _terminated = false;
+            return produceValue ? LoadLocal(resultSlot) : IrValue.None;
+        }
+
         private IrValue EmitScalarDefault(JitType type) => type switch
         {
             JitType.Bool or JitType.Int32 => _fn.ConstI32(0).AsValue(),
@@ -2645,7 +2870,7 @@ internal static class JitExpressionCompiler
 
         private LocalSlot GetMutableLocal(JitParameterExpression p)
         {
-            if (_vars is null || !_vars.TryGetValue(p, out var binding) || binding.IsParam)
+            if (_vars is null || !_vars.TryGetValue(p, out var binding) || binding.IsParam || binding.IsSsaValue)
                 throw new InvalidOperationException($"Variable or parameter '{p}' is not a mutable local in scope in lambda '{_lambda.Name}'.");
             return binding.Local;
         }

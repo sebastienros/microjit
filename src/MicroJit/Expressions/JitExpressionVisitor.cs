@@ -243,4 +243,44 @@ public abstract class JitExpressionVisitor
     /// <summary>Visits a <see cref="JitForEachArrayExpression"/>.</summary>
     protected internal virtual JitExpression VisitForEachArray(JitForEachArrayExpression node)
         => node.Update(Visit(node.Target)!, Visit(node.Body)!);
+
+    /// <summary>Visits a <see cref="JitIsExactTypeExpression"/>.</summary>
+    protected internal virtual JitExpression VisitIsExactType(JitIsExactTypeExpression node)
+        => node.Update(Visit(node.Target)!);
+
+    /// <summary>Visits a <see cref="JitCheckExactTypeExpression"/>.</summary>
+    protected internal virtual JitExpression VisitCheckExactType(JitCheckExactTypeExpression node)
+        => node.Update(Visit(node.Target)!);
+
+    /// <summary>Visits a <see cref="JitGuardTypeExpression"/>.</summary>
+    protected internal virtual JitExpression VisitGuardType(JitGuardTypeExpression node)
+        => node.Update(Visit(node.Target)!, Visit(node.FastPath)!, Visit(node.Fallback)!);
+
+    /// <summary>Visits a <see cref="JitTypeCase"/> clause inside a <see cref="JitTypeDispatchExpression"/>.</summary>
+    protected virtual JitTypeCase VisitTypeCase(JitTypeCase typeCase)
+        => typeCase.Update(Visit(typeCase.Body)!);
+
+    /// <summary>Visits a <see cref="JitTypeDispatchExpression"/>.</summary>
+    protected internal virtual JitExpression VisitTypeDispatch(JitTypeDispatchExpression node)
+    {
+        var target = Visit(node.Target)!;
+        var fallback = Visit(node.Fallback)!;
+        ImmutableArray<JitTypeCase>.Builder? builder = null;
+        for (int i = 0; i < node.Cases.Length; i++)
+        {
+            var cur = node.Cases[i];
+            var visited = VisitTypeCase(cur);
+            if (builder is not null)
+            {
+                builder.Add(visited);
+            }
+            else if (!ReferenceEquals(visited, cur))
+            {
+                builder = ImmutableArray.CreateBuilder<JitTypeCase>(node.Cases.Length);
+                for (int j = 0; j < i; j++) builder.Add(node.Cases[j]);
+                builder.Add(visited);
+            }
+        }
+        return node.Update(target, builder?.MoveToImmutable() ?? node.Cases, fallback);
+    }
 }

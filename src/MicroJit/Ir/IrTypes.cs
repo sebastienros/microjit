@@ -86,6 +86,9 @@ public enum TrapKind : int
 
     /// <summary>Attempted to dereference a <see langword="null"/> managed object reference (<see cref="IrOp.CheckNotNull"/>).</summary>
     NullReference = 13,
+
+    /// <summary>Exact runtime type check (<see cref="IrOp.CheckExactType"/>) failed because the object's concrete type token did not match the expected type.</summary>
+    TypeMismatch = 14,
 }
 
 /// <summary>

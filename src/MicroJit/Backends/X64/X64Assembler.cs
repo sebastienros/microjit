@@ -685,6 +685,23 @@ internal sealed class X64Assembler : IDisposable
         Emit8((byte)(sbyte)imm);
     }
 
+    public void AddMem64Imm(X64Reg baseReg, int disp, int imm)
+    {
+        EmitRex(true, 0, 0, (int)baseReg);
+        if (imm >= -128 && imm <= 127)
+        {
+            Emit8(0x83);
+            EmitModRmMem(0, baseReg, disp);
+            Emit8((byte)(sbyte)imm);
+        }
+        else
+        {
+            Emit8(0x81);
+            EmitModRmMem(0, baseReg, disp);
+            Emit32(imm);
+        }
+    }
+
     public void CmpMem32Imm(X64Reg baseReg, int disp, int imm)
     {
         EmitRex(false, 0, 0, (int)baseReg);
@@ -700,6 +717,38 @@ internal sealed class X64Assembler : IDisposable
             EmitModRmMem(7, baseReg, disp);
             Emit32(imm);
         }
+    }
+
+    public void CmpMem64Imm(X64Reg baseReg, int disp, int imm)
+    {
+        EmitRex(true, 0, 0, (int)baseReg);
+        if (imm >= -128 && imm <= 127)
+        {
+            Emit8(0x83);
+            EmitModRmMem(7, baseReg, disp);
+            Emit8((byte)(sbyte)imm);
+        }
+        else
+        {
+            Emit8(0x81);
+            EmitModRmMem(7, baseReg, disp);
+            Emit32(imm);
+        }
+    }
+
+    public void CmpMem64Reg(X64Reg baseReg, int disp, X64Reg reg)
+    {
+        EmitRex(true, (int)reg, 0, (int)baseReg);
+        Emit8(0x39);
+        EmitModRmMem((int)reg, baseReg, disp);
+    }
+
+    public void MovStoreMem64Imm32(X64Reg baseReg, int disp, int imm)
+    {
+        EmitRex(true, 0, 0, (int)baseReg);
+        Emit8(0xC7);
+        EmitModRmMem(0, baseReg, disp);
+        Emit32(imm);
     }
 
     // --- Division & Shifts ---

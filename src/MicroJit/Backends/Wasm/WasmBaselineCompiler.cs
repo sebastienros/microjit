@@ -416,6 +416,7 @@ internal static class WasmBaselineCompiler
             case IrOp.EqF64: case IrOp.NeF64: case IrOp.LtF64: case IrOp.LeF64: case IrOp.GtF64: case IrOp.GeF64:
             case IrOp.EqObj: case IrOp.NeObj:
             case IrOp.CheckNotNull:
+            case IrOp.ObjLoadTypeToken: case IrOp.CheckExactType:
             case IrOp.ObjLoadU8: case IrOp.ObjLoadU16: case IrOp.ObjLoadI32: case IrOp.ObjLoadI64:
             case IrOp.ObjLoadF32: case IrOp.ObjLoadF64: case IrOp.ObjLoadObj:
             case IrOp.ObjStoreU8: case IrOp.ObjStoreU16: case IrOp.ObjStoreI32: case IrOp.ObjStoreI64:
@@ -431,7 +432,7 @@ internal static class WasmBaselineCompiler
             case IrOp.WindowStoreU8: case IrOp.WindowStoreU16: case IrOp.WindowStoreI32: case IrOp.WindowStoreI64:
             case IrOp.WindowStoreF32: case IrOp.WindowStoreF64:
             case IrOp.DataLoadU8: case IrOp.DataLoadU16: case IrOp.DataLoadI64: case IrOp.DataLoadF32:
-            case IrOp.BranchIfTrue: case IrOp.BranchIfFalse:
+            case IrOp.BranchIfTrue: case IrOp.BranchIfFalse: case IrOp.GuardTypeToken:
                 return next.Src0 == v;
             default:
                 return false;
@@ -511,7 +512,7 @@ internal static class WasmBaselineCompiler
                         if (curBlock > loopLastBack[target]) loopLastBack[target] = curBlock;
                     }
                 }
-                else if (ins.Op is IrOp.BranchIfTrue or IrOp.BranchIfFalse)
+                else if (ins.Op is IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.GuardTypeToken)
                 {
                     int target = labelToBlock[ins.Src1];
                     if (target <= curBlock)
@@ -582,7 +583,7 @@ internal static class WasmBaselineCompiler
                             int t = labelToBlock[ins.Src0];
                             if (t > curBlock && innerFlags[t] && ownerHeader[curBlock] != ownerHeader[t]) ok = false;
                         }
-                        else if (ins.Op is IrOp.BranchIfTrue or IrOp.BranchIfFalse)
+                        else if (ins.Op is IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.GuardTypeToken)
                         {
                             int t = labelToBlock[ins.Src1];
                             if (t > curBlock && innerFlags[t] && ownerHeader[curBlock] != ownerHeader[t]) ok = false;
@@ -671,12 +672,14 @@ internal static class WasmBaselineCompiler
                     case IrOp.Arg: case IrOp.LoadLocal: case IrOp.Label: case IrOp.Jump:
                     case IrOp.ConstI32: case IrOp.ConstI64: case IrOp.ConstF32: case IrOp.ConstF64: case IrOp.ConstNullObj:
                     case IrOp.BufLen: case IrOp.DataLen: case IrOp.CheckFuel: case IrOp.Trap: case IrOp.Nop:
+                    case IrOp.ProfileTypeToken:
                         break;
-                    case IrOp.BranchIfTrue: case IrOp.BranchIfFalse: case IrOp.Switch: case IrOp.Return:
+                    case IrOp.BranchIfTrue: case IrOp.BranchIfFalse: case IrOp.GuardTypeToken: case IrOp.Switch: case IrOp.Return:
                     case IrOp.CheckBufWindow:
                     case IrOp.WindowLoadU8: case IrOp.WindowLoadU16: case IrOp.WindowLoadI32: case IrOp.WindowLoadI64:
                     case IrOp.WindowLoadF32: case IrOp.WindowLoadF64: case IrOp.WindowLoadObj:
                     case IrOp.CheckNotNull:
+                    case IrOp.ObjLoadTypeToken: case IrOp.CheckExactType:
                     case IrOp.ObjLoadU8: case IrOp.ObjLoadU16: case IrOp.ObjLoadI32: case IrOp.ObjLoadI64:
                     case IrOp.ObjLoadF32: case IrOp.ObjLoadF64: case IrOp.ObjLoadObj:
                         IncUse(useCount, ins.Src0);
@@ -1114,11 +1117,8 @@ internal static class WasmBaselineCompiler
             }
         }
 
-        void EmitCondBranchToBlock(int condValId, bool branchIfTrue, int targetBlock)
+        void EmitCondBranchOnTopI32(int targetBlock)
         {
-            EmitGetVal(condValId);
-            if (!branchIfTrue) w.I32Eqz();
-
             if (useStructuredLoops)
             {
                 w.BrIf(GetStructuredBranchDepth(targetBlock));
@@ -1138,6 +1138,13 @@ internal static class WasmBaselineCompiler
                 w.Br(dispatchDepth);
                 w.End();
             }
+        }
+
+        void EmitCondBranchToBlock(int condValId, bool branchIfTrue, int targetBlock)
+        {
+            EmitGetVal(condValId);
+            if (!branchIfTrue) w.I32Eqz();
+            EmitCondBranchOnTopI32(targetBlock);
         }
 
         // --- Emit IR Instructions ---
@@ -1660,6 +1667,38 @@ internal static class WasmBaselineCompiler
                     EmitSetDest(ins.Dest);
                     break;
                 }
+                case IrOp.ObjLoadTypeToken:
+                    EmitGetVal(ins.Src0);
+                    w.I64Load((uint)Math.Max(0, ClrObjectLayout.TypeTokenOffset));
+                    EmitSetDest(ins.Dest);
+                    break;
+                case IrOp.CheckExactType:
+                {
+                    int objLoc = GetTmpI32A();
+                    EmitGetVal(ins.Src0);
+                    w.LocalTee(objLoc);
+                    w.I64Load((uint)Math.Max(0, ClrObjectLayout.TypeTokenOffset));
+                    w.I64Const(ins.Imm);
+                    w.I64Ne();
+                    w.If();
+                    EmitTrapAndReturn(TrapKind.TypeMismatch);
+                    w.End();
+                    w.LocalGet(objLoc);
+                    EmitSetDest(ins.Dest);
+                    break;
+                }
+                case IrOp.GuardTypeToken:
+                {
+                    stillInDominatingEntry = false;
+                    EmitGetVal(ins.Src0);
+                    w.I64Load((uint)Math.Max(0, ClrObjectLayout.TypeTokenOffset));
+                    w.I64Const(ins.Imm);
+                    w.I64Ne();
+                    EmitCondBranchOnTopI32(labelToBlock[ins.Src1]);
+                    break;
+                }
+                case IrOp.ProfileTypeToken:
+                    break;
                 case IrOp.ObjLoadU8:  EmitGetVal(ins.Src0); w.I32Load8U((uint)ins.Imm);  EmitSetDest(ins.Dest); break;
                 case IrOp.ObjLoadU16: EmitGetVal(ins.Src0); w.I32Load16U((uint)ins.Imm); EmitSetDest(ins.Dest); break;
                 case IrOp.ObjLoadI32: EmitGetVal(ins.Src0); w.I32Load((uint)ins.Imm);    EmitSetDest(ins.Dest); break;

@@ -351,7 +351,8 @@ public static class JitCompiler
             ? new IrModule(
                 ImmutableCollectionsMarshal.AsImmutableArray(initialOptFuncs),
                 module.ConstData,
-                module.ExpectedHelpers)
+                module.ExpectedHelpers,
+                module.TypeProfileSiteCount)
             : module;
 
         if (!anyCanPromote && !anyStartsInterpreted)
@@ -383,8 +384,22 @@ public static class JitCompiler
         }
 
         long* tierCounters = (long*)NativeMemory.Alloc((nuint)(fnCount * sizeof(long)));
+        NativeTypeProfileSlot* typeProfiles = null;
+        long* deoptCounters = null;
         try
         {
+            int profileSites = tiering.EnableInlineCacheSpecialization ? module.TypeProfileSiteCount : 0;
+            if (profileSites > 0)
+            {
+                typeProfiles = (NativeTypeProfileSlot*)NativeMemory.AllocZeroed((nuint)profileSites, (nuint)sizeof(NativeTypeProfileSlot));
+                if (tiering.DeoptMissThreshold > 0)
+                {
+                    deoptCounters = (long*)NativeMemory.Alloc((nuint)(fnCount * sizeof(long)));
+                    for (int i = 0; i < fnCount; i++)
+                        deoptCounters[i] = long.MaxValue;
+                }
+            }
+
             var perFuncCounters = new nint[fnCount];
             for (int i = 0; i < fnCount; i++)
             {
@@ -405,6 +420,7 @@ public static class JitCompiler
                     IndirectCrossFunctionCalls = true,
                     PerFunctionTierCounters = perFuncCounters,
                     SkipFunctionEmission = skipEmission,
+                    TypeProfilesAddress = (nint)typeProfiles,
                 };
 
                 if (X86Base.X64.IsSupported)
@@ -423,6 +439,9 @@ public static class JitCompiler
                 initialImage,
                 plans,
                 tierCounters,
+                typeProfiles,
+                profileSites,
+                deoptCounters,
                 tiering,
                 retainIr: options.RetainIr,
                 moduleState: options.ModuleState,
@@ -432,6 +451,8 @@ public static class JitCompiler
         catch
         {
             NativeMemory.Free(tierCounters);
+            if (typeProfiles is not null) NativeMemory.Free(typeProfiles);
+            if (deoptCounters is not null) NativeMemory.Free(deoptCounters);
             throw;
         }
     }
@@ -578,6 +599,9 @@ public static class JitCompiler
 
     private static bool CanExecuteCooperativeGcNatively(IrModule module)
     {
+        if (!ClrObjectLayout.IsTypeTokenSupported && ModuleUsesTypeTokens(module))
+            return false;
+
         bool hasHardwareFloorCeil = !X86Base.X64.IsSupported || X64CpuFeatures.HasSse41;
         bool hasHardwareFma = !X86Base.X64.IsSupported || X64CpuFeatures.HasFma;
         var flags = DirectF64AbiAnalyzer.AnalyzeCallFlagsFast(
@@ -595,6 +619,20 @@ public static class JitCompiler
             }
         }
         return true;
+    }
+
+    private static bool ModuleUsesTypeTokens(IrModule module)
+    {
+        for (int f = 0; f < module.Functions.Length; f++)
+        {
+            var instrs = module.Functions[f].Instructions;
+            for (int i = 0; i < instrs.Length; i++)
+            {
+                if (instrs[i].Op is IrOp.ObjLoadTypeToken or IrOp.CheckExactType or IrOp.GuardTypeToken or IrOp.ProfileTypeToken)
+                    return true;
+            }
+        }
+        return false;
     }
 #endif
 
@@ -615,7 +653,8 @@ public static class JitCompiler
             for (int i = 0; i < instrs.Length; i++)
             {
                 if (instrs[i].Op is IrOp.ConstNullObj or IrOp.EqObj or IrOp.NeObj or IrOp.SelectObj
-                    or IrOp.CheckNotNull or IrOp.ObjLoadU8 or IrOp.ObjLoadU16 or IrOp.ObjLoadI32
+                    or IrOp.CheckNotNull or IrOp.ObjLoadTypeToken or IrOp.CheckExactType or IrOp.GuardTypeToken or IrOp.ProfileTypeToken
+                    or IrOp.ObjLoadU8 or IrOp.ObjLoadU16 or IrOp.ObjLoadI32
                     or IrOp.ObjLoadI64 or IrOp.ObjLoadF32 or IrOp.ObjLoadF64 or IrOp.ObjLoadObj
                     or IrOp.ObjStoreU8 or IrOp.ObjStoreU16 or IrOp.ObjStoreI32 or IrOp.ObjStoreI64
                     or IrOp.ObjStoreF32 or IrOp.ObjStoreF64 or IrOp.ObjSliceWindow or IrOp.WindowLoadObj)
@@ -742,7 +781,10 @@ public sealed unsafe partial class CompiledModule : IDisposable
     private readonly bool _isNativeTiered;
     private readonly string _initialMetricTag;
     private long* _tierCounters;
+    private NativeTypeProfileSlot* _typeProfiles;
+    private long* _deoptCounters;
 #endif
+    private readonly int _typeProfileSiteCount;
 
     // Unmanaged pinned storage for constant data & function pointer table (freed ONLY when refcount hits 0!)
     private void* _unmanagedAllocation;
@@ -765,9 +807,15 @@ public sealed unsafe partial class CompiledModule : IDisposable
     internal string GetInitialMetricTag() => _initialMetricTag;
     internal bool HasTierSourceIr => _tiering?.HasSourceIr == true;
     internal object ExtraBlockLock => _extraBlockLock;
+    internal NativeTypeProfileSlot* TypeProfiles => _typeProfiles;
+    internal long* DeoptCounters => _deoptCounters;
+    internal int GetDeoptCount(int funcIndex) => _tiering?.GetDeoptCount(funcIndex) ?? 0;
+    internal IrFunction? GetLatestTieredIr(int funcIndex) => _tiering?.GetLatestCompiledIr(funcIndex);
 #else
     private bool IsNativeBacked => false;
     internal bool HasTierSourceIr => false;
+    internal int GetDeoptCount(int funcIndex) => 0;
+    internal IrFunction? GetLatestTieredIr(int funcIndex) => null;
 #endif
 
     /// <summary>
@@ -853,6 +901,52 @@ public sealed unsafe partial class CompiledModule : IDisposable
     /// Gets the optional immutable per-module state supplied via <see cref="CompilationOptions.ModuleState"/>.
     /// </summary>
     public object? ModuleState => _moduleState;
+
+    /// <summary>
+    /// Gets the number of polymorphic type-profiling / inline-cache sites registered in this module.
+    /// </summary>
+    public int TypeProfileSiteCount => _typeProfileSiteCount;
+
+    /// <summary>
+    /// Returns a point-in-time diagnostic snapshot of the polymorphic inline-cache site at <paramref name="siteId"/>.
+    /// </summary>
+    /// <param name="siteId">Zero-based type-profiling site index (<c>0 &lt;= siteId &lt; TypeProfileSiteCount</c>).</param>
+    /// <returns>A <see cref="TypeProfileSnapshot"/> describing the observed concrete types and hit/miss counts.</returns>
+    public TypeProfileSnapshot GetTypeProfile(int siteId)
+    {
+        if ((uint)siteId >= (uint)_typeProfileSiteCount)
+            throw new ArgumentOutOfRangeException(nameof(siteId), $"Type profile site index {siteId} is out of range [0..{_typeProfileSiteCount}).");
+
+#if NET8_0_OR_GREATER
+        using var lease = EnterExecution();
+        if (_typeProfiles is not null)
+            return _typeProfiles[siteId].ToSnapshot(siteId);
+#endif
+        return new TypeProfileSnapshot(siteId, TypeProfileState.Uninitialized, 0, 0, 0, 0, 0);
+    }
+
+    /// <summary>
+    /// Returns point-in-time diagnostic snapshots for all polymorphic inline-cache sites registered in this module.
+    /// </summary>
+    public TypeProfileSnapshot[] GetTypeProfiles()
+    {
+        if (_typeProfileSiteCount == 0)
+            return [];
+
+        var result = new TypeProfileSnapshot[_typeProfileSiteCount];
+#if NET8_0_OR_GREATER
+        using var lease = EnterExecution();
+        if (_typeProfiles is not null)
+        {
+            for (int i = 0; i < _typeProfileSiteCount; i++)
+                result[i] = _typeProfiles[i].ToSnapshot(i);
+            return result;
+        }
+#endif
+        for (int i = 0; i < _typeProfileSiteCount; i++)
+            result[i] = new TypeProfileSnapshot(i, TypeProfileState.Uninitialized, 0, 0, 0, 0, 0);
+        return result;
+    }
 
     /// <summary>
     /// Asynchronously waits for all currently queued or in-progress background tiered-compilation promotions
@@ -1019,6 +1113,9 @@ public sealed unsafe partial class CompiledModule : IDisposable
         IrModule? optimizedModule = null,
         TierStep[][]? tierPlans = null,
         long* tierCounters = null,
+        NativeTypeProfileSlot* typeProfiles = null,
+        int typeProfileCount = 0,
+        long* deoptCounters = null,
         TieringOptions tieringOptions = default,
         nint[]? unmanagedHelpers = null)
     {
@@ -1026,6 +1123,9 @@ public sealed unsafe partial class CompiledModule : IDisposable
         int fnCount = irModule.Functions.Length;
         _isNativeTiered = tierPlans is not null;
         _tierCounters = tierCounters;
+        _typeProfiles = typeProfiles;
+        _deoptCounters = deoptCounters;
+        _typeProfileSiteCount = irModule.TypeProfileSiteCount;
         _functionNames = new string[fnCount];
         _functionSignatures = new IrFunctionSignature[fnCount];
         _objParamMasks = new byte[fnCount];
@@ -1173,6 +1273,9 @@ public sealed unsafe partial class CompiledModule : IDisposable
                 tieringOptions,
                 tierPlans!,
                 tierCounters,
+                typeProfiles,
+                typeProfileCount,
+                deoptCounters,
                 unmanagedHelpers,
                 retainIr,
                 _nativeFuncPointers,
@@ -1491,6 +1594,9 @@ public sealed unsafe partial class CompiledModule : IDisposable
         CompiledNativeImage? initialImage,
         TierStep[][] plans,
         long* tierCounters,
+        NativeTypeProfileSlot* typeProfiles,
+        int typeProfileCount,
+        long* deoptCounters,
         TieringOptions tieringOptions,
         bool retainIr = true,
         object? moduleState = null,
@@ -1523,6 +1629,9 @@ public sealed unsafe partial class CompiledModule : IDisposable
                 optimizedModule: initialExecModule,
                 tierPlans: plans,
                 tierCounters: tierCounters,
+                typeProfiles: typeProfiles,
+                typeProfileCount: typeProfileCount,
+                deoptCounters: deoptCounters,
                 tieringOptions: tieringOptions,
                 unmanagedHelpers: unmanagedHelpers);
 
@@ -1614,18 +1723,21 @@ public sealed unsafe partial class CompiledModule : IDisposable
         }
 
         long tierCounterBytes = _tierCounters is not null ? (long)irModule.Functions.Length * sizeof(long) : 0;
+        long typeProfileBytes = _typeProfiles is not null ? (long)_typeProfileSiteCount * sizeof(NativeTypeProfileSlot) : 0;
+        long deoptCounterBytes = _deoptCounters is not null ? (long)irModule.Functions.Length * sizeof(long) : 0;
+        long extraTierBytes = tierCounterBytes + typeProfileBytes + deoptCounterBytes;
         nuint funcPtrBytes = (nuint)(funcPtrCount * sizeof(nint));
         nuint logicalBytes = arenaBytes + descBytes + funcPtrBytes;
         if (logicalBytes == 0)
         {
-            _unmanagedBytesAllocated = tierCounterBytes;
+            _unmanagedBytesAllocated = extraTierBytes;
             return;
         }
 
         nuint alignPad = arenaBytes > 0 ? (nuint)15 : 0;
         void* raw = NativeMemory.Alloc(logicalBytes + alignPad);
         _unmanagedAllocation = raw;
-        _unmanagedBytesAllocated = (long)logicalBytes + tierCounterBytes;
+        _unmanagedBytesAllocated = (long)logicalBytes + extraTierBytes;
 
         byte* ptr = arenaBytes > 0
             ? (byte*)(((nuint)raw + 15) & ~(nuint)15)
@@ -1684,6 +1796,7 @@ public sealed unsafe partial class CompiledModule : IDisposable
         IrModule? optimizedModule = null)
     {
         int fnCount = irModule.Functions.Length;
+        _typeProfileSiteCount = irModule.TypeProfileSiteCount;
         _functionNames = new string[fnCount];
         _functionSignatures = new IrFunctionSignature[fnCount];
         _objParamMasks = new byte[fnCount];
@@ -1996,6 +2109,18 @@ public sealed unsafe partial class CompiledModule : IDisposable
         {
             NativeMemory.Free(_tierCounters);
             _tierCounters = null;
+        }
+
+        if (_typeProfiles is not null)
+        {
+            NativeMemory.Free(_typeProfiles);
+            _typeProfiles = null;
+        }
+
+        if (_deoptCounters is not null)
+        {
+            NativeMemory.Free(_deoptCounters);
+            _deoptCounters = null;
         }
 #else
         if (_unmanagedAllocation is not null)
@@ -4838,6 +4963,11 @@ public readonly partial struct CompiledFunction
     /// Gets the current <see cref="OptimizationLevel"/> of this function.
     /// </summary>
     public OptimizationLevel CurrentOptimizationLevel => _module.GetCurrentOptimizationLevel(_funcIndex);
+
+    /// <summary>
+    /// Gets the number of inline-cache miss-triggered deoptimization re-specializations performed on this function.
+    /// </summary>
+    public int DeoptCount => _module.GetDeoptCount(_funcIndex);
 
     internal CompiledFunction(CompiledModule module, int funcIndex, IrFunctionSignature signature)
     {

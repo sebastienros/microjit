@@ -470,7 +470,8 @@ internal static class X64BaselineCompiler
                     asm.BindLabel(funcEntryLabels[i]);
                     CompileFunction(
                         asm, module, fn, funcEntryLabels, isWindows, hasSse41, hasLzcnt, hasTzcnt, hasPopcnt, hasFma,
-                        unmanagedHelpers, isCallLocalTarget: true, fnOpt, config.IndirectCrossFunctionCalls, tierCounter);
+                        unmanagedHelpers, isCallLocalTarget: true, fnOpt, config.IndirectCrossFunctionCalls, tierCounter,
+                        config.TypeProfilesAddress, config.GetDeoptCounterAddress(i));
                 }
 
                 if (fnAlign > 1) asm.Align(fnAlign);
@@ -487,7 +488,8 @@ internal static class X64BaselineCompiler
                 asm.BindLabel(funcEntryLabels[i]);
                 CompileFunction(
                     asm, module, fn, funcEntryLabels, isWindows, hasSse41, hasLzcnt, hasTzcnt, hasPopcnt, hasFma,
-                    unmanagedHelpers, isCallLocalTarget, fnOpt, config.IndirectCrossFunctionCalls, tierCounter);
+                    unmanagedHelpers, isCallLocalTarget, fnOpt, config.IndirectCrossFunctionCalls, tierCounter,
+                    config.TypeProfilesAddress, config.GetDeoptCounterAddress(i));
             }
 
             if (fnOpt.BatchSimd == BatchSimdMode.Eager
@@ -516,6 +518,8 @@ internal static class X64BaselineCompiler
         nint[]? unmanagedHelpers = null,
         bool indirectCrossFunctionCalls = true,
         nint tierCounterAddress = 0,
+        nint typeProfilesAddress = 0,
+        nint deoptCounterAddress = 0,
         bool? forceWindowsAbi = null,
         bool? forceSse41 = null,
         bool? forceLzcnt = null,
@@ -556,7 +560,8 @@ internal static class X64BaselineCompiler
                 asm.BindLabel(funcEntryLabels[funcIndex]);
                 CompileFunction(
                     asm, module, fn, funcEntryLabels, isWindows, hasSse41, hasLzcnt, hasTzcnt, hasPopcnt, hasFma,
-                    unmanagedHelpers, isCallLocalTarget: true, opt, indirectCrossFunctionCalls, tierCounterAddress);
+                    unmanagedHelpers, isCallLocalTarget: true, opt, indirectCrossFunctionCalls, tierCounterAddress,
+                    typeProfilesAddress, deoptCounterAddress);
             }
 
             if (fnAlign > 1 && asm.Position > 0) asm.Align(fnAlign);
@@ -571,7 +576,8 @@ internal static class X64BaselineCompiler
             asm.BindLabel(funcEntryLabels[funcIndex]);
             CompileFunction(
                 asm, module, fn, funcEntryLabels, isWindows, hasSse41, hasLzcnt, hasTzcnt, hasPopcnt, hasFma,
-                unmanagedHelpers, isCallLocalTarget, opt, indirectCrossFunctionCalls, tierCounterAddress);
+                unmanagedHelpers, isCallLocalTarget, opt, indirectCrossFunctionCalls, tierCounterAddress,
+                typeProfilesAddress, deoptCounterAddress);
         }
 
         if (opt.BatchSimd == BatchSimdMode.Eager
@@ -800,14 +806,17 @@ internal static class X64BaselineCompiler
         bool isCallLocalTarget,
         OptimizationOptions opt,
         bool indirectCrossFunctionCalls,
-        nint tierCounterAddress)
+        nint tierCounterAddress,
+        nint typeProfilesAddress = 0,
+        nint deoptCounterAddress = 0)
     {
         CompileScratch scratch = default;
         try
         {
             CompileFunctionCore(
                 asm, module, fn, funcEntryLabels, isWindows, hasSse41, hasLzcnt, hasTzcnt, hasPopcnt, hasFma,
-                unmanagedHelpers, isCallLocalTarget, opt, indirectCrossFunctionCalls, tierCounterAddress, ref scratch);
+                unmanagedHelpers, isCallLocalTarget, opt, indirectCrossFunctionCalls, tierCounterAddress,
+                typeProfilesAddress, deoptCounterAddress, ref scratch);
         }
         finally
         {
@@ -831,6 +840,8 @@ internal static class X64BaselineCompiler
         OptimizationOptions opt,
         bool indirectCrossFunctionCalls,
         nint tierCounterAddress,
+        nint typeProfilesAddress,
+        nint deoptCounterAddress,
         ref CompileScratch scratch)
     {
         bool isO0 = opt.RegisterAllocation == RegisterAllocationMode.None;
@@ -905,7 +916,7 @@ internal static class X64BaselineCompiler
                         if (!isO0) (backEdges ??= new List<(int, int)>(4)).Add((lp, i));
                     }
                 }
-                else if (ins.Op is IrOp.BranchIfTrue or IrOp.BranchIfFalse)
+                else if (ins.Op is IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.GuardTypeToken)
                 {
                     int lbl = ins.Src1;
                     if (!labelMinPred.IsEmpty && (uint)lbl < (uint)labelMinPred.Length)
@@ -977,7 +988,7 @@ internal static class X64BaselineCompiler
                     for (int i = instrs.Length - 1; i >= 0; i--)
                     {
                         var op = instrs[i].Op;
-                        if (atBlockEnd || op is IrOp.Jump or IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.Switch or IrOp.Return or IrOp.Trap or IrOp.TailCallLocal)
+                        if (atBlockEnd || op is IrOp.Jump or IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.GuardTypeToken or IrOp.Switch or IrOp.Return or IrOp.Trap or IrOp.TailCallLocal)
                         {
                             int raw = loopDepth[i];
                             if (raw > 0)
@@ -1101,7 +1112,7 @@ internal static class X64BaselineCompiler
 
             if (!barrierPrefix.IsEmpty)
             {
-                // Conditional branches (BranchIfTrue/BranchIfFalse) are NOT barriers: any value used at or after a branch
+                // Conditional branches (BranchIfTrue/BranchIfFalse/GuardTypeToken) are NOT barriers: any value used at or after a branch
                 // target Label crosses that Label (which IS a barrier) and is still homed, while fallthrough-only values
                 // (such as ValWindow across chained char checks) stay in registers without spilling.
                 bool isBarrier = isCall || ins.Op is IrOp.Label or IrOp.Jump or IrOp.Switch or IrOp.TailCallLocal or IrOp.Return or IrOp.Trap;
@@ -1115,7 +1126,7 @@ internal static class X64BaselineCompiler
 
             if (inEntryBlock)
             {
-                if (ins.Op is IrOp.Label or IrOp.Jump or IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.Switch or IrOp.Return or IrOp.Trap or IrOp.TailCallLocal)
+                if (ins.Op is IrOp.Label or IrOp.Jump or IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.GuardTypeToken or IrOp.Switch or IrOp.Return or IrOp.Trap or IrOp.TailCallLocal)
                 {
                     inEntryBlock = false;
                 }
@@ -1153,9 +1164,10 @@ internal static class X64BaselineCompiler
                 case IrOp.ConstI32: case IrOp.ConstI64: case IrOp.ConstF32: case IrOp.ConstF64: case IrOp.ConstNullObj:
                 case IrOp.BufLen: case IrOp.DataLen: case IrOp.CheckFuel: case IrOp.Trap: case IrOp.Nop:
                     break;
-                case IrOp.BranchIfTrue: case IrOp.BranchIfFalse: case IrOp.Switch: case IrOp.Return:
+                case IrOp.BranchIfTrue: case IrOp.BranchIfFalse: case IrOp.GuardTypeToken: case IrOp.Switch: case IrOp.Return:
                 case IrOp.CheckBufWindow:
                 case IrOp.CheckNotNull:
+                case IrOp.ObjLoadTypeToken: case IrOp.CheckExactType: case IrOp.ProfileTypeToken:
                 case IrOp.ObjLoadU8: case IrOp.ObjLoadU16: case IrOp.ObjLoadI32: case IrOp.ObjLoadI64:
                 case IrOp.ObjLoadF32: case IrOp.ObjLoadF64: case IrOp.ObjLoadObj:
                 case IrOp.WindowLoadU8: case IrOp.WindowLoadU16: case IrOp.WindowLoadI32: case IrOp.WindowLoadI64:
@@ -1459,9 +1471,10 @@ internal static class X64BaselineCompiler
                     case IrOp.ConstI32: case IrOp.ConstI64: case IrOp.ConstF32: case IrOp.ConstF64: case IrOp.ConstNullObj:
                     case IrOp.BufLen: case IrOp.DataLen: case IrOp.CheckFuel: case IrOp.Trap: case IrOp.Nop:
                         break;
-                    case IrOp.BranchIfTrue: case IrOp.BranchIfFalse: case IrOp.Switch: case IrOp.Return:
+                    case IrOp.BranchIfTrue: case IrOp.BranchIfFalse: case IrOp.GuardTypeToken: case IrOp.Switch: case IrOp.Return:
                     case IrOp.CheckBufWindow:
                     case IrOp.CheckNotNull:
+                    case IrOp.ObjLoadTypeToken: case IrOp.CheckExactType: case IrOp.ProfileTypeToken:
                     case IrOp.ObjLoadU8: case IrOp.ObjLoadU16: case IrOp.ObjLoadI32: case IrOp.ObjLoadI64:
                     case IrOp.ObjLoadF32: case IrOp.ObjLoadF64: case IrOp.ObjLoadObj:
                     case IrOp.WindowLoadU8: case IrOp.WindowLoadU16: case IrOp.WindowLoadI32: case IrOp.WindowLoadI64:
@@ -2171,6 +2184,7 @@ internal static class X64BaselineCompiler
         int lblTrapDataOob = asm.CreateLabel();
         int lblTrapFuel = asm.CreateLabel();
         int lblTrapNullRef = asm.CreateLabel();
+        int lblTrapTypeMismatch = asm.CreateLabel();
 
         Dictionary<long, int>? f64ConstLabels = null;
         List<(long Bits, int LabelId)>? pendingF64Consts = null;
@@ -5374,6 +5388,131 @@ internal static class X64BaselineCompiler
                     }
                     break;
                 }
+                case IrOp.ObjLoadTypeToken:
+                {
+                    X64Reg baseReg = LoadWindowBase(ins.Src0);
+                    var dst = PrepareGprDest(ins.Dest, i, -1, -1, out bool df);
+                    asm.MovLoad64(dst, baseReg, ClrObjectLayout.TypeTokenOffset);
+                    CommitGprDest(ins.Dest, dst, df, true);
+                    break;
+                }
+                case IrOp.CheckExactType:
+                {
+                    long expected = ins.Imm;
+                    if (ins.Dest >= 0 && vals[ins.Dest].RemainingUses > 0)
+                    {
+                        var dst = PrepareGprDest(ins.Dest, i, ins.Src0, -1, out bool df);
+                        LoadGprInto(ins.Src0, dst, true);
+                        if (expected >= int.MinValue && expected <= int.MaxValue)
+                        {
+                            asm.CmpMem64Imm(dst, ClrObjectLayout.TypeTokenOffset, (int)expected);
+                        }
+                        else
+                        {
+                            X64Reg cmpReg = dst == Tmp1 ? Tmp0 : Tmp1;
+                            asm.MovImm64(cmpReg, expected);
+                            asm.CmpMem64Reg(dst, ClrObjectLayout.TypeTokenOffset, cmpReg);
+                        }
+                        asm.Jcc(X64Cond.NE, lblTrapTypeMismatch);
+                        CommitGprDest(ins.Dest, dst, df, true);
+                    }
+                    else
+                    {
+                        var src = GetGprOrLoad(ins.Src0, Tmp0, true);
+                        if (expected >= int.MinValue && expected <= int.MaxValue)
+                        {
+                            asm.CmpMem64Imm(src, ClrObjectLayout.TypeTokenOffset, (int)expected);
+                        }
+                        else
+                        {
+                            X64Reg cmpReg = src == Tmp1 ? Tmp0 : Tmp1;
+                            asm.MovImm64(cmpReg, expected);
+                            asm.CmpMem64Reg(src, ClrObjectLayout.TypeTokenOffset, cmpReg);
+                        }
+                        asm.Jcc(X64Cond.NE, lblTrapTypeMismatch);
+                    }
+                    break;
+                }
+                case IrOp.GuardTypeToken:
+                {
+                    stillInDominatingEntry = false;
+                    var objReg = GetGprOrLoad(ins.Src0, Tmp0, true);
+                    long expected = ins.Imm;
+                    if (expected >= int.MinValue && expected <= int.MaxValue)
+                    {
+                        asm.CmpMem64Imm(objReg, ClrObjectLayout.TypeTokenOffset, (int)expected);
+                    }
+                    else
+                    {
+                        X64Reg cmpReg = objReg == Tmp1 ? Tmp0 : Tmp1;
+                        asm.MovImm64(cmpReg, expected);
+                        asm.CmpMem64Reg(objReg, ClrObjectLayout.TypeTokenOffset, cmpReg);
+                    }
+                    asm.Jcc(X64Cond.NE, irLabels[ins.Src1]);
+                    break;
+                }
+                case IrOp.ProfileTypeToken:
+                {
+                    if (typeProfilesAddress != 0)
+                    {
+                        var objReg = GetGprOrLoad(ins.Src0, Tmp0, true);
+                        asm.MovLoad64(Tmp0, objReg, ClrObjectLayout.TypeTokenOffset);
+                        nint slotAddr = typeProfilesAddress + (nint)ins.Aux * NativeTypeProfileSlot.StructSize;
+                        asm.MovImm64(Tmp1, slotAddr);
+
+                        if (ins.Src1 != 0)
+                        {
+                            asm.AddMem64Imm(Tmp1, NativeTypeProfileSlot.OffsetMissCount, 1);
+                            if (deoptCounterAddress != 0)
+                            {
+                                asm.MovImm64(Tmp2, deoptCounterAddress);
+                                asm.SubMem64Imm(Tmp2, 0, 1);
+                            }
+                        }
+
+                        int lblCheckT0Zero = asm.CreateLabel();
+                        int lblCheckT1 = asm.CreateLabel();
+                        int lblCheckT1Zero = asm.CreateLabel();
+                        int lblMarkMega = asm.CreateLabel();
+                        int lblDone = asm.CreateLabel();
+
+                        asm.CmpMem64Reg(Tmp1, NativeTypeProfileSlot.OffsetToken0, Tmp0);
+                        asm.Jcc(X64Cond.NE, lblCheckT0Zero);
+                        asm.AddMem64Imm(Tmp1, NativeTypeProfileSlot.OffsetCount0, 1);
+                        asm.Jmp(lblDone);
+
+                        asm.BindLabel(lblCheckT0Zero);
+                        asm.CmpMem64Imm(Tmp1, NativeTypeProfileSlot.OffsetToken0, 0);
+                        asm.Jcc(X64Cond.NE, lblCheckT1);
+                        asm.MovStore64(Tmp1, NativeTypeProfileSlot.OffsetToken0, Tmp0);
+                        asm.AddMem64Imm(Tmp1, NativeTypeProfileSlot.OffsetCount0, 1);
+                        asm.Jmp(lblDone);
+
+                        asm.BindLabel(lblCheckT1);
+                        asm.CmpMem64Reg(Tmp1, NativeTypeProfileSlot.OffsetToken1, Tmp0);
+                        asm.Jcc(X64Cond.NE, lblCheckT1Zero);
+                        asm.AddMem64Imm(Tmp1, NativeTypeProfileSlot.OffsetCount1, 1);
+                        asm.Jmp(lblDone);
+
+                        asm.BindLabel(lblCheckT1Zero);
+                        asm.CmpMem64Imm(Tmp1, NativeTypeProfileSlot.OffsetToken1, 0);
+                        asm.Jcc(X64Cond.NE, lblMarkMega);
+                        asm.MovStore64(Tmp1, NativeTypeProfileSlot.OffsetToken1, Tmp0);
+                        asm.AddMem64Imm(Tmp1, NativeTypeProfileSlot.OffsetCount1, 1);
+                        asm.Jmp(lblDone);
+
+                        asm.BindLabel(lblMarkMega);
+                        asm.MovStoreMem64Imm32(Tmp1, NativeTypeProfileSlot.OffsetToken1, -1);
+                        asm.AddMem64Imm(Tmp1, NativeTypeProfileSlot.OffsetCount1, 1);
+
+                        asm.BindLabel(lblDone);
+                    }
+                    else
+                    {
+                        FreeValueIfDead(ins.Src0);
+                    }
+                    break;
+                }
                 case IrOp.ObjLoadU8:
                 {
                     X64Reg baseReg = LoadWindowBase(ins.Src0);
@@ -6078,7 +6217,8 @@ internal static class X64BaselineCompiler
             + (asm.IsLabelReferenced(lblTrapBufOob) ? 1 : 0)
             + (asm.IsLabelReferenced(lblTrapDataOob) ? 1 : 0)
             + (asm.IsLabelReferenced(lblTrapFuel) ? 1 : 0)
-            + (asm.IsLabelReferenced(lblTrapNullRef) ? 1 : 0);
+            + (asm.IsLabelReferenced(lblTrapNullRef) ? 1 : 0)
+            + (asm.IsLabelReferenced(lblTrapTypeMismatch) ? 1 : 0);
 
         if (opt.ShareTrapStubs && referencedDecTraps >= 2)
         {
@@ -6104,6 +6244,7 @@ internal static class X64BaselineCompiler
             EmitCompactTrapStub(lblTrapDataOob, TrapKind.DataOutOfBounds);
             EmitCompactTrapStub(lblTrapFuel, TrapKind.FuelExhausted);
             EmitCompactTrapStub(lblTrapNullRef, TrapKind.NullReference);
+            EmitCompactTrapStub(lblTrapTypeMismatch, TrapKind.TypeMismatch);
         }
         else
         {
@@ -6115,6 +6256,7 @@ internal static class X64BaselineCompiler
             EmitTrapStub(lblTrapDataOob, TrapKind.DataOutOfBounds, true);
             EmitTrapStub(lblTrapFuel, TrapKind.FuelExhausted, true);
             EmitTrapStub(lblTrapNullRef, TrapKind.NullReference, true);
+            EmitTrapStub(lblTrapTypeMismatch, TrapKind.TypeMismatch, true);
         }
 
         // --- 16-Byte Aligned Vector Sign Masks (for Andpd/Xorpd/Andps/Xorps Abs/Neg) ---

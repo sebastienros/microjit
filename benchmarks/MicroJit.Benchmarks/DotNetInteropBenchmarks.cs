@@ -85,6 +85,63 @@ public class DotNetInteropBenchmarks
         public double Y;
     }
 
+    public interface IPricedLine
+    {
+        double ComputeNet(double taxRate);
+    }
+
+    public sealed class StandardLine : IPricedLine
+    {
+        public double UnitPrice;
+        public int Quantity;
+        public double ComputeNet(double taxRate) => UnitPrice * Quantity * (1.0 + taxRate);
+    }
+
+    public sealed class PromoLine : IPricedLine
+    {
+        public int PromoCode;
+        public double UnitPrice;
+        public int Quantity;
+        public float Discount;
+        public double ComputeNet(double taxRate) => UnitPrice * Quantity * (1.0 - (double)Discount);
+    }
+
+    public sealed class BulkLine : IPricedLine
+    {
+        public byte Tier;
+        public int Quantity;
+        public double UnitPrice;
+        public double BulkRebate;
+        public double ComputeNet(double taxRate) => UnitPrice * Quantity - BulkRebate;
+    }
+
+    public sealed class SubscriptionLine : IPricedLine
+    {
+        public int Months;
+        public double SetupFee;
+        public double MonthlyFee;
+        public double ComputeNet(double taxRate) => MonthlyFee * Months + SetupFee;
+    }
+
+    public sealed class EnterpriseLine : IPricedLine
+    {
+        public long ContractId;
+        public int Seats;
+        public double SeatPrice;
+        public double SlaMultiplier;
+        public double ComputeNet(double taxRate) => Seats * SeatPrice * SlaMultiplier;
+    }
+
+    public sealed class VipLine : IPricedLine
+    {
+        public int VipLevel;
+        public double LoyaltyBonus;
+        public float Discount;
+        public int Quantity;
+        public double UnitPrice;
+        public double ComputeNet(double taxRate) => (UnitPrice * Quantity * (1.0 - (double)Discount) - LoyaltyBonus) * (1.0 + taxRate);
+    }
+
     private static readonly JitField<BenchOrderLine, double> FPrice = JitField.Struct((ref BenchOrderLine l) => ref l.UnitPrice, "UnitPrice");
     private static readonly JitField<BenchOrderLine, int> FQty = JitField.Struct((ref BenchOrderLine l) => ref l.Quantity, "Quantity");
     private static readonly JitField<BenchOrderLine, float> FDiscount = JitField.Struct((ref BenchOrderLine l) => ref l.Discount, "Discount");
@@ -101,6 +158,30 @@ public class DotNetInteropBenchmarks
     private static readonly JitField<BenchCustomer, int> FCustTier = JitField.Class((BenchCustomer c) => ref c.LoyaltyTier, "LoyaltyTier");
     private static readonly JitField<BenchOrderEnvelope, BenchCustomer> FEnvCustomer = JitField.Class((BenchOrderEnvelope e) => ref e.Customer, "Customer");
     private static readonly JitField<BenchOrderEnvelope, BenchOrderLineClass> FEnvLine = JitField.Class((BenchOrderEnvelope e) => ref e.Line, "Line");
+
+    private static readonly JitField<StandardLine, double> FStdPrice = JitField.Class((StandardLine l) => ref l.UnitPrice, "UnitPrice");
+    private static readonly JitField<StandardLine, int> FStdQty = JitField.Class((StandardLine l) => ref l.Quantity, "Quantity");
+
+    private static readonly JitField<PromoLine, double> FPromoPrice = JitField.Class((PromoLine l) => ref l.UnitPrice, "UnitPrice");
+    private static readonly JitField<PromoLine, int> FPromoQty = JitField.Class((PromoLine l) => ref l.Quantity, "Quantity");
+    private static readonly JitField<PromoLine, float> FPromoDisc = JitField.Class((PromoLine l) => ref l.Discount, "Discount");
+
+    private static readonly JitField<BulkLine, double> FBulkPrice = JitField.Class((BulkLine l) => ref l.UnitPrice, "UnitPrice");
+    private static readonly JitField<BulkLine, int> FBulkQty = JitField.Class((BulkLine l) => ref l.Quantity, "Quantity");
+    private static readonly JitField<BulkLine, double> FBulkRebate = JitField.Class((BulkLine l) => ref l.BulkRebate, "BulkRebate");
+
+    private static readonly JitField<SubscriptionLine, int> FSubMonths = JitField.Class((SubscriptionLine l) => ref l.Months, "Months");
+    private static readonly JitField<SubscriptionLine, double> FSubMonthly = JitField.Class((SubscriptionLine l) => ref l.MonthlyFee, "MonthlyFee");
+    private static readonly JitField<SubscriptionLine, double> FSubSetup = JitField.Class((SubscriptionLine l) => ref l.SetupFee, "SetupFee");
+
+    private static readonly JitField<EnterpriseLine, int> FEntSeats = JitField.Class((EnterpriseLine l) => ref l.Seats, "Seats");
+    private static readonly JitField<EnterpriseLine, double> FEntPrice = JitField.Class((EnterpriseLine l) => ref l.SeatPrice, "SeatPrice");
+    private static readonly JitField<EnterpriseLine, double> FEntSla = JitField.Class((EnterpriseLine l) => ref l.SlaMultiplier, "SlaMultiplier");
+
+    private static readonly JitField<VipLine, double> FVipPrice = JitField.Class((VipLine l) => ref l.UnitPrice, "UnitPrice");
+    private static readonly JitField<VipLine, int> FVipQty = JitField.Class((VipLine l) => ref l.Quantity, "Quantity");
+    private static readonly JitField<VipLine, float> FVipDisc = JitField.Class((VipLine l) => ref l.Discount, "Discount");
+    private static readonly JitField<VipLine, double> FVipBonus = JitField.Class((VipLine l) => ref l.LoyaltyBonus, "LoyaltyBonus");
 
     private static readonly JitField<BenchAccumulator, double> FAccNet = JitField.Struct((ref BenchAccumulator a) => ref a.TotalNet, "TotalNet");
     private static readonly JitField<BenchAccumulator, int> FAccQty = JitField.Struct((ref BenchAccumulator a) => ref a.TotalQty, "TotalQty");
@@ -120,6 +201,7 @@ public class DotNetInteropBenchmarks
     private static readonly JitLambdaExpression s_spanMutateLambda = BuildStructOrderMutateLambda();
     private static readonly JitLambdaExpression s_spanTransformLambda = BuildStructOrderTransformLambda();
     private static readonly JitLambdaExpression<Func<double, double, double>> s_promotedVec2Lambda = BuildPromotedVec2Lambda();
+    private static readonly JitLambdaExpression<Func<IPricedLine[], double, double>> s_polyScanLambda = BuildPolymorphicOrderScanLambda();
 
     private BenchOrderLine[] _lines = null!;
     private BenchOrderLine[] _mutateWork = null!;
@@ -128,6 +210,8 @@ public class DotNetInteropBenchmarks
     private int[] _lookupIndices = null!;
     private BenchOrderLineClass[] _classMutateWork = null!;
     private BenchOrderEnvelope[] _envelopes = null!;
+    private IPricedLine[] _polyMonoLines = null!;
+    private IPricedLine[] _polyMixLines = null!;
     private double[] _vecX = null!;
     private double[] _vecY = null!;
     private double[] _batchX = null!;
@@ -160,6 +244,12 @@ public class DotNetInteropBenchmarks
 
     private CompiledExpression<Func<BenchOrderEnvelope[], double>> _nestedClassStringScanCompiled = null!;
     private ExecutionHandle _nestedClassStringScanHandle = null!;
+
+    private CompiledExpression<Func<IPricedLine[], double, double>> _polyDelegateCompiled = null!;
+    private CompiledExpression<Func<IPricedLine[], double, double>> _polyMonoGdvCompiled = null!;
+    private ExecutionHandle _polyMonoGdvHandle = null!;
+    private CompiledExpression<Func<IPricedLine[], double, double>> _polyMixGdvCompiled = null!;
+    private ExecutionHandle _polyMixGdvHandle = null!;
 
     private CompiledExpression<Func<double, double, double>> _promotedVec2Compiled = null!;
     private ExecutionHandle _promotedVec2Handle = null!;
@@ -330,12 +420,60 @@ public class DotNetInteropBenchmarks
         return lambda.ToIrModule();
     }
 
+    public static JitLambdaExpression<Func<IPricedLine[], double, double>> BuildPolymorphicOrderScanLambda()
+    {
+        var arrParam = JitExpression.Parameter<IPricedLine[]>("lines");
+        var taxRate = JitExpression.Parameter<double>("taxRate");
+        var total = JitExpression.Variable<double>("total");
+
+        // VipLine is deliberately registered LAST (6th) so Tier-1 Monomorphic IC hoisting is directly observable.
+        return JitExpression.Func<IPricedLine[], double, double>(
+            JitExpression.Block(
+                [total],
+                JitExpression.ForEachArray<IPricedLine>(arrParam, line =>
+                    JitExpression.AddAssign(
+                        total,
+                        JitExpression.TypeDispatch(
+                            line,
+                            fallback: JitExpression.Constant(0.0),
+                            JitExpression.TypeCase<StandardLine>(s =>
+                                JitExpression.Field(s, FStdPrice)
+                                * JitExpression.Convert(JitExpression.Field(s, FStdQty), JitType.Double)
+                                * (1.0 + taxRate)),
+                            JitExpression.TypeCase<PromoLine>(p =>
+                                JitExpression.Field(p, FPromoPrice)
+                                * JitExpression.Convert(JitExpression.Field(p, FPromoQty), JitType.Double)
+                                * (1.0 - JitExpression.Convert(JitExpression.Field(p, FPromoDisc), JitType.Double))),
+                            JitExpression.TypeCase<BulkLine>(b =>
+                                JitExpression.Field(b, FBulkPrice)
+                                * JitExpression.Convert(JitExpression.Field(b, FBulkQty), JitType.Double)
+                                - JitExpression.Field(b, FBulkRebate)),
+                            JitExpression.TypeCase<SubscriptionLine>(sub =>
+                                JitExpression.Field(sub, FSubMonthly)
+                                * JitExpression.Convert(JitExpression.Field(sub, FSubMonths), JitType.Double)
+                                + JitExpression.Field(sub, FSubSetup)),
+                            JitExpression.TypeCase<EnterpriseLine>(ent =>
+                                JitExpression.Convert(JitExpression.Field(ent, FEntSeats), JitType.Double)
+                                * JitExpression.Field(ent, FEntPrice)
+                                * JitExpression.Field(ent, FEntSla)),
+                            JitExpression.TypeCase<VipLine>(v =>
+                                (JitExpression.Field(v, FVipPrice)
+                                 * JitExpression.Convert(JitExpression.Field(v, FVipQty), JitType.Double)
+                                 * (1.0 - JitExpression.Convert(JitExpression.Field(v, FVipDisc), JitType.Double))
+                                 - JitExpression.Field(v, FVipBonus))
+                                * (1.0 + taxRate)))),
+                    fuelPerIteration: 0),
+                total),
+            arrParam, taxRate, "polymorphic_order_scan");
+    }
+
     public static IrModule BuildSingleStructPriceIr() => s_singleStructLambda.ToIrModule();
     public static IrModule BuildIndexedStructLookupIr() => s_indexedStructLambda.ToIrModule();
     public static IrModule BuildStructOrderScanIr() => s_spanScanLambda.ToIrModule();
     public static IrModule BuildStructOrderMutateIr() => s_spanMutateLambda.ToIrModule();
     public static IrModule BuildStructOrderTransformIr() => s_spanTransformLambda.ToIrModule();
     public static IrModule BuildPromotedVec2Ir() => s_promotedVec2Lambda.ToIrModule();
+    public static IrModule BuildPolymorphicOrderScanIr() => s_polyScanLambda.ToIrModule();
 
     // =========================================================================
     // Setup & Parity Verification
@@ -350,6 +488,8 @@ public class DotNetInteropBenchmarks
         _lookupIndices = new int[SingleOps];
         _classMutateWork = new BenchOrderLineClass[SpanLength];
         _envelopes = new BenchOrderEnvelope[SpanLength];
+        _polyMonoLines = new IPricedLine[SpanLength];
+        _polyMixLines = new IPricedLine[SpanLength];
         _vecX = new double[SingleOps];
         _vecY = new double[SingleOps];
         _batchX = new double[BatchLength];
@@ -397,6 +537,23 @@ public class DotNetInteropBenchmarks
             {
                 Customer = new BenchCustomer { Name = sampleNames[i % sampleNames.Length], LoyaltyTier = i % 5 },
                 Line = _classLines[i],
+            };
+            _polyMonoLines[i] = new VipLine
+            {
+                VipLevel = 1 + (i % 3),
+                LoyaltyBonus = 2.5 + (i % 4) * 0.75,
+                Discount = discount,
+                Quantity = qty,
+                UnitPrice = price,
+            };
+            _polyMixLines[i] = (i % 6) switch
+            {
+                0 => new StandardLine { UnitPrice = price, Quantity = qty },
+                1 => new PromoLine { PromoCode = 100 + i, UnitPrice = price, Quantity = qty, Discount = discount },
+                2 => new BulkLine { Tier = tier, Quantity = qty, UnitPrice = price, BulkRebate = 1.5 + tier * 0.5 },
+                3 => new SubscriptionLine { Months = 1 + (i % 12), SetupFee = 10.0, MonthlyFee = price },
+                4 => new EnterpriseLine { ContractId = 1000L + i, Seats = 5 + qty, SeatPrice = price, SlaMultiplier = 1.15 },
+                _ => new VipLine { VipLevel = 1 + (i % 3), LoyaltyBonus = 2.5 + (i % 4) * 0.75, Discount = discount, Quantity = qty, UnitPrice = price },
             };
             _vecX[i] = 1.5 + (i & 31) * 0.25;
             _vecY[i] = 2.0 + (i & 15) * 0.5;
@@ -567,6 +724,68 @@ public class DotNetInteropBenchmarks
         _nestedClassStringScanCompiled = nestedExpr.Compile(_o2CompileOptions);
         _nestedClassStringScanHandle = _nestedClassStringScanCompiled.CreateHandle();
 
+        // 4c. Phase 3 polymorphic IPricedLine[] dispatch: delegate callback baseline vs Tier-1 Monomorphic/Megamorphic GDV IC
+        {
+            var polyArr = JitExpression.Parameter<IPricedLine[]>("lines");
+            var pi = JitExpression.Variable<int>("i");
+            var plen = JitExpression.Variable<int>("len");
+            var curLine = JitExpression.Variable<IPricedLine>("cur");
+            var psum = JitExpression.Variable<double>("sum");
+            var polyDelegateExpr = JitExpression.Func<IPricedLine[], double, double>(
+                JitExpression.Block(
+                    [plen, curLine, psum],
+                    JitExpression.Assign(plen, JitExpression.Invoke((IPricedLine[] a) => a.Length, polyArr)),
+                    JitExpression.For(
+                        pi, 0, JitExpression.LessThan(pi, plen), JitExpression.PreIncrementAssign(pi),
+                        JitExpression.Block(
+                            JitExpression.Assign(curLine, JitExpression.Invoke((IPricedLine[] a, int k) => a[k], polyArr, pi)),
+                            JitExpression.AddAssign(psum, JitExpression.Invoke((IPricedLine l, double r) => l.ComputeNet(r), curLine, taxRate))),
+                        fuelPerIteration: 0),
+                    psum),
+                polyArr, taxRate, "poly_delegate_scan");
+            _polyDelegateCompiled = polyDelegateExpr.Compile(_o2CompileOptions);
+
+            var tieredOpts = new JitCompileOptions
+            {
+                Backend = JitBackendKind.NativeJit,
+                Optimization = OptimizationLevel.O2,
+                Tiering = new TieringOptions
+                {
+                    Enabled = true,
+                    InitialTier = ExecutionTier.O0,
+                    LoopInitialTier = ExecutionTier.O0,
+                    TargetOptimization = OptimizationOptions.O2,
+                    HotThreshold = 4,
+                    BackgroundCompilation = false,
+                },
+            };
+
+            _polyMonoGdvCompiled = s_polyScanLambda.Compile(tieredOpts);
+            _polyMonoGdvHandle = _polyMonoGdvCompiled.CreateHandle();
+            for (int w = 0; w < 8; w++)
+                _ = _polyMonoGdvHandle.InvokeF64WithObject(_polyMonoLines, BitConverter.DoubleToInt64Bits(TaxRate));
+
+            var monoProf = _polyMonoGdvCompiled.GetTypeProfile(0);
+            if (_polyMonoGdvCompiled.Function.CurrentOptimizationLevel != OptimizationLevel.O2
+                || monoProf.State != TypeProfileState.Monomorphic
+                || monoProf.PrimaryToken != ClrObjectLayout.GetExactTypeToken<VipLine>().RawToken)
+            {
+                throw new InvalidOperationException($"Expected Tier-1 O2 Monomorphic VipLine IC, got opt={_polyMonoGdvCompiled.Function.CurrentOptimizationLevel}, state={monoProf.State}.");
+            }
+
+            _polyMixGdvCompiled = s_polyScanLambda.Compile(tieredOpts);
+            _polyMixGdvHandle = _polyMixGdvCompiled.CreateHandle();
+            for (int w = 0; w < 8; w++)
+                _ = _polyMixGdvHandle.InvokeF64WithObject(_polyMixLines, BitConverter.DoubleToInt64Bits(TaxRate));
+
+            var mixProf = _polyMixGdvCompiled.GetTypeProfile(0);
+            if (_polyMixGdvCompiled.Function.CurrentOptimizationLevel != OptimizationLevel.O2
+                || mixProf.State != TypeProfileState.Megamorphic)
+            {
+                throw new InvalidOperationException($"Expected Tier-1 O2 Megamorphic IC on mixed lines, got opt={_polyMixGdvCompiled.Function.CurrentOptimizationLevel}, state={mixProf.State}.");
+            }
+        }
+
         // 5. Pure scalar physical promotion (Vec2 -> Direct-F64 ABI + columnar SIMD InvokeBatch)
         _promotedVec2Compiled = s_promotedVec2Lambda.Compile(_o2CompileOptions);
         _promotedVec2Handle = _promotedVec2Compiled.CreateHandle();
@@ -594,6 +813,13 @@ public class DotNetInteropBenchmarks
 
         double expectedNested = NestedClassAndStringScan_1024_CSharp_Direct();
         BenchmarkWorkloads.VerifyParityF64Close("NestedClassAndStringScan_ObjPtr", NestedClassAndStringScan_1024_MicroJit_ObjPtr(), expectedNested, 1e-9);
+
+        double expectedPolyMono = PolymorphicScan_1024_CSharp_MonoHit();
+        BenchmarkWorkloads.VerifyParityF64Close("PolymorphicScan_DelegateCallback", PolymorphicScan_1024_MicroJit_DelegateCallback(), expectedPolyMono, 1e-9);
+        BenchmarkWorkloads.VerifyParityF64Close("PolymorphicScan_GdvMonoIc", PolymorphicScan_1024_MicroJit_GdvMonoIc(), expectedPolyMono, 1e-9);
+
+        double expectedPolyMix = PolymorphicScan_1024_CSharp_PolyMix();
+        BenchmarkWorkloads.VerifyParityF64Close("PolymorphicScan_GdvPolyMix", PolymorphicScan_1024_MicroJit_GdvPolyMix(), expectedPolyMix, 1e-9);
 
         var expectedTransform = new BenchOrderSummary[SpanLength];
         int expTransCount = StructSpanTransform_1024_CSharp_Direct();
@@ -637,6 +863,11 @@ public class DotNetInteropBenchmarks
         _classArrayMutateCompiled.Dispose();
         _nestedClassStringScanHandle.Dispose();
         _nestedClassStringScanCompiled.Dispose();
+        _polyDelegateCompiled.Dispose();
+        _polyMonoGdvHandle.Dispose();
+        _polyMonoGdvCompiled.Dispose();
+        _polyMixGdvHandle.Dispose();
+        _polyMixGdvCompiled.Dispose();
         _promotedVec2Handle.Dispose();
         _promotedVec2Compiled.Dispose();
     }
@@ -982,7 +1213,46 @@ public class DotNetInteropBenchmarks
     }
 
     // -------------------------------------------------------------------------
-    // 8. Expression-tree struct lowering + physical promotion + O2 compile latency/alloc
+    // 8. Phase 3: Polymorphic interface dispatch (1,024 IPricedLine[], 6 variants)
+    //    VipLine is registered LAST (6th) and hoisted FIRST by Tier-1 Monomorphic IC.
+    // -------------------------------------------------------------------------
+
+    [Benchmark]
+    public double PolymorphicScan_1024_CSharp_MonoHit()
+    {
+        var lines = _polyMonoLines;
+        double total = 0.0;
+        for (int i = 0; i < lines.Length; i++)
+            total += lines[i].ComputeNet(TaxRate);
+        return total;
+    }
+
+    [Benchmark]
+    public double PolymorphicScan_1024_MicroJit_DelegateCallback()
+        => _polyDelegateCompiled.Delegate(_polyMonoLines, TaxRate);
+
+    [Benchmark]
+    [BenchmarkCategory("pr")]
+    public double PolymorphicScan_1024_MicroJit_GdvMonoIc()
+        => _polyMonoGdvHandle.InvokeF64WithObject(_polyMonoLines, BitConverter.DoubleToInt64Bits(TaxRate));
+
+    [Benchmark]
+    public double PolymorphicScan_1024_CSharp_PolyMix()
+    {
+        var lines = _polyMixLines;
+        double total = 0.0;
+        for (int i = 0; i < lines.Length; i++)
+            total += lines[i].ComputeNet(TaxRate);
+        return total;
+    }
+
+    [Benchmark]
+    [BenchmarkCategory("pr")]
+    public double PolymorphicScan_1024_MicroJit_GdvPolyMix()
+        => _polyMixGdvHandle.InvokeF64WithObject(_polyMixLines, BitConverter.DoubleToInt64Bits(TaxRate));
+
+    // -------------------------------------------------------------------------
+    // 9. Expression-tree struct lowering + physical promotion + O2 compile latency/alloc
     // -------------------------------------------------------------------------
 
     [Benchmark]

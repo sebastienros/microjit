@@ -530,3 +530,248 @@ public sealed class JitForEachArrayExpression : JitExpression
     /// <inheritdoc />
     public override string ToString() => $"ForEachArray<{ElementType.Name}>({Target}, rw={Writable})";
 }
+
+/// <summary>
+/// Tests whether a managed object reference is non-null and has the exact runtime concrete type identified by
+/// <see cref="TypeToken"/> (<c>obj != null &amp;&amp; obj.GetType() == typeof(T)</c>), returning <see cref="JitType.Bool"/>.
+/// </summary>
+public sealed class JitIsExactTypeExpression : JitExpression
+{
+    /// <inheritdoc />
+    public override JitExpressionType NodeType => JitExpressionType.IsExactType;
+
+    /// <inheritdoc />
+    public override JitType Type => JitType.Bool;
+
+    /// <summary>Gets the managed object expression to test.</summary>
+    public JitExpression Target { get; }
+
+    /// <summary>Gets the verified runtime concrete type token tested against <see cref="Target"/>.</summary>
+    public JitTypeToken TypeToken { get; }
+
+    internal JitIsExactTypeExpression(JitExpression target, JitTypeToken typeToken)
+    {
+        Target = target;
+        TypeToken = typeToken;
+    }
+
+    /// <summary>
+    /// Creates a new <see cref="JitIsExactTypeExpression"/> if <paramref name="target"/> changed; otherwise returns this instance.
+    /// </summary>
+    public JitIsExactTypeExpression Update(JitExpression target)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        return ReferenceEquals(target, Target) ? this : JitExpression.IsExactType(target, TypeToken);
+    }
+
+    /// <inheritdoc />
+    protected internal override JitExpression Accept(JitExpressionVisitor visitor) => visitor.VisitIsExactType(this);
+
+    /// <inheritdoc />
+    public override string ToString() => $"IsExactType<{TypeToken.ClrType.Name}>({Target})";
+}
+
+/// <summary>
+/// Asserts that a managed object reference is non-null and has the exact runtime concrete type identified by
+/// <see cref="TypeToken"/>, trapping with <see cref="TrapKind.NullReference"/> if <see langword="null"/> or
+/// <see cref="TrapKind.TypeMismatch"/> if its runtime type differs.
+/// </summary>
+public sealed class JitCheckExactTypeExpression : JitExpression
+{
+    /// <inheritdoc />
+    public override JitExpressionType NodeType => JitExpressionType.CheckExactType;
+
+    /// <inheritdoc />
+    public override JitType Type => JitType.Object;
+
+    /// <summary>Gets the managed object expression to check.</summary>
+    public JitExpression Target { get; }
+
+    /// <summary>Gets the verified runtime concrete type token asserted on <see cref="Target"/>.</summary>
+    public JitTypeToken TypeToken { get; }
+
+    internal JitCheckExactTypeExpression(JitExpression target, JitTypeToken typeToken)
+    {
+        Target = target;
+        TypeToken = typeToken;
+    }
+
+    /// <summary>
+    /// Creates a new <see cref="JitCheckExactTypeExpression"/> if <paramref name="target"/> changed; otherwise returns this instance.
+    /// </summary>
+    public JitCheckExactTypeExpression Update(JitExpression target)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        return ReferenceEquals(target, Target) ? this : JitExpression.CheckExactType(target, TypeToken);
+    }
+
+    /// <inheritdoc />
+    protected internal override JitExpression Accept(JitExpressionVisitor visitor) => visitor.VisitCheckExactType(this);
+
+    /// <inheritdoc />
+    public override string ToString() => $"CheckExactType<{TypeToken.ClrType.Name}>({Target})";
+}
+
+/// <summary>
+/// Evaluates <see cref="Target"/> once, checks whether it is non-null and matches the exact runtime concrete type
+/// <see cref="TypeToken"/>, and executes <see cref="FastPath"/> with a scoped, concrete-typed <see cref="TypedVariable"/>
+/// on hit or <see cref="Fallback"/> on null/type mismatch.
+/// </summary>
+public sealed class JitGuardTypeExpression : JitExpression
+{
+    /// <inheritdoc />
+    public override JitExpressionType NodeType => JitExpressionType.GuardType;
+
+    /// <inheritdoc />
+    public override JitType Type => FastPath.Type;
+
+    /// <summary>Gets the managed object expression to guard.</summary>
+    public JitExpression Target { get; }
+
+    /// <summary>Gets the verified concrete runtime type token expected on the fast path.</summary>
+    public JitTypeToken TypeToken { get; }
+
+    /// <summary>Gets the read-only scoped variable bound to the guarded concrete object inside <see cref="FastPath"/>.</summary>
+    public JitParameterExpression TypedVariable { get; }
+
+    /// <summary>Gets the fast-path expression evaluated when <see cref="Target"/> matches <see cref="TypeToken"/>.</summary>
+    public JitExpression FastPath { get; }
+
+    /// <summary>Gets the fallback expression evaluated when <see cref="Target"/> is <see langword="null"/> or has a different concrete type.</summary>
+    public JitExpression Fallback { get; }
+
+    internal JitGuardTypeExpression(
+        JitExpression target,
+        JitTypeToken typeToken,
+        JitParameterExpression typedVariable,
+        JitExpression fastPath,
+        JitExpression fallback)
+    {
+        Target = target;
+        TypeToken = typeToken;
+        TypedVariable = typedVariable;
+        FastPath = fastPath;
+        Fallback = fallback;
+    }
+
+    /// <summary>
+    /// Creates a new <see cref="JitGuardTypeExpression"/> if any child expression changed; otherwise returns this instance.
+    /// </summary>
+    public JitGuardTypeExpression Update(JitExpression target, JitExpression fastPath, JitExpression fallback)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentNullException.ThrowIfNull(fastPath);
+        ArgumentNullException.ThrowIfNull(fallback);
+        if (ReferenceEquals(target, Target) && ReferenceEquals(fastPath, FastPath) && ReferenceEquals(fallback, Fallback))
+            return this;
+        if (fastPath.Type != fallback.Type)
+            throw new ArgumentException($"GuardType fast path ({fastPath.Type}) and fallback ({fallback.Type}) must have matching types.");
+        return new JitGuardTypeExpression(target, TypeToken, TypedVariable, fastPath, fallback);
+    }
+
+    /// <inheritdoc />
+    protected internal override JitExpression Accept(JitExpressionVisitor visitor) => visitor.VisitGuardType(this);
+
+    /// <inheritdoc />
+    public override string ToString() => $"GuardType<{TypeToken.ClrType.Name}>({Target})";
+}
+
+/// <summary>
+/// Represents a single concrete-type case arm inside a <see cref="JitTypeDispatchExpression"/>.
+/// </summary>
+public sealed class JitTypeCase
+{
+    /// <summary>Gets the verified exact concrete runtime type token matched by this arm.</summary>
+    public JitTypeToken TypeToken { get; }
+
+    /// <summary>Gets the read-only scoped variable bound to the guarded concrete object inside <see cref="Body"/>.</summary>
+    public JitParameterExpression Variable { get; }
+
+    /// <summary>Gets the body expression evaluated when the target object matches <see cref="TypeToken"/>.</summary>
+    public JitExpression Body { get; }
+
+    internal JitTypeCase(JitTypeToken typeToken, JitParameterExpression variable, JitExpression body)
+    {
+        TypeToken = typeToken;
+        Variable = variable;
+        Body = body;
+    }
+
+    /// <summary>
+    /// Creates a new <see cref="JitTypeCase"/> if <paramref name="body"/> changed; otherwise returns this instance.
+    /// </summary>
+    public JitTypeCase Update(JitExpression body)
+    {
+        ArgumentNullException.ThrowIfNull(body);
+        if (ReferenceEquals(body, Body))
+            return this;
+        if (body.Type.IsNonEscapingType())
+            throw new ArgumentException($"TypeCase body cannot return a {body.Type} value.");
+        return new JitTypeCase(TypeToken, Variable, body);
+    }
+
+    /// <inheritdoc />
+    public override string ToString() => $"case {TypeToken.ClrType.Name}: {Body}";
+}
+
+/// <summary>
+/// Multi-way exact-type guarded devirtualization dispatch with optional Tier-0/Tier-1 monomorphic and bimorphic inline-cache
+/// specialization. Evaluates <see cref="Target"/> once, routes <see langword="null"/> and unmatched concrete types to
+/// <see cref="Fallback"/>, and binds a typed read-only variable inside each matching <see cref="JitTypeCase"/>.
+/// </summary>
+public sealed class JitTypeDispatchExpression : JitExpression
+{
+    /// <inheritdoc />
+    public override JitExpressionType NodeType => JitExpressionType.TypeDispatch;
+
+    /// <inheritdoc />
+    public override JitType Type => Fallback.Type;
+
+    /// <summary>Gets the managed object expression to dispatch on.</summary>
+    public JitExpression Target { get; }
+
+    /// <summary>Gets the ordered concrete-type cases.</summary>
+    public System.Collections.Immutable.ImmutableArray<JitTypeCase> Cases { get; }
+
+    /// <summary>Gets the fallback expression evaluated when <see cref="Target"/> is <see langword="null"/> or matches no case.</summary>
+    public JitExpression Fallback { get; }
+
+    /// <summary>
+    /// Gets a value indicating whether Tier-0 type profiling (<see cref="IrOp.ProfileTypeToken"/>) is emitted so
+    /// Tier-1 compilation can hoist the hottest observed concrete type(s) to the front of the guard chain.
+    /// </summary>
+    public bool EnableInlineCache { get; }
+
+    internal JitTypeDispatchExpression(
+        JitExpression target,
+        System.Collections.Immutable.ImmutableArray<JitTypeCase> cases,
+        JitExpression fallback,
+        bool enableInlineCache)
+    {
+        Target = target;
+        Cases = cases;
+        Fallback = fallback;
+        EnableInlineCache = enableInlineCache;
+    }
+
+    /// <summary>
+    /// Creates a new <see cref="JitTypeDispatchExpression"/> if any child changed; otherwise returns this instance.
+    /// </summary>
+    public JitTypeDispatchExpression Update(
+        JitExpression target,
+        System.Collections.Immutable.ImmutableArray<JitTypeCase> cases,
+        JitExpression fallback)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentNullException.ThrowIfNull(fallback);
+        if (ReferenceEquals(target, Target) && cases == Cases && ReferenceEquals(fallback, Fallback))
+            return this;
+        return JitExpression.TypeDispatch(target, fallback, cases, EnableInlineCache);
+    }
+
+    /// <inheritdoc />
+    protected internal override JitExpression Accept(JitExpressionVisitor visitor) => visitor.VisitTypeDispatch(this);
+
+    /// <inheritdoc />
+    public override string ToString() => $"TypeDispatch({Target}, {Cases.Length} cases, ic={EnableInlineCache})";
+}

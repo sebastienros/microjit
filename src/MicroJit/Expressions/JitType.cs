@@ -442,6 +442,20 @@ public enum JitExpressionType
 
     /// <summary>Bounds-checked loop over every element of a managed single-dimensional array <c>T[]</c> (<see cref="JitForEachArrayExpression"/>).</summary>
     ForEachArray,
+
+    // --- Guarded Devirtualization & Inline-Cached Type Dispatch ---
+
+    /// <summary>Exact runtime type identity test returning <see cref="JitType.Bool"/> (<c>obj != null &amp;&amp; obj.GetType() == typeof(T)</c>; <see cref="JitIsExactTypeExpression"/>).</summary>
+    IsExactType,
+
+    /// <summary>Asserts an exact runtime concrete type, trapping with <see cref="TrapKind.TypeMismatch"/> on mismatch (<see cref="JitCheckExactTypeExpression"/>).</summary>
+    CheckExactType,
+
+    /// <summary>Single-type guarded fast path with fallback branch (<see cref="JitGuardTypeExpression"/>).</summary>
+    GuardType,
+
+    /// <summary>Multi-type guarded dispatch with optional Tier-0/Tier-1 monomorphic/bimorphic inline cache (<see cref="JitTypeDispatchExpression"/>).</summary>
+    TypeDispatch,
 }
 
 /// <summary>

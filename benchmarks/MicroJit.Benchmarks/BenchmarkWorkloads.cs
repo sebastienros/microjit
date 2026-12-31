@@ -28,6 +28,7 @@ internal static class BenchmarkWorkloads
     public static IrModule StructOrderTransform { get; } = DotNetInteropBenchmarks.BuildStructOrderTransformIr();
     public static IrModule PromotedVec2 { get; } = DotNetInteropBenchmarks.BuildPromotedVec2Ir();
     public static IrModule ClassOrderScan { get; } = DotNetInteropBenchmarks.BuildClassOrderScanIr();
+    public static IrModule PolymorphicOrderScan { get; } = DotNetInteropBenchmarks.BuildPolymorphicOrderScanIr();
 
     public static byte[] ChecksumBuffer4KB { get; } = BuildChecksumBuffer(4096);
     public static char[] LogCorpus50KB { get; } = BuildLogCorpus(25_600); // 25,600 UTF-16 chars (~50 KB)
@@ -54,6 +55,7 @@ internal static class BenchmarkWorkloads
         ("StructOrderTransform", StructOrderTransform),
         ("PromotedVec2", PromotedVec2),
         ("ClassOrderScan", ClassOrderScan),
+        ("PolymorphicOrderScan", PolymorphicOrderScan),
     ];
 
     public static void VerifyParityF64(string name, double actual, double expected)

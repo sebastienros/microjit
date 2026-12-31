@@ -150,6 +150,10 @@ internal static class DirectF64AbiAnalyzer
                 case IrOp.ObjStoreF32:
                 case IrOp.ObjStoreF64:
                 case IrOp.ObjSliceWindow:
+                case IrOp.ObjLoadTypeToken:
+                case IrOp.CheckExactType:
+                case IrOp.GuardTypeToken:
+                case IrOp.ProfileTypeToken:
                 case IrOp.DataLen:
                 case IrOp.DataLoadU8:
                 case IrOp.DataLoadU16:
@@ -313,6 +317,7 @@ internal static class DirectF64AbiAnalyzer
 
                 case IrOp.BranchIfTrue:
                 case IrOp.BranchIfFalse:
+                case IrOp.GuardTypeToken:
                     if (IsBackwardOrInvalid(seen, ins.Src1, labelCount))
                         return false;
                     break;
@@ -414,6 +419,7 @@ internal static class DirectF64AbiAnalyzer
                     break;
                 case IrOp.BranchIfTrue:
                 case IrOp.BranchIfFalse:
+                case IrOp.GuardTypeToken:
                     if (IsBackwardOrInvalid(seen, ins.Src1, labelCount))
                         return true;
                     break;
@@ -443,6 +449,7 @@ internal static class DirectF64AbiAnalyzer
     private static bool IsObjPtrOp(IrOp op)
         => op is IrOp.ConstNullObj or IrOp.EqObj or IrOp.NeObj or IrOp.SelectObj
             or IrOp.CheckNotNull
+            or IrOp.ObjLoadTypeToken or IrOp.CheckExactType or IrOp.GuardTypeToken or IrOp.ProfileTypeToken
             or IrOp.ObjLoadU8 or IrOp.ObjLoadU16 or IrOp.ObjLoadI32 or IrOp.ObjLoadI64
             or IrOp.ObjLoadF32 or IrOp.ObjLoadF64 or IrOp.ObjLoadObj
             or IrOp.ObjStoreU8 or IrOp.ObjStoreU16 or IrOp.ObjStoreI32 or IrOp.ObjStoreI64
@@ -761,6 +768,7 @@ internal static class DirectF64AbiAnalyzer
 
                     case IrOp.BranchIfTrue:
                     case IrOp.BranchIfFalse:
+                    case IrOp.GuardTypeToken:
                         if ((uint)ins.Src1 >= (uint)labelCount || labelPos[ins.Src1] <= i)
                             hasBackwardBranch = true;
                         break;
@@ -781,7 +789,7 @@ internal static class DirectF64AbiAnalyzer
                 }
 
                 if (inEntryBlock && ins.Op is IrOp.Label or IrOp.Jump or IrOp.BranchIfTrue or IrOp.BranchIfFalse
-                    or IrOp.Switch or IrOp.Return or IrOp.Trap or IrOp.TailCallLocal)
+                    or IrOp.GuardTypeToken or IrOp.Switch or IrOp.Return or IrOp.Trap or IrOp.TailCallLocal)
                 {
                     inEntryBlock = false;
                 }
@@ -931,7 +939,7 @@ internal static class DirectF64AbiAnalyzer
         for (int i = 1; i < n; i++)
         {
             var prevOp = instrs[i - 1].Op;
-            bool prevTerm = prevOp is IrOp.Jump or IrOp.BranchIfTrue or IrOp.BranchIfFalse
+            bool prevTerm = prevOp is IrOp.Jump or IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.GuardTypeToken
                 or IrOp.Switch or IrOp.Return or IrOp.Trap or IrOp.TailCallLocal;
             if (instrs[i].Op == IrOp.Label || prevTerm)
                 blockCount++;
@@ -988,6 +996,7 @@ internal static class DirectF64AbiAnalyzer
                         break;
                     case IrOp.BranchIfTrue:
                     case IrOp.BranchIfFalse:
+                    case IrOp.GuardTypeToken:
                         if (edgeIdx == 0)
                         {
                             if (b + 1 < blockCount) nextTarget = b + 1;

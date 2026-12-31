@@ -110,7 +110,10 @@ internal static unsafe class IrInterpreter
         long arg2,
         long arg3,
         in InterpreterObjArgs8 objArgs,
-        out object? objReturn)
+        out object? objReturn,
+        NativeTypeProfileSlot* typeProfiles = null,
+        int typeProfileCount = 0,
+        long* deoptCounters = null)
     {
         if (ctx->RecursionDepth >= ctx->MaxRecursionDepth)
         {
@@ -122,7 +125,7 @@ internal static unsafe class IrInterpreter
         ctx->RecursionDepth++;
         try
         {
-            return ExecuteFunction(module, module.Functions[funcIndex], ctx, host, arg0, arg1, arg2, arg3, in objArgs, out objReturn);
+            return ExecuteFunction(module, module.Functions[funcIndex], ctx, host, arg0, arg1, arg2, arg3, in objArgs, out objReturn, typeProfiles, typeProfileCount, deoptCounters);
         }
         finally
         {
@@ -158,7 +161,10 @@ internal static unsafe class IrInterpreter
         long arg2,
         long arg3,
         in InterpreterObjArgs8 objArgs,
-        out object? objReturn)
+        out object? objReturn,
+        NativeTypeProfileSlot* typeProfiles,
+        int typeProfileCount,
+        long* deoptCounters)
     {
         objReturn = null;
         long arg4 = ctx->ExtraArg4;
@@ -578,6 +584,38 @@ internal static unsafe class IrInterpreter
                     SetObj(ref objValues, fn.ValueTypes.Length, ins.Dest, o);
                     break;
                 }
+                case IrOp.ObjLoadTypeToken:
+                    values[ins.Dest] = (long)ClrObjectLayout.GetRuntimeTypeToken(objValues![ins.Src0]!);
+                    break;
+                case IrOp.CheckExactType:
+                {
+                    object o = objValues![ins.Src0]!;
+                    if ((long)ClrObjectLayout.GetRuntimeTypeToken(o) != ins.Imm)
+                    {
+                        ctx->TrapCode = (int)TrapKind.TypeMismatch;
+                        return 0;
+                    }
+                    SetObj(ref objValues, fn.ValueTypes.Length, ins.Dest, o);
+                    break;
+                }
+                case IrOp.GuardTypeToken:
+                {
+                    object o = objValues![ins.Src0]!;
+                    if ((long)ClrObjectLayout.GetRuntimeTypeToken(o) != ins.Imm)
+                        ip = labelIp[ins.Src1];
+                    break;
+                }
+                case IrOp.ProfileTypeToken:
+                {
+                    if (typeProfiles != null && (uint)ins.Aux < (uint)typeProfileCount)
+                    {
+                        nint mt = ClrObjectLayout.GetRuntimeTypeToken(objValues![ins.Src0]!);
+                        NativeTypeProfileSlot.RecordSample(typeProfiles + ins.Aux, mt, isMiss: ins.Src1 != 0);
+                        if (ins.Src1 != 0 && deoptCounters != null)
+                            deoptCounters[fn.Id]--;
+                    }
+                    break;
+                }
                 case IrOp.ObjLoadU8:
                     values[ins.Dest] = GetObjFieldRef(objValues![ins.Src0]!, ins.Imm);
                     break;
@@ -938,7 +976,7 @@ internal static unsafe class IrInterpreter
                                 callObjArgs.Set(a, objValues[argIds[a]]);
                         }
                     }
-                    long res = Execute(module, ins.Aux, ctx, host, ca0, ca1, ca2, ca3, in callObjArgs, out object? calleeObjRet);
+                    long res = Execute(module, ins.Aux, ctx, host, ca0, ca1, ca2, ca3, in callObjArgs, out object? calleeObjRet, typeProfiles, typeProfileCount, deoptCounters);
                     if (ctx->TrapCode != 0) return 0;
                     if (ins.Dest >= 0)
                     {

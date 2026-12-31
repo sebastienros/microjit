@@ -238,7 +238,8 @@ internal static class Arm64BaselineCompiler
                     asm.BindLabel(funcEntryLabels[i]);
                     CompileFunction(
                         asm, module, fn, funcEntryLabels, unmanagedHelpers, isCallLocalTarget: true,
-                        fnOpt, config.IndirectCrossFunctionCalls, tierCounter);
+                        fnOpt, config.IndirectCrossFunctionCalls, tierCounter,
+                        config.TypeProfilesAddress, config.GetDeoptCounterAddress(i));
                 }
 
                 asm.Align(fnAlign);
@@ -253,7 +254,8 @@ internal static class Arm64BaselineCompiler
                 asm.BindLabel(funcEntryLabels[i]);
                 CompileFunction(
                     asm, module, fn, funcEntryLabels, unmanagedHelpers, isCallLocalTarget,
-                    fnOpt, config.IndirectCrossFunctionCalls, tierCounter);
+                    fnOpt, config.IndirectCrossFunctionCalls, tierCounter,
+                    config.TypeProfilesAddress, config.GetDeoptCounterAddress(i));
             }
 
             if (fnOpt.BatchSimd == BatchSimdMode.Eager
@@ -281,7 +283,9 @@ internal static class Arm64BaselineCompiler
         bool isCallLocalTarget,
         nint[]? unmanagedHelpers = null,
         bool indirectCrossFunctionCalls = true,
-        nint tierCounterAddress = 0)
+        nint tierCounterAddress = 0,
+        nint typeProfilesAddress = 0,
+        nint deoptCounterAddress = 0)
     {
         var fn = module.Functions[funcIndex];
         var asm = new Arm64Assembler(Math.Max(256, fn.Instructions.Length * 8));
@@ -309,7 +313,8 @@ internal static class Arm64BaselineCompiler
                 asm.BindLabel(funcEntryLabels[funcIndex]);
                 CompileFunction(
                     asm, module, fn, funcEntryLabels, unmanagedHelpers, isCallLocalTarget: true,
-                    opt, indirectCrossFunctionCalls, tierCounterAddress);
+                    opt, indirectCrossFunctionCalls, tierCounterAddress,
+                    typeProfilesAddress, deoptCounterAddress);
             }
 
             if (asm.Position > 0) asm.Align(fnAlign);
@@ -322,7 +327,8 @@ internal static class Arm64BaselineCompiler
             asm.BindLabel(funcEntryLabels[funcIndex]);
             CompileFunction(
                 asm, module, fn, funcEntryLabels, unmanagedHelpers, isCallLocalTarget,
-                opt, indirectCrossFunctionCalls, tierCounterAddress);
+                opt, indirectCrossFunctionCalls, tierCounterAddress,
+                typeProfilesAddress, deoptCounterAddress);
         }
 
         if (opt.BatchSimd == BatchSimdMode.Eager
@@ -467,7 +473,9 @@ internal static class Arm64BaselineCompiler
         bool isCallLocalTarget,
         OptimizationOptions opt,
         bool indirectCrossFunctionCalls,
-        nint tierCounterAddress)
+        nint tierCounterAddress,
+        nint typeProfilesAddress = 0,
+        nint deoptCounterAddress = 0)
     {
         bool isO0 = opt.RegisterAllocation == RegisterAllocationMode.None;
         bool isLinearScan = opt.RegisterAllocation == RegisterAllocationMode.LinearScan;
@@ -521,7 +529,7 @@ internal static class Arm64BaselineCompiler
                         if (isLinearScan) (backEdges ??= new List<(int, int)>(4)).Add((lp, i));
                     }
                 }
-                else if (ins.Op is IrOp.BranchIfTrue or IrOp.BranchIfFalse)
+                else if (ins.Op is IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.GuardTypeToken)
                 {
                     int lp = labelPos[ins.Src1];
                     if (lp >= 0 && lp <= i)
@@ -641,7 +649,7 @@ internal static class Arm64BaselineCompiler
 
             if (!barrierPrefix.IsEmpty)
             {
-                // Conditional branches (BranchIfTrue/BranchIfFalse) are NOT barriers: any value used at or after a branch
+                // Conditional branches (BranchIfTrue/BranchIfFalse/GuardTypeToken) are NOT barriers: any value used at or after a branch
                 // target Label crosses that Label (which IS a barrier) and is still homed, while fallthrough-only values
                 // (such as ValWindow across chained char checks) stay in registers without spilling.
                 bool isBarrier = isCall || ins.Op is IrOp.Label or IrOp.Jump or IrOp.Switch or IrOp.TailCallLocal or IrOp.Return or IrOp.Trap;
@@ -655,7 +663,7 @@ internal static class Arm64BaselineCompiler
 
             if (inEntryBlock)
             {
-                if (ins.Op is IrOp.Label or IrOp.Jump or IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.Switch or IrOp.Return or IrOp.Trap or IrOp.TailCallLocal)
+                if (ins.Op is IrOp.Label or IrOp.Jump or IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.GuardTypeToken or IrOp.Switch or IrOp.Return or IrOp.Trap or IrOp.TailCallLocal)
                 {
                     inEntryBlock = false;
                 }
@@ -693,11 +701,12 @@ internal static class Arm64BaselineCompiler
                 case IrOp.ConstI32: case IrOp.ConstI64: case IrOp.ConstF32: case IrOp.ConstF64: case IrOp.ConstNullObj:
                 case IrOp.BufLen: case IrOp.DataLen: case IrOp.CheckFuel: case IrOp.Trap: case IrOp.Nop:
                     break;
-                case IrOp.BranchIfTrue: case IrOp.BranchIfFalse: case IrOp.Switch: case IrOp.Return:
+                case IrOp.BranchIfTrue: case IrOp.BranchIfFalse: case IrOp.GuardTypeToken: case IrOp.Switch: case IrOp.Return:
                 case IrOp.CheckBufWindow:
                 case IrOp.WindowLoadU8: case IrOp.WindowLoadU16: case IrOp.WindowLoadI32: case IrOp.WindowLoadI64:
                 case IrOp.WindowLoadF32: case IrOp.WindowLoadF64: case IrOp.WindowLoadObj:
                 case IrOp.CheckNotNull:
+                case IrOp.ObjLoadTypeToken: case IrOp.CheckExactType: case IrOp.ProfileTypeToken:
                 case IrOp.ObjLoadU8: case IrOp.ObjLoadU16: case IrOp.ObjLoadI32: case IrOp.ObjLoadI64:
                 case IrOp.ObjLoadF32: case IrOp.ObjLoadF64: case IrOp.ObjLoadObj:
                     MarkUse(ins.Src0, i, vals, lastUseIndex, valWeights, curWeight);
@@ -1096,11 +1105,12 @@ internal static class Arm64BaselineCompiler
                     case IrOp.ConstI32: case IrOp.ConstI64: case IrOp.ConstF32: case IrOp.ConstF64: case IrOp.ConstNullObj:
                     case IrOp.BufLen: case IrOp.DataLen: case IrOp.CheckFuel: case IrOp.Trap: case IrOp.Nop:
                         break;
-                    case IrOp.BranchIfTrue: case IrOp.BranchIfFalse: case IrOp.Switch: case IrOp.Return:
+                    case IrOp.BranchIfTrue: case IrOp.BranchIfFalse: case IrOp.GuardTypeToken: case IrOp.Switch: case IrOp.Return:
                     case IrOp.CheckBufWindow:
                     case IrOp.WindowLoadU8: case IrOp.WindowLoadU16: case IrOp.WindowLoadI32: case IrOp.WindowLoadI64:
                     case IrOp.WindowLoadF32: case IrOp.WindowLoadF64: case IrOp.WindowLoadObj:
                     case IrOp.CheckNotNull:
+                    case IrOp.ObjLoadTypeToken: case IrOp.CheckExactType: case IrOp.ProfileTypeToken:
                     case IrOp.ObjLoadU8: case IrOp.ObjLoadU16: case IrOp.ObjLoadI32: case IrOp.ObjLoadI64:
                     case IrOp.ObjLoadF32: case IrOp.ObjLoadF64: case IrOp.ObjLoadObj:
                         ReleaseGprTracking(ins.Src0, i, valCount, isTrackedLive, lastUseIndex, ref curLiveGprs);
@@ -1390,6 +1400,7 @@ internal static class Arm64BaselineCompiler
         int lblTrapDataOob = asm.CreateLabel();
         int lblTrapFuel = asm.CreateLabel();
         int lblTrapNullRef = asm.CreateLabel();
+        int lblTrapTypeMismatch = asm.CreateLabel();
 
         var gprOwner = cacheGprs.Length == 0 ? Array.Empty<int>() : new int[cacheGprs.Length];
         var fpOwner = cacheFps.Length == 0 ? Array.Empty<int>() : new int[cacheFps.Length];
@@ -3954,6 +3965,140 @@ internal static class Arm64BaselineCompiler
                     DefineGprResult(ins.Dest, objReg, true);
                     break;
                 }
+                case IrOp.ObjLoadTypeToken:
+                {
+                    var (b, off) = PrepareWindowAddr(ins.Src0, ClrObjectLayout.TypeTokenOffset, 8);
+                    asm.Ldr64(Tmp0, b, off);
+                    DefineGprResult(ins.Dest, Tmp0, true);
+                    break;
+                }
+                case IrOp.CheckExactType:
+                {
+                    var objReg = GetGprOrLoad(ins.Src0, Tmp3, true);
+                    int off = ClrObjectLayout.TypeTokenOffset;
+                    if (off >= 0 && (off & 7) == 0 && (off >> 3) <= 4095)
+                    {
+                        asm.Ldr64(Tmp0, objReg, off);
+                    }
+                    else
+                    {
+                        asm.MovImm64(TmpAddr, off);
+                        asm.Add(true, TmpAddr, objReg, TmpAddr);
+                        asm.Ldr64(Tmp0, TmpAddr, 0);
+                    }
+                    asm.MovImm64(Tmp1, ins.Imm);
+                    asm.Cmp(true, Tmp0, Tmp1);
+                    asm.BCond(Arm64Cond.Ne, lblTrapTypeMismatch);
+                    DefineGprResult(ins.Dest, objReg, true);
+                    break;
+                }
+                case IrOp.GuardTypeToken:
+                {
+                    stillInDominatingEntry = false;
+                    var objReg = GetGprOrLoad(ins.Src0, Tmp3, true);
+                    int off = ClrObjectLayout.TypeTokenOffset;
+                    if (off >= 0 && (off & 7) == 0 && (off >> 3) <= 4095)
+                    {
+                        asm.Ldr64(Tmp0, objReg, off);
+                    }
+                    else
+                    {
+                        asm.MovImm64(TmpAddr, off);
+                        asm.Add(true, TmpAddr, objReg, TmpAddr);
+                        asm.Ldr64(Tmp0, TmpAddr, 0);
+                    }
+                    asm.MovImm64(Tmp1, ins.Imm);
+                    asm.Cmp(true, Tmp0, Tmp1);
+                    asm.BCond(Arm64Cond.Ne, irLabels[ins.Src1]);
+                    break;
+                }
+                case IrOp.ProfileTypeToken:
+                {
+                    if (typeProfilesAddress != 0)
+                    {
+                        var objReg = GetGprOrLoad(ins.Src0, Tmp3, true);
+                        int off = ClrObjectLayout.TypeTokenOffset;
+                        if (off >= 0 && (off & 7) == 0 && (off >> 3) <= 4095)
+                        {
+                            asm.Ldr64(Tmp0, objReg, off);
+                        }
+                        else
+                        {
+                            asm.MovImm64(TmpAddr, off);
+                            asm.Add(true, TmpAddr, objReg, TmpAddr);
+                            asm.Ldr64(Tmp0, TmpAddr, 0);
+                        }
+                        nint slotAddr = typeProfilesAddress + (nint)ins.Aux * NativeTypeProfileSlot.StructSize;
+                        asm.MovImm64(Tmp1, slotAddr);
+
+                        if (ins.Src1 != 0)
+                        {
+                            asm.Ldr64(Tmp2, Tmp1, NativeTypeProfileSlot.OffsetMissCount);
+                            asm.AddImm64(Tmp2, Tmp2, 1);
+                            asm.Str64(Tmp2, Tmp1, NativeTypeProfileSlot.OffsetMissCount);
+                            if (deoptCounterAddress != 0)
+                            {
+                                asm.MovImm64(Tmp3, deoptCounterAddress);
+                                asm.Ldr64(Tmp2, Tmp3, 0);
+                                asm.SubImm64(Tmp2, Tmp2, 1);
+                                asm.Str64(Tmp2, Tmp3, 0);
+                            }
+                        }
+
+                        int lblCheckT0Zero = asm.CreateLabel();
+                        int lblCheckT1 = asm.CreateLabel();
+                        int lblCheckT1Zero = asm.CreateLabel();
+                        int lblMarkMega = asm.CreateLabel();
+                        int lblDone = asm.CreateLabel();
+
+                        asm.Ldr64(Tmp2, Tmp1, NativeTypeProfileSlot.OffsetToken0);
+                        asm.Cmp(true, Tmp2, Tmp0);
+                        asm.BCond(Arm64Cond.Ne, lblCheckT0Zero);
+                        asm.Ldr64(Tmp2, Tmp1, NativeTypeProfileSlot.OffsetCount0);
+                        asm.AddImm64(Tmp2, Tmp2, 1);
+                        asm.Str64(Tmp2, Tmp1, NativeTypeProfileSlot.OffsetCount0);
+                        asm.B(lblDone);
+
+                        asm.BindLabel(lblCheckT0Zero);
+                        asm.Cbnz(true, Tmp2, lblCheckT1);
+                        asm.Str64(Tmp0, Tmp1, NativeTypeProfileSlot.OffsetToken0);
+                        asm.Ldr64(Tmp2, Tmp1, NativeTypeProfileSlot.OffsetCount0);
+                        asm.AddImm64(Tmp2, Tmp2, 1);
+                        asm.Str64(Tmp2, Tmp1, NativeTypeProfileSlot.OffsetCount0);
+                        asm.B(lblDone);
+
+                        asm.BindLabel(lblCheckT1);
+                        asm.Ldr64(Tmp2, Tmp1, NativeTypeProfileSlot.OffsetToken1);
+                        asm.Cmp(true, Tmp2, Tmp0);
+                        asm.BCond(Arm64Cond.Ne, lblCheckT1Zero);
+                        asm.Ldr64(Tmp2, Tmp1, NativeTypeProfileSlot.OffsetCount1);
+                        asm.AddImm64(Tmp2, Tmp2, 1);
+                        asm.Str64(Tmp2, Tmp1, NativeTypeProfileSlot.OffsetCount1);
+                        asm.B(lblDone);
+
+                        asm.BindLabel(lblCheckT1Zero);
+                        asm.Cbnz(true, Tmp2, lblMarkMega);
+                        asm.Str64(Tmp0, Tmp1, NativeTypeProfileSlot.OffsetToken1);
+                        asm.Ldr64(Tmp2, Tmp1, NativeTypeProfileSlot.OffsetCount1);
+                        asm.AddImm64(Tmp2, Tmp2, 1);
+                        asm.Str64(Tmp2, Tmp1, NativeTypeProfileSlot.OffsetCount1);
+                        asm.B(lblDone);
+
+                        asm.BindLabel(lblMarkMega);
+                        asm.MovImm64(Tmp2, NativeTypeProfileSlot.MegamorphicSentinel);
+                        asm.Str64(Tmp2, Tmp1, NativeTypeProfileSlot.OffsetToken1);
+                        asm.Ldr64(Tmp2, Tmp1, NativeTypeProfileSlot.OffsetCount1);
+                        asm.AddImm64(Tmp2, Tmp2, 1);
+                        asm.Str64(Tmp2, Tmp1, NativeTypeProfileSlot.OffsetCount1);
+
+                        asm.BindLabel(lblDone);
+                    }
+                    else
+                    {
+                        FreeValueIfDead(ins.Src0);
+                    }
+                    break;
+                }
                 case IrOp.ObjLoadU8:
                 {
                     var (b, off) = PrepareWindowAddr(ins.Src0, (int)ins.Imm, 1);
@@ -4596,7 +4741,8 @@ internal static class Arm64BaselineCompiler
             + (asm.IsLabelReferenced(lblTrapBufOob) ? 1 : 0)
             + (asm.IsLabelReferenced(lblTrapDataOob) ? 1 : 0)
             + (asm.IsLabelReferenced(lblTrapFuel) ? 1 : 0)
-            + (asm.IsLabelReferenced(lblTrapNullRef) ? 1 : 0);
+            + (asm.IsLabelReferenced(lblTrapNullRef) ? 1 : 0)
+            + (asm.IsLabelReferenced(lblTrapTypeMismatch) ? 1 : 0);
 
         if (opt.ShareTrapStubs && referencedDecTraps >= 2)
         {
@@ -4622,6 +4768,7 @@ internal static class Arm64BaselineCompiler
             EmitCompactTrapStub(lblTrapDataOob, TrapKind.DataOutOfBounds);
             EmitCompactTrapStub(lblTrapFuel, TrapKind.FuelExhausted);
             EmitCompactTrapStub(lblTrapNullRef, TrapKind.NullReference);
+            EmitCompactTrapStub(lblTrapTypeMismatch, TrapKind.TypeMismatch);
         }
         else
         {
@@ -4633,6 +4780,7 @@ internal static class Arm64BaselineCompiler
             EmitTrapStub(lblTrapDataOob, TrapKind.DataOutOfBounds, true);
             EmitTrapStub(lblTrapFuel, TrapKind.FuelExhausted, true);
             EmitTrapStub(lblTrapNullRef, TrapKind.NullReference, true);
+            EmitTrapStub(lblTrapTypeMismatch, TrapKind.TypeMismatch, true);
         }
 
         // --- Switch Jump Tables ---

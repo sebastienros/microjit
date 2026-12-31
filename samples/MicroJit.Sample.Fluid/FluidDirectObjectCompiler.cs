@@ -32,9 +32,16 @@ public sealed class FluidModelSchema
         FluidModelSchema? ChildSchema,
         ClrArrayLayout ArrayLayout);
 
+    internal readonly record struct PolymorphicVariant(
+        JitTypeToken TypeToken,
+        FluidModelSchema Schema);
+
     private readonly Dictionary<string, MemberBinding> _members = new(StringComparer.Ordinal);
+    private List<PolymorphicVariant>? _variants;
 
     internal bool TryGetMember(string name, out MemberBinding binding) => _members.TryGetValue(name, out binding);
+    internal bool IsPolymorphic => _variants is { Count: > 0 };
+    internal IReadOnlyList<PolymorphicVariant>? Variants => _variants;
 
     public FluidModelSchema AddInt32(string templateName, JitField field)
     {
@@ -68,11 +75,30 @@ public sealed class FluidModelSchema
         _members[templateName] = new MemberBinding(MemberKind.Array, field, elementSchema, ClrObjectLayout.GetArrayLayout<TElement>());
         return this;
     }
+
+    /// <summary>
+    /// Registers a concrete runtime class variant for a polymorphic interface, base-class, or <see cref="object"/>
+    /// template schema. Lowered to guarded devirtualization (<see cref="IrOp.ProfileTypeToken"/> + <see cref="IrOp.GuardTypeToken"/>)
+    /// with zero reflection and Tier-1 monomorphic/bimorphic inline-cache hoisting.
+    /// </summary>
+    public FluidModelSchema AddPolymorphicVariant<TConcrete>(FluidModelSchema variantSchema)
+        where TConcrete : class, new()
+        => AddPolymorphicVariant((JitTypeToken)ClrObjectLayout.GetExactTypeToken<TConcrete>(), variantSchema);
+
+    public FluidModelSchema AddPolymorphicVariant(JitTypeToken typeToken, FluidModelSchema variantSchema)
+    {
+        if (!typeToken.IsValid)
+            throw new ArgumentException("Variant type token is invalid.", nameof(typeToken));
+        _variants ??= new List<PolymorphicVariant>(4);
+        _variants.Add(new PolymorphicVariant(typeToken, variantSchema));
+        return this;
+    }
 }
 
 /// <summary>
-/// Phase 2 NativeAOT-compatible Fluid Liquid template compiler targeting MicroJit cooperative-GC
-/// <see cref="IrType.ObjPtr"/> instructions directly.
+/// Phase 2 &amp; Phase 3 NativeAOT-compatible Fluid Liquid template compiler targeting MicroJit cooperative-GC
+/// <see cref="IrType.ObjPtr"/> instructions directly — including zero-reflection guarded devirtualization
+/// (<see cref="IrOp.GuardTypeToken"/>) and Tier-0/Tier-1 inline-cache specialization for heterogeneous interface/base-class arrays.
 ///
 /// Reads .NET class properties, nested objects, managed <see cref="string"/> characters (4-char 64-bit bulk
 /// <c>ObjSliceWindow</c> copies + inline native ASCII <c>upcase</c>/<c>downcase</c>), and <c>T[]</c> array loops
@@ -115,7 +141,8 @@ public static class FluidDirectObjectCompiler
     public static CompiledDirectFluidTemplate<TModel> Compile<TModel>(
         IFluidTemplate template,
         FluidModelSchema rootSchema,
-        JitBackendKind backend = JitBackendKind.NativeJit)
+        JitBackendKind backend = JitBackendKind.NativeJit,
+        TieringOptions? tiering = null)
         where TModel : class
     {
         if (template is not FluidTemplate fluidTemplate)
@@ -134,6 +161,7 @@ public static class FluidDirectObjectCompiler
         fn.StoreLocal(locPos, fn.ConstI32(0));
 
         var ctx = new DirectLoweringContext(
+            mb,
             fn,
             bufOut,
             locPos,
@@ -152,11 +180,13 @@ public static class FluidDirectObjectCompiler
         {
             Backend = backend,
             Optimization = OptimizationLevel.O2,
+            Tiering = tiering ?? TieringOptions.Disabled,
         });
         return new CompiledDirectFluidTemplate<TModel>(compiled, compiled.GetFunction("render_direct"));
     }
 
     private sealed record DirectLoweringContext(
+        IrModuleBuilder ModuleBuilder,
         IrFunctionBuilder Fn,
         BufferId BufOut,
         LocalI32 LocPos,
@@ -298,8 +328,38 @@ public static class FluidDirectObjectCompiler
                         layout.ElementSize,
                         writable: false,
                         allowObjLoad: true);
-                    fn.StoreLocal(locElem, fn.WindowLoadObj(win, 0));
-                    EmitStatements(ctx, forStmt.Statements);
+                    var elemObj = fn.WindowLoadObj(win, 0);
+
+                    if (binding.ChildSchema.IsPolymorphic && binding.ChildSchema.Variants is { Count: > 0 } variants)
+                    {
+                        var lblElemDone = fn.DefineLabel();
+                        fn.BranchIfTrue(fn.Eq(elemObj, fn.ConstNullObj()), lblElemDone);
+                        var elemNonNull = fn.CheckNotNull(elemObj);
+                        // Store BEFORE ProfileTypeToken so GuardTypeToken immediately follows ProfileTypeToken
+                        // and Tier-1 PGO monomorphic/bimorphic inline-cache arm hoisting triggers cleanly.
+                        fn.StoreLocal(locElem, elemNonNull);
+                        int siteId = ctx.ModuleBuilder.AllocateTypeProfileSite();
+                        fn.ProfileTypeToken(elemNonNull, siteId);
+
+                        for (int vi = 0; vi < variants.Count; vi++)
+                        {
+                            var variant = variants[vi];
+                            var lblNextVariant = fn.DefineLabel();
+                            fn.GuardTypeToken(elemNonNull, variant.TypeToken.TokenValue, lblNextVariant);
+                            ctx.ObjVars[forStmt.Identifier] = (locElem, variant.Schema);
+                            EmitStatements(ctx, forStmt.Statements);
+                            fn.Jump(lblElemDone);
+                            fn.MarkLabel(lblNextVariant);
+                        }
+
+                        fn.MarkLabel(lblElemDone);
+                    }
+                    else
+                    {
+                        fn.StoreLocal(locElem, elemObj);
+                        EmitStatements(ctx, forStmt.Statements);
+                    }
+
                     fn.StoreLocal(locIdx, fn.Add(idx, fn.ConstI32(1)));
                 },
                 fuelPerIteration: 1);

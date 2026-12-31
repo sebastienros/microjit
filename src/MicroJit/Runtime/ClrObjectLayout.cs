@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
@@ -19,8 +21,8 @@ public readonly record struct ClrArrayLayout(
 
 /// <summary>
 /// Zero-reflection, NativeAOT-safe runtime layout prober for CLR managed heap objects (<c>class</c>, <see cref="string"/>,
-/// and <c>T[]</c>). All offsets are dynamically measured and cross-verified against live instances once at startup
-/// with zero hardcoded CLR internal constants.
+/// and <c>T[]</c>). All offsets and exact type-identity headers (<c>MethodTable*</c> / <c>EEType*</c>) are dynamically
+/// measured and cross-verified against live instances once at startup with zero hardcoded CLR internal constants.
 /// </summary>
 /// <remarks>
 /// Offsets are measured relative to the managed object reference address (where the runtime's <c>MethodTable*</c> /
@@ -41,8 +43,32 @@ public static unsafe class ClrObjectLayout
         public byte Data;
     }
 
+    private sealed class TypeProbeSealedA { public int A = 1; }
+    private class TypeProbeBase { public int B = 2; }
+    private sealed class TypeProbeDerived : TypeProbeBase { public int D = 3; }
+
+    private readonly struct TypeTokenProbeResult
+    {
+        public readonly bool IsSupported;
+        public readonly int Offset;
+        public readonly nint StringToken;
+
+        public TypeTokenProbeResult(bool isSupported, int offset, nint stringToken)
+        {
+            IsSupported = isSupported;
+            Offset = offset;
+            StringToken = stringToken;
+        }
+    }
+
+    private static readonly ConcurrentDictionary<nint, WeakReference<Type>> s_tokenToType = new();
+    private static readonly ConcurrentDictionary<Type, nint> s_fallbackTypeTokens = new();
+    private static long s_nextFallbackToken = 0x4000_0000L;
+
     private static readonly int s_objectDataOffset = MeasureObjectDataOffset();
     private static readonly (int LengthOffset, int FirstCharOffset) s_stringLayout = MeasureStringLayout(s_objectDataOffset);
+    private static readonly TypeTokenProbeResult s_typeTokenProbe = ProbeTypeTokenLayout(s_objectDataOffset);
+    private static readonly JitTypeToken<string> s_stringTypeToken = InitializeStringTypeToken();
 
     /// <summary>
     /// Gets the runtime-verified byte offset from a managed object reference address to its first instance data byte
@@ -66,12 +92,115 @@ public static unsafe class ClrObjectLayout
     public static int ReferenceSize => IntPtr.Size;
 
     /// <summary>
+    /// Gets a value indicating whether direct native reading of the managed object header type-identity pointer
+    /// (<c>*(nint*)(objPtr + TypeTokenOffset)</c>) was verified against distinct sealed, derived, string, and array probes at startup.
+    /// </summary>
+    public static bool IsTypeTokenSupported => s_typeTokenProbe.IsSupported;
+
+    /// <summary>
+    /// Gets the runtime-verified byte offset of the <c>MethodTable*</c> / <c>EEType*</c> pointer from a managed object
+    /// reference address (<c>0</c> on CoreCLR, NativeAOT, and Mono).
+    /// </summary>
+    public static int TypeTokenOffset => s_typeTokenProbe.Offset;
+
+    /// <summary>
+    /// Gets the cached, runtime-verified exact type token for <see cref="string"/>.
+    /// </summary>
+    public static JitTypeToken<string> StringTypeToken => s_stringTypeToken;
+
+    /// <summary>
     /// Gets the cached, runtime-verified layout of a single-dimensional <typeparamref name="T"/> array (<c>T[]</c>)
     /// with zero reflection and zero hardcoded CLR constants.
     /// </summary>
     /// <typeparam name="T">The array element type (primitive, enum, struct, class, string, or interface).</typeparam>
     /// <returns>The verified <see cref="ClrArrayLayout"/> for <typeparamref name="T"/> arrays.</returns>
     public static ClrArrayLayout GetArrayLayout<T>() => ArrayLayoutCache<T>.Layout;
+
+    /// <summary>
+    /// Gets the cached, zero-reflection exact runtime type token (<c>MethodTable*</c> / <c>EEType*</c>) for concrete
+    /// reference type <typeparamref name="T"/>.
+    /// </summary>
+    /// <typeparam name="T">A concrete class with a public parameterless constructor.</typeparam>
+    /// <returns>The verified <see cref="JitTypeToken{T}"/> matching exact instances of <typeparamref name="T"/>.</returns>
+    public static JitTypeToken<T> GetExactTypeToken<T>() where T : class, new()
+        => ExactTypeTokenCache<T>.Token;
+
+    /// <summary>
+    /// Obtains the verified exact runtime type token (<c>MethodTable*</c> / <c>EEType*</c>) for concrete reference type
+    /// <typeparamref name="T"/> using the caller-supplied <paramref name="sample"/> instance (for classes without a
+    /// parameterless constructor, <see cref="string"/>, or custom reference types).
+    /// </summary>
+    /// <typeparam name="T">The exact concrete reference type expected for <paramref name="sample"/>.</typeparam>
+    /// <param name="sample">A non-null instance whose exact runtime type is <typeparamref name="T"/>.</param>
+    /// <returns>The verified <see cref="JitTypeToken{T}"/>.</returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="sample"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException">
+    /// Thrown when <paramref name="sample"/>'s runtime type is a subclass rather than exact <typeparamref name="T"/>.
+    /// </exception>
+    public static JitTypeToken<T> GetExactTypeToken<T>(T sample) where T : class
+    {
+        ArgumentNullException.ThrowIfNull(sample);
+        Type actualType = sample.GetType();
+        if (actualType != typeof(T))
+            throw new ArgumentException(
+                $"Sample instance has runtime type '{actualType.Name}', which does not exactly match '{typeof(T).Name}'. " +
+                "Provide an instance whose exact runtime type is typeof(T) or call JitTypeToken.FromInstance(sample).",
+                nameof(sample));
+
+        nint token = GetRuntimeTypeToken(sample);
+        RegisterTypeToken(token, typeof(T));
+        return new JitTypeToken<T>(token);
+    }
+
+    /// <summary>
+    /// Gets the cached, zero-allocation exact runtime type token for single-dimensional array type <typeparamref name="T"/>[].
+    /// </summary>
+    /// <typeparam name="T">The array element type.</typeparam>
+    /// <returns>The verified <see cref="JitTypeToken{T}"/> for <typeparamref name="T"/>[].</returns>
+    public static JitTypeToken<T[]> GetArrayTypeToken<T>()
+        => ArrayTypeTokenCache<T>.Token;
+
+    /// <summary>
+    /// Captures the exact runtime type token of an arbitrary non-null managed object instance.
+    /// </summary>
+    /// <param name="sample">A non-null managed heap object.</param>
+    /// <returns>An untyped <see cref="JitTypeToken"/> for <paramref name="sample"/>'s exact runtime type.</returns>
+    public static JitTypeToken GetExactTypeTokenFromInstance(object sample)
+    {
+        ArgumentNullException.ThrowIfNull(sample);
+        Type actualType = sample.GetType();
+        nint token = GetRuntimeTypeToken(sample);
+        RegisterTypeToken(token, actualType);
+        return new JitTypeToken(actualType, token);
+    }
+
+    /// <summary>
+    /// Reads the exact runtime type token (<c>MethodTable*</c> / <c>EEType*</c>, or synthetic fallback token if direct
+    /// header probing is unavailable) for any non-null managed object instance.
+    /// </summary>
+    /// <param name="instance">A non-null managed heap object.</param>
+    /// <returns>The non-zero exact runtime type token.</returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static nint GetRuntimeTypeToken(object instance)
+    {
+        ArgumentNullException.ThrowIfNull(instance);
+        if (s_typeTokenProbe.IsSupported)
+            return ReadRawHeaderWord(instance, s_objectDataOffset, s_typeTokenProbe.Offset);
+        return GetFallbackTypeToken(instance.GetType());
+    }
+
+    /// <summary>
+    /// Attempts to resolve a raw type token previously registered via <see cref="GetExactTypeToken{T}()"/>,
+    /// <see cref="GetExactTypeToken{T}(T)"/>, <see cref="GetArrayTypeToken{T}"/>, or <see cref="JitTypeToken"/>
+    /// back to its CLR <see cref="Type"/>.
+    /// </summary>
+    public static bool TryGetClrType(nint rawToken, [NotNullWhen(true)] out Type? clrType)
+    {
+        if (rawToken != 0 && s_tokenToType.TryGetValue(rawToken, out var weak) && weak.TryGetTarget(out clrType))
+            return true;
+        clrType = null;
+        return false;
+    }
 
     /// <summary>
     /// Returns a managed interior reference suitable for C# <c>fixed (byte* p = &amp;...)</c> pinning of any managed object
@@ -256,6 +385,145 @@ public static unsafe class ClrObjectLayout
                 throw new PlatformNotSupportedException($"Could not determine CLR array length field offset for '{typeof(T).Name}'.");
 
             return new ClrArrayLayout(lengthOffset, dataOffset, elemSize, isRef);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static nint ReadRawHeaderWord(object obj, int objectDataOffset, int headerOffset)
+    {
+        fixed (byte* pData = &Unsafe.As<RawObjectData>(obj).Data)
+        {
+            return *(nint*)(pData - objectDataOffset + headerOffset);
+        }
+    }
+
+    private static TypeTokenProbeResult ProbeTypeTokenLayout(int objectDataOffset)
+    {
+        if (objectDataOffset < IntPtr.Size)
+            return new TypeTokenProbeResult(false, 0, 0);
+
+        var sA1 = new TypeProbeSealedA();
+        var sA2 = new TypeProbeSealedA();
+        var b1 = new TypeProbeBase();
+        var d1 = new TypeProbeDerived();
+        var d2 = new TypeProbeDerived();
+        string str1 = new string('X', 3);
+        string str2 = new string('Y', 5);
+        string strEmpty = string.Empty;
+        int[] intArr1 = new int[2];
+        int[] intArr2 = new int[5];
+        int[] intArrEmpty = Array.Empty<int>();
+        string[] strArr = new string[1];
+        TypeProbeBase[] baseArr = new TypeProbeBase[1];
+        TypeProbeDerived[] derivedArr = new TypeProbeDerived[1];
+
+        int verifiedOffset = -1;
+        nint verifiedStringToken = 0;
+
+        for (int off = 0; off <= objectDataOffset - IntPtr.Size; off += IntPtr.Size)
+        {
+            nint tA1 = ReadRawHeaderWord(sA1, objectDataOffset, off);
+            nint tA2 = ReadRawHeaderWord(sA2, objectDataOffset, off);
+            nint tB1 = ReadRawHeaderWord(b1, objectDataOffset, off);
+            nint tD1 = ReadRawHeaderWord(d1, objectDataOffset, off);
+            nint tD2 = ReadRawHeaderWord(d2, objectDataOffset, off);
+            nint tStr1 = ReadRawHeaderWord(str1, objectDataOffset, off);
+            nint tStr2 = ReadRawHeaderWord(str2, objectDataOffset, off);
+            nint tStrEmpty = ReadRawHeaderWord(strEmpty, objectDataOffset, off);
+            nint tIntArr1 = ReadRawHeaderWord(intArr1, objectDataOffset, off);
+            nint tIntArr2 = ReadRawHeaderWord(intArr2, objectDataOffset, off);
+            nint tIntArrEmpty = ReadRawHeaderWord(intArrEmpty, objectDataOffset, off);
+            nint tStrArr = ReadRawHeaderWord(strArr, objectDataOffset, off);
+            nint tBaseArr = ReadRawHeaderWord(baseArr, objectDataOffset, off);
+            nint tDerivedArr = ReadRawHeaderWord(derivedArr, objectDataOffset, off);
+
+            static bool IsValidRaw(nint tok) => tok != 0 && (long)tok != NativeTypeProfileSlot.MegamorphicSentinel;
+
+            if (!IsValidRaw(tA1) || !IsValidRaw(tB1) || !IsValidRaw(tD1) || !IsValidRaw(tStr1)
+                || !IsValidRaw(tIntArr1) || !IsValidRaw(tStrArr) || !IsValidRaw(tBaseArr) || !IsValidRaw(tDerivedArr))
+                continue;
+
+            // Exact same runtime type must yield identical token across distinct instances & lengths
+            if (tA1 != tA2 || tD1 != tD2 || tStr1 != tStr2 || tStr1 != tStrEmpty
+                || tIntArr1 != tIntArr2 || tIntArr1 != tIntArrEmpty)
+                continue;
+
+            // Distinct concrete types (including base vs derived and covariant array types) must yield pairwise distinct tokens
+            if (tA1 == tB1 || tA1 == tD1 || tB1 == tD1
+                || tA1 == tStr1 || tB1 == tStr1 || tD1 == tStr1
+                || tStr1 == tIntArr1 || tIntArr1 == tStrArr || tStrArr == tBaseArr || tBaseArr == tDerivedArr
+                || tIntArr1 == tBaseArr || tIntArr1 == tDerivedArr || tStrArr == tDerivedArr
+                || tA1 == tIntArr1 || tA1 == tStrArr || tA1 == tBaseArr || tA1 == tDerivedArr)
+                continue;
+
+            if (verifiedOffset >= 0)
+                return new TypeTokenProbeResult(false, 0, 0); // ambiguous header layout -> safe fallback
+
+            verifiedOffset = off;
+            verifiedStringToken = tStr1;
+        }
+
+        if (verifiedOffset < 0)
+            return new TypeTokenProbeResult(false, 0, 0);
+
+        return new TypeTokenProbeResult(true, verifiedOffset, verifiedStringToken);
+    }
+
+    private static JitTypeToken<string> InitializeStringTypeToken()
+    {
+        nint token = s_typeTokenProbe.IsSupported
+            ? s_typeTokenProbe.StringToken
+            : GetFallbackTypeToken(typeof(string));
+        RegisterTypeToken(token, typeof(string));
+        return new JitTypeToken<string>(token);
+    }
+
+    private static void RegisterTypeToken(nint token, Type clrType)
+    {
+        if (token != 0)
+            s_tokenToType[token] = new WeakReference<Type>(clrType);
+    }
+
+    private static nint GetFallbackTypeToken(Type clrType)
+    {
+        return s_fallbackTypeTokens.GetOrAdd(clrType, static t =>
+        {
+            long next = Interlocked.Increment(ref s_nextFallbackToken);
+            nint tok = (nint)next;
+            RegisterTypeToken(tok, t);
+            return tok;
+        });
+    }
+
+    private static class ExactTypeTokenCache<T> where T : class, new()
+    {
+        public static readonly JitTypeToken<T> Token = Measure();
+
+        private static JitTypeToken<T> Measure()
+        {
+            var sample1 = new T();
+            var sample2 = new T();
+            nint t1 = GetRuntimeTypeToken(sample1);
+            nint t2 = GetRuntimeTypeToken(sample2);
+            if (t1 == 0 || (long)t1 == NativeTypeProfileSlot.MegamorphicSentinel || t1 != t2)
+                throw new PlatformNotSupportedException($"Could not determine stable exact runtime type token for '{typeof(T).Name}'.");
+            RegisterTypeToken(t1, typeof(T));
+            return new JitTypeToken<T>(t1);
+        }
+    }
+
+    private static class ArrayTypeTokenCache<T>
+    {
+        public static readonly JitTypeToken<T[]> Token = Measure();
+
+        private static JitTypeToken<T[]> Measure()
+        {
+            var empty = Array.Empty<T>();
+            nint token = GetRuntimeTypeToken(empty);
+            if (token == 0 || (long)token == NativeTypeProfileSlot.MegamorphicSentinel)
+                throw new PlatformNotSupportedException($"Could not determine exact runtime type token for '{typeof(T).Name}[]'.");
+            RegisterTypeToken(token, typeof(T[]));
+            return new JitTypeToken<T[]>(token);
         }
     }
 }

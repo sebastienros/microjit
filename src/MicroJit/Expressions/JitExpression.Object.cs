@@ -428,4 +428,274 @@ public abstract partial class JitExpression
             $"Array element type '{typeof(T).Name}' is not a scalar or reference type; " +
             "for unmanaged struct arrays, use UsingArrayElement<TStruct> or ForEachArray<TStruct>(array, writable, ...).");
     }
+
+    // =========================================================================
+    // Phase 3: Guarded Devirtualization (GDV) & Inline-Cached Type Dispatch
+    // =========================================================================
+
+    /// <summary>
+    /// Tests whether <paramref name="target"/> is non-null and has the exact runtime concrete type <typeparamref name="T"/>
+    /// (<c>obj != null &amp;&amp; obj.GetType() == typeof(T)</c>), returning <see cref="JitType.Bool"/>.
+    /// </summary>
+    /// <typeparam name="T">The exact reference type to match (must have a parameterless constructor or use the <see cref="JitTypeToken{T}"/> overload).</typeparam>
+    /// <param name="target">A <see cref="JitType.Object"/> expression.</param>
+    /// <returns>A <see cref="JitIsExactTypeExpression"/> of type <see cref="JitType.Bool"/>.</returns>
+    public static JitIsExactTypeExpression IsExactType<T>(JitExpression target)
+        where T : class, new()
+        => IsExactType(target, (JitTypeToken)ClrObjectLayout.GetExactTypeToken<T>());
+
+    /// <summary>
+    /// Tests whether <paramref name="target"/> is non-null and matches the exact runtime concrete type <paramref name="token"/>,
+    /// returning <see cref="JitType.Bool"/>.
+    /// </summary>
+    /// <typeparam name="T">The exact reference type represented by <paramref name="token"/>.</typeparam>
+    /// <param name="target">A <see cref="JitType.Object"/> expression.</param>
+    /// <param name="token">A verified <see cref="JitTypeToken{T}"/> obtained via <see cref="ClrObjectLayout.GetExactTypeToken{T}(T)"/>.</param>
+    /// <returns>A <see cref="JitIsExactTypeExpression"/> of type <see cref="JitType.Bool"/>.</returns>
+    public static JitIsExactTypeExpression IsExactType<T>(JitExpression target, JitTypeToken<T> token)
+        where T : class
+        => IsExactType(target, (JitTypeToken)token);
+
+    /// <summary>
+    /// Tests whether <paramref name="target"/> is non-null and matches the exact runtime concrete type <paramref name="token"/>,
+    /// returning <see cref="JitType.Bool"/>.
+    /// </summary>
+    /// <param name="target">A <see cref="JitType.Object"/> expression.</param>
+    /// <param name="token">A verified <see cref="JitTypeToken"/>.</param>
+    /// <returns>A <see cref="JitIsExactTypeExpression"/> of type <see cref="JitType.Bool"/>.</returns>
+    public static JitIsExactTypeExpression IsExactType(JitExpression target, JitTypeToken token)
+    {
+        RequireType(target, JitType.Object, nameof(target));
+        RequireValidTypeToken(token, nameof(token));
+        return new JitIsExactTypeExpression(target, token);
+    }
+
+    /// <summary>
+    /// Asserts that <paramref name="target"/> is non-null and has the exact runtime concrete type <typeparamref name="T"/>,
+    /// trapping with <see cref="Ir.TrapKind.NullReference"/> if <see langword="null"/> or
+    /// <see cref="Ir.TrapKind.TypeMismatch"/> on mismatch, and returns the concrete-typed object expression.
+    /// </summary>
+    /// <typeparam name="T">The exact reference type to assert.</typeparam>
+    /// <param name="target">A <see cref="JitType.Object"/> expression.</param>
+    /// <returns>A <see cref="JitCheckExactTypeExpression"/> carrying CLR type metadata for <typeparamref name="T"/>.</returns>
+    public static JitCheckExactTypeExpression CheckExactType<T>(JitExpression target)
+        where T : class, new()
+        => CheckExactType(target, (JitTypeToken)ClrObjectLayout.GetExactTypeToken<T>());
+
+    /// <summary>
+    /// Asserts that <paramref name="target"/> is non-null and matches the exact runtime concrete type <paramref name="token"/>,
+    /// trapping with <see cref="Ir.TrapKind.TypeMismatch"/> on mismatch.
+    /// </summary>
+    /// <typeparam name="T">The exact reference type represented by <paramref name="token"/>.</typeparam>
+    /// <param name="target">A <see cref="JitType.Object"/> expression.</param>
+    /// <param name="token">A verified <see cref="JitTypeToken{T}"/>.</param>
+    /// <returns>A <see cref="JitCheckExactTypeExpression"/> carrying CLR type metadata for <typeparamref name="T"/>.</returns>
+    public static JitCheckExactTypeExpression CheckExactType<T>(JitExpression target, JitTypeToken<T> token)
+        where T : class
+        => CheckExactType(target, (JitTypeToken)token);
+
+    /// <summary>
+    /// Asserts that <paramref name="target"/> is non-null and matches the exact runtime concrete type <paramref name="token"/>,
+    /// trapping with <see cref="Ir.TrapKind.TypeMismatch"/> on mismatch.
+    /// </summary>
+    /// <param name="target">A <see cref="JitType.Object"/> expression.</param>
+    /// <param name="token">A verified <see cref="JitTypeToken"/>.</param>
+    /// <returns>A <see cref="JitCheckExactTypeExpression"/> carrying CLR type metadata for <see cref="JitTypeToken.ClrType"/>.</returns>
+    public static JitCheckExactTypeExpression CheckExactType(JitExpression target, JitTypeToken token)
+    {
+        RequireType(target, JitType.Object, nameof(target));
+        RequireValidTypeToken(token, nameof(token));
+        return new JitCheckExactTypeExpression(target, token);
+    }
+
+    /// <summary>
+    /// Emits a single guarded-devirtualization fast path for concrete type <typeparamref name="T"/>: evaluates
+    /// <paramref name="target"/> once, executes <paramref name="fastPathFactory"/> with a scoped <typeparamref name="T"/>-typed
+    /// variable when <paramref name="target"/> is non-null and has exact type <typeparamref name="T"/>, or evaluates
+    /// <paramref name="fallback"/> on null or type mismatch.
+    /// </summary>
+    /// <typeparam name="T">The exact concrete reference type expected on the fast path.</typeparam>
+    /// <param name="target">A <see cref="JitType.Object"/> expression.</param>
+    /// <param name="fastPathFactory">Callback receiving the guarded concrete-typed variable and returning the fast-path expression.</param>
+    /// <param name="fallback">Fallback expression evaluated when <paramref name="target"/> is <see langword="null"/> or has a different runtime type.</param>
+    /// <returns>A <see cref="JitGuardTypeExpression"/> whose type matches both branches.</returns>
+    public static JitGuardTypeExpression GuardType<T>(
+        JitExpression target,
+        Func<JitParameterExpression, JitExpression> fastPathFactory,
+        JitExpression fallback)
+        where T : class, new()
+        => GuardType(target, (JitTypeToken)ClrObjectLayout.GetExactTypeToken<T>(), fastPathFactory, fallback);
+
+    /// <summary>
+    /// Emits a single guarded-devirtualization fast path using a pre-verified <see cref="JitTypeToken{T}"/>.
+    /// </summary>
+    /// <typeparam name="T">The exact concrete reference type represented by <paramref name="token"/>.</typeparam>
+    /// <param name="target">A <see cref="JitType.Object"/> expression.</param>
+    /// <param name="token">A verified <see cref="JitTypeToken{T}"/> obtained via <see cref="ClrObjectLayout.GetExactTypeToken{T}(T)"/>.</param>
+    /// <param name="fastPathFactory">Callback receiving the guarded concrete-typed variable and returning the fast-path expression.</param>
+    /// <param name="fallback">Fallback expression evaluated on null or type mismatch.</param>
+    /// <returns>A <see cref="JitGuardTypeExpression"/> whose type matches both branches.</returns>
+    public static JitGuardTypeExpression GuardType<T>(
+        JitExpression target,
+        JitTypeToken<T> token,
+        Func<JitParameterExpression, JitExpression> fastPathFactory,
+        JitExpression fallback)
+        where T : class
+        => GuardType(target, (JitTypeToken)token, fastPathFactory, fallback);
+
+    /// <summary>
+    /// Emits a single guarded-devirtualization fast path using a verified <see cref="JitTypeToken"/>.
+    /// </summary>
+    /// <param name="target">A <see cref="JitType.Object"/> expression.</param>
+    /// <param name="token">A verified <see cref="JitTypeToken"/>.</param>
+    /// <param name="fastPathFactory">Callback receiving the guarded concrete-typed variable and returning the fast-path expression.</param>
+    /// <param name="fallback">Fallback expression evaluated on null or type mismatch.</param>
+    /// <returns>A <see cref="JitGuardTypeExpression"/> whose type matches both branches.</returns>
+    public static JitGuardTypeExpression GuardType(
+        JitExpression target,
+        JitTypeToken token,
+        Func<JitParameterExpression, JitExpression> fastPathFactory,
+        JitExpression fallback)
+    {
+        RequireType(target, JitType.Object, nameof(target));
+        RequireValidTypeToken(token, nameof(token));
+        ArgumentNullException.ThrowIfNull(fastPathFactory);
+        ArgumentNullException.ThrowIfNull(fallback);
+        if (fallback.Type.IsNonEscapingType())
+            throw new ArgumentException($"GuardType fallback cannot return a {fallback.Type} value.", nameof(fallback));
+
+        var typedVar = new JitParameterExpression(JitType.Object, $"typed_{token.ClrType.Name}", token.ClrType);
+        var fastPath = fastPathFactory(typedVar);
+        ArgumentNullException.ThrowIfNull(fastPath);
+        if (fastPath.Type != fallback.Type)
+            throw new ArgumentException(
+                $"GuardType fast path ({fastPath.Type}) and fallback ({fallback.Type}) must have matching types.");
+
+        return new JitGuardTypeExpression(target, token, typedVar, fastPath, fallback);
+    }
+
+    /// <summary>
+    /// Creates a concrete-type case arm for <see cref="TypeDispatch(JitExpression, JitExpression, JitTypeCase[])"/>
+    /// matching exact runtime type <typeparamref name="T"/>.
+    /// </summary>
+    /// <typeparam name="T">The exact concrete reference type matched by this case.</typeparam>
+    /// <param name="bodyFactory">Callback receiving the guarded <typeparamref name="T"/>-typed variable and returning the case body.</param>
+    /// <returns>A <see cref="JitTypeCase"/>.</returns>
+    public static JitTypeCase TypeCase<T>(Func<JitParameterExpression, JitExpression> bodyFactory)
+        where T : class, new()
+        => TypeCase((JitTypeToken)ClrObjectLayout.GetExactTypeToken<T>(), bodyFactory);
+
+    /// <summary>
+    /// Creates a concrete-type case arm for <see cref="TypeDispatch(JitExpression, JitExpression, JitTypeCase[])"/>
+    /// using a pre-verified <see cref="JitTypeToken{T}"/>.
+    /// </summary>
+    /// <typeparam name="T">The exact concrete reference type represented by <paramref name="token"/>.</typeparam>
+    /// <param name="token">A verified <see cref="JitTypeToken{T}"/>.</param>
+    /// <param name="bodyFactory">Callback receiving the guarded <typeparamref name="T"/>-typed variable and returning the case body.</param>
+    /// <returns>A <see cref="JitTypeCase"/>.</returns>
+    public static JitTypeCase TypeCase<T>(JitTypeToken<T> token, Func<JitParameterExpression, JitExpression> bodyFactory)
+        where T : class
+        => TypeCase((JitTypeToken)token, bodyFactory);
+
+    /// <summary>
+    /// Creates a concrete-type case arm for <see cref="TypeDispatch(JitExpression, JitExpression, JitTypeCase[])"/>
+    /// using a verified <see cref="JitTypeToken"/>.
+    /// </summary>
+    /// <param name="token">A verified <see cref="JitTypeToken"/>.</param>
+    /// <param name="bodyFactory">Callback receiving the guarded concrete-typed variable and returning the case body.</param>
+    /// <returns>A <see cref="JitTypeCase"/>.</returns>
+    public static JitTypeCase TypeCase(JitTypeToken token, Func<JitParameterExpression, JitExpression> bodyFactory)
+    {
+        RequireValidTypeToken(token, nameof(token));
+        ArgumentNullException.ThrowIfNull(bodyFactory);
+
+        var typedVar = new JitParameterExpression(JitType.Object, $"case_{token.ClrType.Name}", token.ClrType);
+        var body = bodyFactory(typedVar);
+        ArgumentNullException.ThrowIfNull(body);
+        if (body.Type.IsNonEscapingType())
+            throw new ArgumentException($"TypeCase body cannot return a {body.Type} value.");
+
+        return new JitTypeCase(token, typedVar, body);
+    }
+
+    /// <summary>
+    /// Emits a multi-way exact-type guarded devirtualization dispatch with Tier-0/Tier-1 inline-cache profiling enabled
+    /// by default. Under <see cref="TieringOptions"/>, Tier-0 observes runtime types and Tier-1 hoists the hottest
+    /// monomorphic or bimorphic concrete case(s) to the front of the native <c>cmp [obj], MethodTable*; jne</c> chain.
+    /// </summary>
+    /// <param name="target">A <see cref="JitType.Object"/> expression.</param>
+    /// <param name="fallback">Fallback expression evaluated when <paramref name="target"/> is <see langword="null"/> or matches no case.</param>
+    /// <param name="cases">One or more distinct concrete-type cases created via <see cref="TypeCase{T}(Func{JitParameterExpression, JitExpression})"/>.</param>
+    /// <returns>A <see cref="JitTypeDispatchExpression"/>.</returns>
+    public static JitTypeDispatchExpression TypeDispatch(
+        JitExpression target,
+        JitExpression fallback,
+        params JitTypeCase[] cases)
+        => TypeDispatch(target, fallback, (IEnumerable<JitTypeCase>)cases, enableInlineCache: true);
+
+    /// <summary>
+    /// Emits a multi-way exact-type guarded devirtualization dispatch with explicit control over inline-cache profiling.
+    /// </summary>
+    /// <param name="target">A <see cref="JitType.Object"/> expression.</param>
+    /// <param name="fallback">Fallback expression evaluated when <paramref name="target"/> is <see langword="null"/> or matches no case.</param>
+    /// <param name="enableInlineCache"><see langword="true"/> to emit a Tier-0 type-profiling site for Tier-1 inline-cache specialization.</param>
+    /// <param name="cases">One or more distinct concrete-type cases.</param>
+    /// <returns>A <see cref="JitTypeDispatchExpression"/>.</returns>
+    public static JitTypeDispatchExpression TypeDispatch(
+        JitExpression target,
+        JitExpression fallback,
+        bool enableInlineCache,
+        params JitTypeCase[] cases)
+        => TypeDispatch(target, fallback, (IEnumerable<JitTypeCase>)cases, enableInlineCache);
+
+    /// <summary>
+    /// Emits a multi-way exact-type guarded devirtualization dispatch from a sequence of <see cref="JitTypeCase"/> arms.
+    /// </summary>
+    /// <param name="target">A <see cref="JitType.Object"/> expression.</param>
+    /// <param name="fallback">Fallback expression evaluated when <paramref name="target"/> is <see langword="null"/> or matches no case.</param>
+    /// <param name="cases">One or more distinct concrete-type cases.</param>
+    /// <param name="enableInlineCache"><see langword="true"/> to emit a Tier-0 type-profiling site for Tier-1 inline-cache specialization.</param>
+    /// <returns>A <see cref="JitTypeDispatchExpression"/>.</returns>
+    public static JitTypeDispatchExpression TypeDispatch(
+        JitExpression target,
+        JitExpression fallback,
+        IEnumerable<JitTypeCase> cases,
+        bool enableInlineCache = true)
+    {
+        RequireType(target, JitType.Object, nameof(target));
+        ArgumentNullException.ThrowIfNull(fallback);
+        ArgumentNullException.ThrowIfNull(cases);
+        if (fallback.Type.IsNonEscapingType())
+            throw new ArgumentException($"TypeDispatch fallback cannot return a {fallback.Type} value.", nameof(fallback));
+
+        var builder = System.Collections.Immutable.ImmutableArray.CreateBuilder<JitTypeCase>();
+        var seenTokens = new HashSet<long>();
+        foreach (var c in cases)
+        {
+            if (c is null)
+                throw new ArgumentException("TypeDispatch cases cannot contain null entries.", nameof(cases));
+            if (!c.TypeToken.IsValid)
+                throw new ArgumentException("TypeDispatch case contains an invalid JitTypeToken.", nameof(cases));
+            if (!seenTokens.Add(c.TypeToken.TokenValue))
+                throw new ArgumentException(
+                    $"Duplicate concrete type '{c.TypeToken.ClrType.Name}' in TypeDispatch cases.",
+                    nameof(cases));
+            if (c.Body.Type != fallback.Type)
+                throw new ArgumentException(
+                    $"TypeCase<{c.TypeToken.ClrType.Name}> body type ({c.Body.Type}) must match fallback type ({fallback.Type}).",
+                    nameof(cases));
+            builder.Add(c);
+        }
+
+        if (builder.Count == 0)
+            throw new ArgumentException("TypeDispatch requires at least one JitTypeCase.", nameof(cases));
+
+        return new JitTypeDispatchExpression(target, builder.ToImmutable(), fallback, enableInlineCache);
+    }
+
+    private static void RequireValidTypeToken(JitTypeToken token, string paramName)
+    {
+        if (!token.IsValid)
+            throw new ArgumentException("Type token is uninitialized or invalid.", paramName);
+    }
 }

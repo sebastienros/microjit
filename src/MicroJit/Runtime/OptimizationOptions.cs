@@ -660,6 +660,8 @@ public readonly struct TieringOptions : IEquatable<TieringOptions>
     private const uint SetScorchingThreshold  = 1u << 5;
     private const uint SetBackgroundCompile   = 1u << 6;
     private const uint SetMaxConcurrency      = 1u << 7;
+    private const uint SetEnableInlineCache   = 1u << 8;
+    private const uint SetDeoptMissThreshold  = 1u << 9;
 
     private readonly bool _enabled;
     private readonly uint _setMask;
@@ -671,6 +673,8 @@ public readonly struct TieringOptions : IEquatable<TieringOptions>
     private readonly int _scorchingThreshold;
     private readonly bool _backgroundCompilation;
     private readonly int _maxConcurrentCompilations;
+    private readonly bool _enableInlineCacheSpecialization;
+    private readonly int _deoptMissThreshold;
 
     /// <summary>Tiered compilation disabled (default; functions compile once at <see cref="CompilationOptions.Optimization"/>).</summary>
     public static TieringOptions Disabled => default;
@@ -811,6 +815,37 @@ public readonly struct TieringOptions : IEquatable<TieringOptions>
         }
     }
 
+    /// <summary>
+    /// Gets or sets whether Tier-0 type profiling feeds profile-guided guarded devirtualization (monomorphic and bimorphic
+    /// inline caches) during Tier-1 optimization (<see langword="true"/> by default).
+    /// </summary>
+    public bool EnableInlineCacheSpecialization
+    {
+        get => (_setMask & SetEnableInlineCache) != 0 ? _enableInlineCacheSpecialization : true;
+        init
+        {
+            _enableInlineCacheSpecialization = value;
+            _setMask |= SetEnableInlineCache;
+        }
+    }
+
+    /// <summary>
+    /// Gets or sets the number of Tier-1 guarded fast-path misses on a specialized inline cache before MicroJit triggers
+    /// a bounded re-specialization (e.g., monomorphic to bimorphic to megamorphic). Default is <c>16</c>; set to <c>0</c>
+    /// to disable miss-triggered deoptimization recompilation.
+    /// </summary>
+    public int DeoptMissThreshold
+    {
+        get => (_setMask & SetDeoptMissThreshold) != 0 ? _deoptMissThreshold : 16;
+        init
+        {
+            if (value < 0)
+                throw new ArgumentOutOfRangeException(nameof(value), "DeoptMissThreshold cannot be negative.");
+            _deoptMissThreshold = value;
+            _setMask |= SetDeoptMissThreshold;
+        }
+    }
+
     /// <inheritdoc />
     public bool Equals(TieringOptions other) =>
         Enabled == other.Enabled
@@ -821,7 +856,9 @@ public readonly struct TieringOptions : IEquatable<TieringOptions>
         && HotThreshold == other.HotThreshold
         && ScorchingThreshold == other.ScorchingThreshold
         && BackgroundCompilation == other.BackgroundCompilation
-        && MaxConcurrentCompilations == other.MaxConcurrentCompilations;
+        && MaxConcurrentCompilations == other.MaxConcurrentCompilations
+        && EnableInlineCacheSpecialization == other.EnableInlineCacheSpecialization
+        && DeoptMissThreshold == other.DeoptMissThreshold;
 
     /// <inheritdoc />
     public override bool Equals(object? obj) => obj is TieringOptions other && Equals(other);
@@ -839,6 +876,8 @@ public readonly struct TieringOptions : IEquatable<TieringOptions>
         h.Add(ScorchingThreshold);
         h.Add(BackgroundCompilation);
         h.Add(MaxConcurrentCompilations);
+        h.Add(EnableInlineCacheSpecialization);
+        h.Add(DeoptMissThreshold);
         return h.ToHashCode();
     }
 

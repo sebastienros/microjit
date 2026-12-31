@@ -665,6 +665,20 @@ public enum IrOp : byte
 
     /// <summary>Zero-bounds-check load of a managed object reference (<see cref="IrType.ObjPtr"/>) from a reference-array <see cref="ObjSliceWindow"/> (<see cref="IrInstruction.Src0"/>) at pointer-aligned byte offset <see cref="IrInstruction.Imm"/>.</summary>
     WindowLoadObj,
+
+    // Guarded Devirtualization (GDV) & Inline-Cache Type Profiling (Phase 3)
+
+    /// <summary>Loads the exact runtime type token (<c>MethodTable*</c> / <c>EEType*</c>) at header offset <c>0</c> from verified non-null object <see cref="IrInstruction.Src0"/> as <see cref="IrType.I64"/>.</summary>
+    ObjLoadTypeToken,
+
+    /// <summary>Verifies that verified non-null object <see cref="IrInstruction.Src0"/> has exact type token <see cref="IrInstruction.Imm"/>, trapping with <see cref="TrapKind.TypeMismatch"/> if not, and returns the verified <see cref="IrType.ObjPtr"/>.</summary>
+    CheckExactType,
+
+    /// <summary>Conditional type guard branching to label <see cref="IrInstruction.Src1"/> when verified non-null object <see cref="IrInstruction.Src0"/> does not match exact type token <see cref="IrInstruction.Imm"/>; falls through on match.</summary>
+    GuardTypeToken,
+
+    /// <summary>Tier-0 / cold-miss inline-cache profiler recording the runtime type token of verified non-null object <see cref="IrInstruction.Src0"/> into module profile site <see cref="IrInstruction.Aux"/> (<see cref="IrInstruction.Src1"/> = <c>0</c> for Tier-0 profiling, <c>1</c> for Tier-1 guard-miss tracking).</summary>
+    ProfileTypeToken,
 }
 
 /// <summary>
@@ -857,14 +871,19 @@ public sealed class IrModule
     /// <summary>Gets the signatures of all host helpers declared via <see cref="IrModuleBuilder.DeclareHelper"/>.</summary>
     public ImmutableArray<IrFunctionSignature> ExpectedHelpers { get; }
 
+    /// <summary>Gets the number of inline-cache type-profiling sites allocated in this module via <see cref="IrModuleBuilder.AllocateTypeProfileSite"/>.</summary>
+    public int TypeProfileSiteCount { get; }
+
     internal IrModule(
         ImmutableArray<IrFunction> functions,
         ImmutableArray<byte[]> constData,
-        ImmutableArray<IrFunctionSignature> expectedHelpers)
+        ImmutableArray<IrFunctionSignature> expectedHelpers,
+        int typeProfileSiteCount = 0)
     {
         Functions = functions;
         ConstData = constData;
         ExpectedHelpers = expectedHelpers;
+        TypeProfileSiteCount = typeProfileSiteCount;
     }
 
     /// <summary>

@@ -1782,6 +1782,7 @@ public abstract partial class JitExpression
         JitNewStructExpression ns => ns.StructType,
         JitFieldAccessExpression fa => fa.Field.FieldType,
         JitCheckNotNullExpression cn => GetExpressionClrType(cn.Target),
+        JitCheckExactTypeExpression cet => cet.TypeToken.ClrType,
         JitArrayGetExpression ag => ag.ElementType,
         _ => null,
     };

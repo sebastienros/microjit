@@ -172,7 +172,7 @@ public static class IrVerifier
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsBranchOrTerminator(IrOp op)
-        => op is IrOp.Jump or IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.Switch or IrOp.Return or IrOp.Trap or IrOp.TailCallLocal;
+        => op is IrOp.Jump or IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.GuardTypeToken or IrOp.Switch or IrOp.Return or IrOp.Trap or IrOp.TailCallLocal;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void ExpectLabel(IrFunction fn, int lbl, int idx)
@@ -389,6 +389,7 @@ public static class IrVerifier
                 }
                 case IrOp.BranchIfTrue:
                 case IrOp.BranchIfFalse:
+                case IrOp.GuardTypeToken:
                 {
                     int next = b + 1;
                     if (next < blockCount)
@@ -500,6 +501,7 @@ public static class IrVerifier
                     }
                     case IrOp.BranchIfTrue:
                     case IrOp.BranchIfFalse:
+                    case IrOp.GuardTypeToken:
                     {
                         int fall = b + 1 < blockCount ? b + 1 : -1;
                         int to = instrToBlock[labelMarks[term.Src1]];
@@ -588,6 +590,7 @@ public static class IrVerifier
                     }
                     case IrOp.BranchIfTrue:
                     case IrOp.BranchIfFalse:
+                    case IrOp.GuardTypeToken:
                     {
                         int fall = b + 1 < blockCount ? b + 1 : -1;
                         int to = instrToBlock[labelMarks[term.Src1]];
@@ -864,6 +867,7 @@ public static class IrVerifier
                         break;
                     case IrOp.BranchIfTrue:
                     case IrOp.BranchIfFalse:
+                    case IrOp.GuardTypeToken:
                         ExpectLabel(fn, ins.Src1, i);
                         break;
                     case IrOp.Switch:
@@ -1064,6 +1068,46 @@ public static class IrVerifier
                         ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.ObjPtr, i);
                         objNonNull ??= new bool[valCount];
                         objNonNull[ins.Dest] = true;
+                        break;
+
+                    case IrOp.ObjLoadTypeToken:
+                        usesObjPtr = true;
+                        if (ins.Dest < 0 || ins.ResultType != IrType.I64)
+                            throw new IrVerificationException(fn.Name, i, "ObjLoadTypeToken must define an I64 value.");
+                        ExpectNonNullObj(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, objNonNull, ins.Src0, i);
+                        break;
+
+                    case IrOp.CheckExactType:
+                        usesObjPtr = true;
+                        if (ins.Dest < 0 || ins.ResultType != IrType.ObjPtr)
+                            throw new IrVerificationException(fn.Name, i, "CheckExactType must define an ObjPtr value.");
+                        if ((uint)ins.Dest >= (uint)valCount)
+                            throw new IrVerificationException(fn.Name, i, $"Dest v{ins.Dest} out of range.");
+                        ExpectNonNullObj(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, objNonNull, ins.Src0, i);
+                        if (ins.Imm == 0 || ins.Imm == NativeTypeProfileSlot.MegamorphicSentinel)
+                            throw new IrVerificationException(fn.Name, i, $"CheckExactType requires a valid non-zero type token (got 0x{(ulong)ins.Imm:X}).");
+                        objNonNull ??= new bool[valCount];
+                        objNonNull[ins.Dest] = true;
+                        break;
+
+                    case IrOp.GuardTypeToken:
+                        usesObjPtr = true;
+                        if (ins.Dest != -1 || ins.ResultType != IrType.Void)
+                            throw new IrVerificationException(fn.Name, i, "GuardTypeToken must have Void result type and Dest = -1.");
+                        ExpectNonNullObj(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, objNonNull, ins.Src0, i);
+                        if (ins.Imm == 0 || ins.Imm == NativeTypeProfileSlot.MegamorphicSentinel)
+                            throw new IrVerificationException(fn.Name, i, $"GuardTypeToken requires a valid non-zero type token (got 0x{(ulong)ins.Imm:X}).");
+                        break;
+
+                    case IrOp.ProfileTypeToken:
+                        usesObjPtr = true;
+                        if (ins.Dest != -1 || ins.ResultType != IrType.Void)
+                            throw new IrVerificationException(fn.Name, i, "ProfileTypeToken must have Void result type and Dest = -1.");
+                        ExpectNonNullObj(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, objNonNull, ins.Src0, i);
+                        if (ins.Src1 is not (0 or 1))
+                            throw new IrVerificationException(fn.Name, i, $"ProfileTypeToken flags Src1 must be 0 or 1 (got {ins.Src1}).");
+                        if (module.TypeProfileSiteCount < 0 || (uint)ins.Aux >= (uint)module.TypeProfileSiteCount)
+                            throw new IrVerificationException(fn.Name, i, $"ProfileTypeToken site ID {ins.Aux} is outside module TypeProfileSiteCount ({module.TypeProfileSiteCount}).");
                         break;
 
                     case IrOp.ObjLoadU8:
@@ -1494,6 +1538,14 @@ public static class IrVerifier
                     sb.Append($" L{ins.Src0}");
                 else if (ins.Op is IrOp.BranchIfTrue or IrOp.BranchIfFalse)
                     sb.Append($" v{ins.Src0}, L{ins.Src1}");
+                else if (ins.Op == IrOp.GuardTypeToken)
+                    sb.Append($" v{ins.Src0}, 0x{(ulong)ins.Imm:X}, else L{ins.Src1}");
+                else if (ins.Op == IrOp.CheckExactType)
+                    sb.Append($" v{ins.Src0}, 0x{(ulong)ins.Imm:X}");
+                else if (ins.Op == IrOp.ObjLoadTypeToken)
+                    sb.Append($" v{ins.Src0}");
+                else if (ins.Op == IrOp.ProfileTypeToken)
+                    sb.Append($" v{ins.Src0}, site={ins.Aux}{(ins.Src1 != 0 ? " (miss)" : "")}");
                 else if (ins.Op == IrOp.LoadLocal)
                     sb.Append($" loc{ins.Src0}");
                 else if (ins.Op == IrOp.StoreLocal)

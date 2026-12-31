@@ -59,17 +59,25 @@ internal static class IrOptimizer
         return new IrModule(
             System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(working),
             module.ConstData,
-            module.ExpectedHelpers);
+            module.ExpectedHelpers,
+            module.TypeProfileSiteCount);
     }
 
-    public static IrFunction OptimizeFunction(IrModule module, int funcIndex, OptimizationOptions options)
+    public static IrFunction OptimizeFunction(
+        IrModule module,
+        int funcIndex,
+        OptimizationOptions options,
+        ReadOnlySpan<TypeProfileSnapshot> typeProfiles = default,
+        bool stripTypeProfiles = true,
+        bool trackGuardMisses = false)
     {
         var orig = module.Functions[funcIndex];
-        if (!options.HasAnyIrOptimizations)
+        bool hasProfiles = !typeProfiles.IsEmpty;
+        if (!options.HasAnyIrOptimizations && !hasProfiles)
             return orig;
 
         int fnCount = module.Functions.Length;
-        bool allowInline = !options.StrictRecursionDepth && (options.MaxInlineInstructions > 0 || options.InlineSingleCaller);
+        bool allowInline = options.HasAnyIrOptimizations && !options.StrictRecursionDepth && (options.MaxInlineInstructions > 0 || options.InlineSingleCaller);
         int[]? callCounts = null;
         bool[]? nonRecursive = null;
         if (allowInline && fnCount > 1)
@@ -79,7 +87,17 @@ internal static class IrOptimizer
         for (int i = 0; i < fnCount; i++)
             funcs[i] = module.Functions[i];
 
-        return OptimizeFunctionCore(module, funcs, orig, options, callCounts, nonRecursive);
+        return OptimizeFunctionCore(
+            module,
+            funcs,
+            orig,
+            options,
+            callCounts,
+            nonRecursive,
+            allowRpoCanonicalization: true,
+            typeProfiles: typeProfiles,
+            stripTypeProfiles: stripTypeProfiles,
+            trackGuardMisses: trackGuardMisses);
     }
 
     internal static IrModule OptimizeModuleWithoutRpo(IrModule module, OptimizationOptions options)
@@ -105,7 +123,7 @@ internal static class IrOptimizer
         }
 
         return anyChanged
-            ? new IrModule(System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(working), module.ConstData, module.ExpectedHelpers)
+            ? new IrModule(System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(working), module.ConstData, module.ExpectedHelpers, module.TypeProfileSiteCount)
             : module;
     }
 
@@ -116,10 +134,13 @@ internal static class IrOptimizer
         OptimizationOptions opt,
         int[]? callCounts,
         bool[]? nonRecursive,
-        bool allowRpoCanonicalization = true)
+        bool allowRpoCanonicalization = true,
+        ReadOnlySpan<TypeProfileSnapshot> typeProfiles = default,
+        bool stripTypeProfiles = true,
+        bool trackGuardMisses = false)
     {
         int maxInsns = opt.MaxIrOptimizerInstructions;
-        if (maxInsns > 0 && fn.Instructions.Length > maxInsns)
+        if (maxInsns > 0 && fn.Instructions.Length > maxInsns && typeProfiles.IsEmpty)
             return fn;
 
         using var state = new MutableFunction(fn);
@@ -148,6 +169,19 @@ internal static class IrOptimizer
                     hasCfg = false;
                 }
             }
+
+            // 0. Profile-Guided GDV & Inline Cache Specialization (or ProfileTypeToken stripping when non-tiered)
+            if (module.TypeProfileSiteCount > 0)
+            {
+                if (RunTypeProfileSpecialization(state, typeProfiles, stripTypeProfiles, trackGuardMisses))
+                {
+                    changed = true;
+                    InvalidateCfg();
+                }
+            }
+
+            if (!opt.HasAnyIrOptimizations || (maxInsns > 0 && state.InstrCount > maxInsns))
+                return changed ? Compact(state) : fn;
 
             // 1. Non-recursive CallLocal inlining
             if (!opt.StrictRecursionDepth
@@ -209,14 +243,15 @@ internal static class IrOptimizer
                 dirtySinceDce = false;
             }
 
-            // 3. Global Dominator GVN + Safe Load CSE
+            // 3. Global Dominator GVN + Safe Load CSE + Exact-Type Guard Elimination
             if (opt.EnableValueNumberingAndLoadCse && state.InstrCount >= 2)
             {
                 EnsureCfg(needDominators: true);
-                if (RunGvnAndLoadCse(state, ref cachedCfg))
+                if (RunGvnAndLoadCse(state, ref cachedCfg, out bool gvnCfgChanged))
                 {
                     changed = true;
                     dirtySinceDce = true;
+                    if (gvnCfgChanged) InvalidateCfg();
                     if (opt.EnableConstantFoldingAndAlgebraic || opt.AllowFpContraction)
                     {
                         if (RunConstFoldAndAlgebraic(state, module, opt, out bool postGvnCfgChanged) && postGvnCfgChanged)
@@ -256,7 +291,8 @@ internal static class IrOptimizer
                     if (opt.EnableValueNumberingAndLoadCse && state.InstrCount >= 2)
                     {
                         EnsureCfg(needDominators: true);
-                        RunGvnAndLoadCse(state, ref cachedCfg);
+                        if (RunGvnAndLoadCse(state, ref cachedCfg, out bool postUnrollGvnCfgChanged) && postUnrollGvnCfgChanged)
+                            InvalidateCfg();
                     }
                 }
             }
@@ -462,9 +498,9 @@ internal static class IrOptimizer
             IrOp.StoreLocal => 0b010,
 
             // Only Src0 is SSA (Src1 is label ID, writable flag, or unused)
-            IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.Switch
+            IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.GuardTypeToken or IrOp.Switch
                 or IrOp.CheckBufWindow
-                or IrOp.CheckNotNull
+                or IrOp.CheckNotNull or IrOp.ObjLoadTypeToken or IrOp.CheckExactType or IrOp.ProfileTypeToken
                 or IrOp.ObjLoadU8 or IrOp.ObjLoadU16 or IrOp.ObjLoadI32
                 or IrOp.ObjLoadI64 or IrOp.ObjLoadF32 or IrOp.ObjLoadF64 or IrOp.ObjLoadObj
                 or IrOp.WindowLoadU8 or IrOp.WindowLoadU16 or IrOp.WindowLoadI32
@@ -504,7 +540,7 @@ internal static class IrOptimizer
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsTerminator(IrOp op)
-        => op is IrOp.Jump or IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.Switch or IrOp.Return or IrOp.Trap or IrOp.TailCallLocal;
+        => op is IrOp.Jump or IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.GuardTypeToken or IrOp.Switch or IrOp.Return or IrOp.Trap or IrOp.TailCallLocal;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsUnconditionalTerminator(IrOp op)
@@ -518,7 +554,7 @@ internal static class IrOptimizer
 
     /// <summary>
     /// Returns true iff the instruction has NO side effects, CANNOT trap, and depends ONLY on its SSA operands
-    /// (and immutable function arguments / constant data length). Safe for DCE, GVN, and speculative hoisting.
+    /// (and immutable function arguments / constant data length / immutable object MethodTable* headers). Safe for DCE, GVN, and speculative hoisting.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsPureTrapFree(IrOp op)
@@ -526,6 +562,7 @@ internal static class IrOptimizer
         return op switch
         {
             IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64 or IrOp.ConstNullObj or IrOp.Arg or IrOp.DataLen
+                or IrOp.ObjLoadTypeToken
                 or IrOp.AddI32 or IrOp.SubI32 or IrOp.MulI32 or IrOp.NegI32
                 or IrOp.AndI32 or IrOp.OrI32 or IrOp.XorI32 or IrOp.ShlI32 or IrOp.ShrSI32 or IrOp.ShrUI32
                 or IrOp.ClzI32 or IrOp.CtzI32 or IrOp.PopcntI32
@@ -1039,6 +1076,7 @@ internal static class IrOptimizer
                         break;
                     case IrOp.BranchIfTrue:
                     case IrOp.BranchIfFalse:
+                    case IrOp.GuardTypeToken:
                         s1 += labelBase;
                         break;
                     case IrOp.Switch:
@@ -1531,6 +1569,64 @@ internal static class IrOptimizer
                         if (outBuf is not null) AppendInstr(ref outBuf, ref outCount, in jmp);
                         else instrs[i] = jmp;
                         continue;
+                    }
+
+                    // Fuse `EqI64(ObjLoadTypeToken(nn), ConstI64(tok)) + BranchIfFalse(eq, lbl)`
+                    // (and `NeI64(ObjLoadTypeToken(nn), ConstI64(tok)) + BranchIfTrue(ne, lbl)`)
+                    // directly into `GuardTypeToken(nn, tok, lbl)` for single-instruction x64/ARM64 GDV and dominator-tree exact-type propagation!
+                    if (ins.Op is IrOp.BranchIfFalse or IrOp.BranchIfTrue
+                        && (uint)ins.Src0 < (uint)initialValCount)
+                    {
+                        int cmpDefIdx = defInstrIdx[ins.Src0];
+                        int curLimit = outBuf is not null ? outCount : i;
+                        if ((uint)cmpDefIdx < (uint)curLimit)
+                        {
+                            ref readonly var cmpIns = ref (outBuf is not null ? ref outBuf[cmpDefIdx] : ref instrs[cmpDefIdx]);
+                            if (cmpIns.Dest == ins.Src0
+                                && ((ins.Op == IrOp.BranchIfFalse && cmpIns.Op == IrOp.EqI64)
+                                    || (ins.Op == IrOp.BranchIfTrue && cmpIns.Op == IrOp.NeI64)))
+                            {
+                                int tokenValId = -1;
+                                long expectedTok = 0;
+                                if ((uint)cmpIns.Src1 < (uint)initialValCount && isConst[cmpIns.Src1])
+                                {
+                                    tokenValId = cmpIns.Src0;
+                                    expectedTok = constVal[cmpIns.Src1];
+                                }
+                                else if ((uint)cmpIns.Src0 < (uint)initialValCount && isConst[cmpIns.Src0])
+                                {
+                                    tokenValId = cmpIns.Src1;
+                                    expectedTok = constVal[cmpIns.Src0];
+                                }
+
+                                if (expectedTok != 0
+                                    && expectedTok != NativeTypeProfileSlot.MegamorphicSentinel
+                                    && (uint)tokenValId < (uint)initialValCount)
+                                {
+                                    int loadDefIdx = defInstrIdx[tokenValId];
+                                    if ((uint)loadDefIdx < (uint)cmpDefIdx)
+                                    {
+                                        ref readonly var loadIns = ref (outBuf is not null ? ref outBuf[loadDefIdx] : ref instrs[loadDefIdx]);
+                                        if (loadIns.Op == IrOp.ObjLoadTypeToken && loadIns.Dest == tokenValId)
+                                        {
+                                            var guard = new IrInstruction
+                                            {
+                                                Op = IrOp.GuardTypeToken,
+                                                ResultType = IrType.Void,
+                                                Dest = -1,
+                                                Src0 = loadIns.Src0,
+                                                Src1 = ins.Src1,
+                                                Imm = expectedTok,
+                                            };
+                                            if (outBuf is not null) AppendInstr(ref outBuf, ref outCount, in guard);
+                                            else instrs[i] = guard;
+                                            changed = true;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -2971,6 +3067,7 @@ internal static class IrOptimizer
                 }
                 case IrOp.BranchIfTrue:
                 case IrOp.BranchIfFalse:
+                case IrOp.GuardTypeToken:
                 {
                     int fall = b + 1 < bCount ? b + 1 : -1;
                     int to = (uint)term.Src1 < (uint)labelCount ? labelToBlock[term.Src1] : -1;
@@ -3067,6 +3164,7 @@ internal static class IrOptimizer
                 }
                 case IrOp.BranchIfTrue:
                 case IrOp.BranchIfFalse:
+                case IrOp.GuardTypeToken:
                 {
                     int fall = b + 1 < bCount ? b + 1 : -1;
                     int to = (uint)term.Src1 < (uint)labelCount ? labelToBlock[term.Src1] : -1;
@@ -3301,6 +3399,7 @@ internal static class IrOptimizer
                     break;
                 case IrOp.BranchIfTrue:
                 case IrOp.BranchIfFalse:
+                case IrOp.GuardTypeToken:
                     if ((seen[ins.Src1 >> 6] & (1UL << (ins.Src1 & 63))) != 0)
                         return true;
                     break;
@@ -3603,8 +3702,9 @@ internal static class IrOptimizer
         }
     }
 
-    private static bool RunGvnAndLoadCse(MutableFunction fn, ref CfgInfo cfg)
+    private static bool RunGvnAndLoadCse(MutableFunction fn, ref CfgInfo cfg, out bool cfgChanged)
     {
+        cfgChanged = false;
         if (fn.InstrCount < 2 || cfg.BlockCount == 0)
             return false;
 
@@ -3629,10 +3729,14 @@ internal static class IrOptimizer
         Stack<WindowKey>? winUndo = null;
         Dictionary<int, (int ValId, int DefIdx)>? nonNullTable = null;
         Stack<(int Key, (int ValId, int DefIdx) PrevVal, bool HadPrev)>? nonNullUndo = null;
+        Dictionary<int, (long Token, int ObjValId, int DefIdx)>? exactTypeTable = null;
+        Stack<(int Key, (long Token, int ObjValId, int DefIdx) PrevVal, bool HadPrev)>? exactTypeUndo = null;
         Dictionary<ObjSliceWindowKey, List<ObjSliceWindowEntry>>? objWinTable = null;
         Stack<ObjSliceWindowKey>? objWinUndo = null;
+        bool[]? isNullConst = null;
 
         bool changed = false;
+        bool localCfgChanged = false;
         var instrs = fn.Instrs;
         var callArgs = fn.CallArgs;
         bool isVoid = fn.IsVoidReturn;
@@ -3640,6 +3744,10 @@ internal static class IrOptimizer
         var blockEnd = cfg.BlockEnd;
         var domChildHead = cfg.DomChildHead;
         var domChildNext = cfg.DomChildNext;
+        var predOffsets = cfg.PredOffsets;
+        var predEdges = cfg.PredEdges;
+        var labelToBlock = cfg.LabelToBlock;
+        int blockCount = cfg.BlockCount;
 
         try
         {
@@ -3664,25 +3772,54 @@ internal static class IrOptimizer
                 changed = true;
             }
 
+            void PushExactType(int key, long token, int objValId, int defIdx)
+            {
+                exactTypeTable ??= new Dictionary<int, (long Token, int ObjValId, int DefIdx)>(8);
+                exactTypeUndo ??= new Stack<(int Key, (long Token, int ObjValId, int DefIdx) PrevVal, bool HadPrev)>(16);
+                bool hadPrev = exactTypeTable.TryGetValue(key, out var prev);
+                exactTypeUndo.Push((key, prev, hadPrev));
+                exactTypeTable[key] = (token, objValId, defIdx);
+            }
+
+            void PopExactTypeTo(int mark)
+            {
+                if (exactTypeUndo is not null && exactTypeTable is not null)
+                {
+                    while (exactTypeUndo.Count > mark)
+                    {
+                        var entry = exactTypeUndo.Pop();
+                        if (entry.HadPrev)
+                            exactTypeTable[entry.Key] = entry.PrevVal;
+                        else
+                            exactTypeTable.Remove(entry.Key);
+                    }
+                }
+            }
+
             void VisitBlock(int b)
             {
                 int domMark = domNodeCount;
                 int winMark = winUndo?.Count ?? 0;
                 int nonNullMark = nonNullUndo?.Count ?? 0;
+                int exactTypeMark = exactTypeUndo?.Count ?? 0;
                 int objWinMark = objWinUndo?.Count ?? 0;
                 ClearLocalLoads();
 
                 int start = blockStart[b];
                 int end = blockEnd[b];
+                int fallGuardObj = -1;
+                long fallGuardToken = 0;
+                int fallGuardFailLabel = -1;
+
                 for (int i = start; i <= end; i++)
                 {
                     var ins = instrs[i];
                     if (ins.Op is IrOp.Nop or IrOp.Label)
                         continue;
 
-                    if (changed)
+                    if (alias is not null)
                     {
-                        ins = RewriteOperands(in ins, alias!, valCount, isVoid, callArgs);
+                        ins = RewriteOperands(in ins, alias, valCount, isVoid, callArgs);
                         instrs[i] = ins;
                     }
 
@@ -3692,8 +3829,66 @@ internal static class IrOptimizer
                         continue;
                     }
 
+                    // Dominator-scoped GuardTypeToken folding (void branch instruction):
+                    //   - Matching known exact type -> redundant guard eliminated to Nop!
+                    //   - Conflicting known exact type -> folded to unconditional Jump(failLabel)!
+                    if (ins.Op == IrOp.GuardTypeToken)
+                    {
+                        if (exactTypeTable is not null && exactTypeTable.TryGetValue(ins.Src0, out var knownGuard))
+                        {
+                            if (knownGuard.Token == ins.Imm)
+                            {
+                                instrs[i] = NopInstr;
+                                changed = true;
+                                localCfgChanged = true;
+                                continue;
+                            }
+                            else
+                            {
+                                instrs[i] = new IrInstruction { Op = IrOp.Jump, ResultType = IrType.Void, Dest = -1, Src0 = ins.Src1 };
+                                changed = true;
+                                localCfgChanged = true;
+                                continue;
+                            }
+                        }
+
+                        if (i == end)
+                        {
+                            fallGuardObj = ins.Src0;
+                            fallGuardToken = ins.Imm;
+                            fallGuardFailLabel = ins.Src1;
+                        }
+                        continue;
+                    }
+
                     if (ins.Dest < 0)
                         continue;
+
+                    if (ins.Op == IrOp.ConstNullObj)
+                    {
+                        isNullConst ??= new bool[valCount];
+                        isNullConst[ins.Dest] = true;
+                    }
+                    else if (ins.Op is IrOp.EqObj or IrOp.NeObj
+                        && isNullConst is not null
+                        && nonNullTable is not null)
+                    {
+                        bool src0Null = (uint)ins.Src0 < (uint)valCount && isNullConst[ins.Src0];
+                        bool src1Null = (uint)ins.Src1 < (uint)valCount && isNullConst[ins.Src1];
+                        if ((src0Null && nonNullTable.ContainsKey(ins.Src1))
+                            || (src1Null && nonNullTable.ContainsKey(ins.Src0)))
+                        {
+                            instrs[i] = new IrInstruction
+                            {
+                                Op = IrOp.ConstI32,
+                                ResultType = IrType.I32,
+                                Dest = ins.Dest,
+                                Imm = ins.Op == IrOp.EqObj ? 0 : 1,
+                            };
+                            changed = true;
+                            continue;
+                        }
+                    }
 
                     // Dominator-scoped redundant CheckNotNull elimination:
                     // Both CheckNotNull(x) dominated by CheckNotNull(x) and CheckNotNull(CheckNotNull(x))
@@ -3716,6 +3911,64 @@ internal static class IrOptimizer
                         bool hadPrevDest = nonNullTable.TryGetValue(ins.Dest, out var prevDest);
                         nonNullUndo.Push((ins.Dest, prevDest, hadPrevDest));
                         nonNullTable[ins.Dest] = (ins.Dest, i);
+                        continue;
+                    }
+
+                    // Dominator-scoped redundant CheckExactType elimination & exact-type proof propagation
+                    if (ins.Op == IrOp.CheckExactType)
+                    {
+                        if (exactTypeTable is not null
+                            && exactTypeTable.TryGetValue(ins.Src0, out var knownExact)
+                            && knownExact.DefIdx < i)
+                        {
+                            if (knownExact.Token == ins.Imm)
+                            {
+                                RecordAlias(ins.Dest, knownExact.ObjValId);
+                                instrs[i] = NopInstr;
+                                continue;
+                            }
+
+                            // Contradictory exact-type proof (knownExact.Token != ins.Imm): guaranteed TypeMismatch trap.
+                            // Alias ins.Dest -> knownExact.ObjValId so any dominated child references remain SSA-valid before DCE.
+                            RecordAlias(ins.Dest, knownExact.ObjValId);
+                            instrs[i] = new IrInstruction
+                            {
+                                Op = IrOp.Trap,
+                                ResultType = IrType.Void,
+                                Dest = -1,
+                                Imm = (int)TrapKind.TypeMismatch,
+                            };
+                            for (int k = i + 1; k <= end; k++)
+                                instrs[k] = NopInstr;
+                            changed = true;
+                            localCfgChanged = true;
+                            break;
+                        }
+
+                        nonNullTable ??= new Dictionary<int, (int ValId, int DefIdx)>(16);
+                        nonNullUndo ??= new Stack<(int Key, (int ValId, int DefIdx) PrevVal, bool HadPrev)>(16);
+                        bool hadPrevDest = nonNullTable.TryGetValue(ins.Dest, out var prevDest);
+                        nonNullUndo.Push((ins.Dest, prevDest, hadPrevDest));
+                        nonNullTable[ins.Dest] = (ins.Dest, i);
+
+                        PushExactType(ins.Src0, ins.Imm, ins.Dest, i);
+                        PushExactType(ins.Dest, ins.Imm, ins.Dest, i);
+                        continue;
+                    }
+
+                    // Constant-fold ObjLoadTypeToken(x) whenever x's exact runtime type is already proven by a dominating guard
+                    if (ins.Op == IrOp.ObjLoadTypeToken
+                        && exactTypeTable is not null
+                        && exactTypeTable.TryGetValue(ins.Src0, out var knownToken))
+                    {
+                        instrs[i] = new IrInstruction
+                        {
+                            Op = IrOp.ConstI64,
+                            ResultType = IrType.I64,
+                            Dest = ins.Dest,
+                            Imm = knownToken.Token,
+                        };
+                        changed = true;
                         continue;
                     }
 
@@ -3824,7 +4077,7 @@ internal static class IrOptimizer
                         continue;
                     }
 
-                    // Dominator-scoped GVN for pure ops, BufLen, immutable DataLoad*, and Div/Rem (dominated identical div cannot trap!)
+                    // Dominator-scoped GVN for pure ops (incl. immutable ObjLoadTypeToken), BufLen, immutable DataLoad*, and Div/Rem
                     if (IsPureTrapFree(ins.Op)
                         || ins.Op == IrOp.BufLen
                         || IsDataLoad(ins.Op)
@@ -3861,9 +4114,36 @@ internal static class IrOptimizer
                 NextInstr:;
                 }
 
+                // If block `b` ends with GuardTypeToken(obj, tok, failLbl), propagate exact-type fact into its
+                // sole-predecessor fall-through child block and entire dominated subtree!
+                int provenFallBlock = -1;
+                if (fallGuardObj >= 0 && b + 1 < blockCount)
+                {
+                    int fall = b + 1;
+                    int failBlk = (uint)fallGuardFailLabel < (uint)labelToBlock.Length ? labelToBlock[fallGuardFailLabel] : -1;
+                    if (failBlk != fall
+                        && predOffsets[fall + 1] - predOffsets[fall] == 1
+                        && predEdges[predOffsets[fall]] == b)
+                    {
+                        provenFallBlock = fall;
+                    }
+                }
+
                 // Recurse into dominator children (ascending block order via intrusive list)
                 for (int c = domChildHead[b]; c >= 0; c = domChildNext[c])
-                    VisitBlock(c);
+                {
+                    if (c == provenFallBlock)
+                    {
+                        int fallMark = exactTypeUndo?.Count ?? 0;
+                        PushExactType(fallGuardObj, fallGuardToken, fallGuardObj, end);
+                        VisitBlock(c);
+                        PopExactTypeTo(fallMark);
+                    }
+                    else
+                    {
+                        VisitBlock(c);
+                    }
+                }
 
                 // Unwind dominator scope in strict LIFO O(entries) time
                 while (domNodeCount > domMark)
@@ -3897,6 +4177,8 @@ internal static class IrOptimizer
                     }
                 }
 
+                PopExactTypeTo(exactTypeMark);
+
                 if (objWinUndo is not null && objWinTable is not null)
                 {
                     while (objWinUndo.Count > objWinMark)
@@ -3912,9 +4194,10 @@ internal static class IrOptimizer
 
             VisitBlock(0);
 
-            if (changed)
-                ApplyAliases(fn, alias!, valCount);
+            if (alias is not null)
+                ApplyAliases(fn, alias, valCount);
 
+            cfgChanged = localCfgChanged;
             return changed;
         }
         finally
@@ -4277,7 +4560,7 @@ internal static class IrOptimizer
                             {
                                 hoistable = !hasBufWriteOrCall;
                             }
-                            else if ((ins.Op == IrOp.BufLen || IsDataLoad(ins.Op) || ins.Op == IrOp.CheckNotNull) && b == header && i <= headerTrapCutoff)
+                            else if ((ins.Op is IrOp.BufLen or IrOp.CheckNotNull or IrOp.CheckExactType || IsDataLoad(ins.Op)) && b == header && i <= headerTrapCutoff)
                             {
                                 hoistable = true;
                             }
@@ -4379,11 +4662,11 @@ internal static class IrOptimizer
                     if (li >= 0 && !IsBlockInLoop(li, curBlock))
                         ins = new IrInstruction { Op = IrOp.Jump, ResultType = IrType.Void, Dest = -1, Src0 = headerPreLabel[loopHeader[li]] };
                 }
-                else if (ins.Op is IrOp.BranchIfTrue or IrOp.BranchIfFalse && (uint)ins.Src1 < (uint)origLabelCount)
+                else if (ins.Op is IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.GuardTypeToken && (uint)ins.Src1 < (uint)origLabelCount)
                 {
                     int li = labelToLoopIdx[ins.Src1];
                     if (li >= 0 && !IsBlockInLoop(li, curBlock))
-                        ins = new IrInstruction { Op = ins.Op, ResultType = IrType.Void, Dest = -1, Src0 = ins.Src0, Src1 = headerPreLabel[loopHeader[li]] };
+                        ins = new IrInstruction { Op = ins.Op, ResultType = IrType.Void, Dest = -1, Src0 = ins.Src0, Src1 = headerPreLabel[loopHeader[li]], Imm = ins.Imm };
                 }
                 else if (ins.Op == IrOp.Switch)
                 {
@@ -5002,7 +5285,7 @@ internal static class IrOptimizer
                                 cfgModified8a = true;
                             }
                         }
-                        else if (ins.Op is IrOp.BranchIfTrue or IrOp.BranchIfFalse)
+                        else if (ins.Op is IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.GuardTypeToken)
                         {
                             int cur = ins.Src1;
                             int steps = 0;
@@ -5013,7 +5296,7 @@ internal static class IrOptimizer
                             }
                             if (cur != ins.Src1)
                             {
-                                ins = new IrInstruction { Op = ins.Op, ResultType = IrType.Void, Dest = -1, Src0 = ins.Src0, Src1 = cur };
+                                ins = new IrInstruction { Op = ins.Op, ResultType = IrType.Void, Dest = -1, Src0 = ins.Src0, Src1 = cur, Imm = ins.Imm };
                                 anyChanged = true;
                                 cfgModified8a = true;
                             }
@@ -5055,7 +5338,7 @@ internal static class IrOptimizer
                 for (int i = 0; i < n; i++)
                 {
                     ref var ins = ref instrs[i];
-                    if (ins.Op is IrOp.Jump or IrOp.BranchIfTrue or IrOp.BranchIfFalse)
+                    if (ins.Op is IrOp.Jump or IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.GuardTypeToken)
                     {
                         int target = ins.Op == IrOp.Jump ? ins.Src0 : ins.Src1;
                         int next = i + 1;
@@ -5221,7 +5504,7 @@ internal static class IrOptimizer
             ref readonly var ins = ref instrs[i];
             if (ins.Op == IrOp.Jump)
                 refs[ins.Src0]++;
-            else if (ins.Op is IrOp.BranchIfTrue or IrOp.BranchIfFalse)
+            else if (ins.Op is IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.GuardTypeToken)
                 refs[ins.Src1]++;
             else if (ins.Op == IrOp.Switch)
             {
@@ -5347,6 +5630,7 @@ internal static class IrOptimizer
                         break;
                     case IrOp.BranchIfTrue:
                     case IrOp.BranchIfFalse:
+                    case IrOp.GuardTypeToken:
                         s1 = labelRemap[s1];
                         break;
                     case IrOp.Switch:
@@ -5407,6 +5691,404 @@ internal static class IrOptimizer
             if (rentedLocalRemap is not null) ArrayPool<int>.Shared.Return(rentedLocalRemap, clearArray: false);
             if (rentedLabelRemap is not null) ArrayPool<int>.Shared.Return(rentedLabelRemap, clearArray: false);
             if (rentedSwitchRemap is not null) ArrayPool<int>.Shared.Return(rentedSwitchRemap, clearArray: false);
+        }
+    }
+
+    // =========================================================================
+    // Pass 0: Profile-Guided GDV & Monomorphic/Bimorphic Inline Cache Specialization
+    // =========================================================================
+
+    private readonly struct GuardDispatchArm
+    {
+        public readonly int GuardIdx;
+        public readonly long Token;
+        public readonly int NextLabel;
+        public readonly int BodyStart;
+        public readonly int BodyEnd;
+        public readonly int NextLabelIdx;
+
+        public GuardDispatchArm(int guardIdx, long token, int nextLabel, int bodyStart, int bodyEnd, int nextLabelIdx)
+        {
+            GuardIdx = guardIdx;
+            Token = token;
+            NextLabel = nextLabel;
+            BodyStart = bodyStart;
+            BodyEnd = bodyEnd;
+            NextLabelIdx = nextLabelIdx;
+        }
+    }
+
+    private static bool RunTypeProfileSpecialization(
+        MutableFunction fn,
+        ReadOnlySpan<TypeProfileSnapshot> typeProfiles,
+        bool stripRemainingProfiles,
+        bool trackGuardMisses)
+    {
+        bool any = false;
+        for (int depth = 0; depth < 8; depth++)
+        {
+            if (!RunTypeProfileSpecializationPass(fn, typeProfiles, stripRemainingProfiles, trackGuardMisses))
+                break;
+            any = true;
+            if (typeProfiles.IsEmpty)
+                break;
+        }
+        return any;
+    }
+
+    private static bool RunTypeProfileSpecializationPass(
+        MutableFunction fn,
+        ReadOnlySpan<TypeProfileSnapshot> typeProfiles,
+        bool stripRemainingProfiles,
+        bool trackGuardMisses)
+    {
+        var instrs = fn.Instrs;
+        int n = fn.InstrCount;
+        bool hasAnyProfile = false;
+        for (int i = 0; i < n; i++)
+        {
+            if (instrs[i].Op == IrOp.ProfileTypeToken && (typeProfiles.IsEmpty || instrs[i].Src1 == 0))
+            {
+                hasAnyProfile = true;
+                break;
+            }
+        }
+
+        if (!hasAnyProfile)
+            return false;
+
+        // Non-tiered or profile-less optimization: simply strip Tier-0 ProfileTypeToken hooks to Nop (0 bytes overhead).
+        if (typeProfiles.IsEmpty)
+        {
+            if (!stripRemainingProfiles)
+                return false;
+
+            for (int i = 0; i < n; i++)
+            {
+                if (instrs[i].Op == IrOp.ProfileTypeToken)
+                    instrs[i] = NopInstr;
+            }
+            return true;
+        }
+
+        int labelCount = fn.LabelCount;
+        int[]? rentedLabelRefs = labelCount > 0 ? ArrayPool<int>.Shared.Rent(labelCount) : null;
+        int[]? rentedLabelMark = labelCount > 0 ? ArrayPool<int>.Shared.Rent(labelCount) : null;
+        IrInstruction[] outBuf = ArrayPool<IrInstruction>.Shared.Rent(n + 16);
+        int outCount = 0;
+        bool anyChanged = false;
+
+        try
+        {
+            Span<int> labelRefs = labelCount > 0 ? rentedLabelRefs!.AsSpan(0, labelCount) : default;
+            Span<int> labelMarks = labelCount > 0 ? rentedLabelMark!.AsSpan(0, labelCount) : default;
+            if (labelCount > 0)
+            {
+                CountLabelReferences(fn, labelRefs);
+                labelMarks.Fill(-1);
+                for (int i = 0; i < n; i++)
+                {
+                    if (instrs[i].Op == IrOp.Label)
+                        labelMarks[instrs[i].Src0] = i;
+                }
+            }
+
+            bool IsArmSelfContained(int bodyStart, int bodyEnd)
+            {
+                // Verify arm ends with an unconditional terminator and no SSA value or label defined inside escapes.
+                int lastOpIdx = bodyEnd;
+                while (lastOpIdx >= bodyStart && instrs[lastOpIdx].Op == IrOp.Nop)
+                    lastOpIdx--;
+                if (lastOpIdx < bodyStart || !IsUnconditionalTerminator(instrs[lastOpIdx].Op))
+                    return false;
+
+                bool isVoid = fn.IsVoidReturn;
+                var callArgs = fn.CallArgs;
+                var switchTables = fn.SwitchTables;
+
+                // Collect SSA values and labels defined inside [bodyStart..bodyEnd]
+                HashSet<int>? innerVals = null;
+                HashSet<int>? innerLabels = null;
+                for (int k = bodyStart; k <= bodyEnd; k++)
+                {
+                    ref readonly var ci = ref instrs[k];
+                    if (ci.Dest >= 0) (innerVals ??= new HashSet<int>()).Add(ci.Dest);
+                    if (ci.Op == IrOp.Label) (innerLabels ??= new HashSet<int>()).Add(ci.Src0);
+                }
+
+                if (innerVals is null && innerLabels is null)
+                    return true;
+
+                // Ensure no instruction outside [bodyStart..bodyEnd] references innerVals or innerLabels
+                for (int k = 0; k < n; k++)
+                {
+                    if (k >= bodyStart && k <= bodyEnd)
+                        continue;
+                    ref readonly var ext = ref instrs[k];
+                    if (ext.Op == IrOp.Nop) continue;
+
+                    if (innerVals is not null)
+                    {
+                        int mask = GetSsaOperandMask(ext.Op, isVoid);
+                        if ((mask & 1) != 0 && innerVals.Contains(ext.Src0)) return false;
+                        if ((mask & 2) != 0 && innerVals.Contains(ext.Src1)) return false;
+                        if ((mask & 4) != 0 && innerVals.Contains(ext.Src2)) return false;
+                        if (callArgs is not null && ext.Op is IrOp.CallLocal or IrOp.TailCallLocal or IrOp.CallHelper)
+                        {
+                            var cargs = callArgs[ext.Src0].ArgValueIds;
+                            for (int a = 0; a < cargs.Length; a++)
+                                if (innerVals.Contains(cargs[a])) return false;
+                        }
+                    }
+
+                    if (innerLabels is not null)
+                    {
+                        if (ext.Op == IrOp.Jump && innerLabels.Contains(ext.Src0)) return false;
+                        if (ext.Op is IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.GuardTypeToken && innerLabels.Contains(ext.Src1)) return false;
+                        if (ext.Op == IrOp.Switch && switchTables is not null)
+                        {
+                            var tbl = switchTables[ext.Aux];
+                            if (innerLabels.Contains(tbl.DefaultLabel)) return false;
+                            var targets = tbl.TargetLabels;
+                            for (int t = 0; t < targets.Length; t++)
+                                if (innerLabels.Contains(targets[t])) return false;
+                        }
+                    }
+                }
+
+                return true;
+            }
+
+            int NextNonNop(int idx)
+            {
+                while (idx < n && instrs[idx].Op == IrOp.Nop)
+                    idx++;
+                return idx;
+            }
+
+            List<GuardDispatchArm>? arms = null;
+            List<int>? hotIndices = null;
+
+            for (int i = 0; i < n; i++)
+            {
+                ref readonly var ins = ref instrs[i];
+                if (ins.Op != IrOp.ProfileTypeToken || ins.Src1 != 0)
+                {
+                    AppendInstr(ref outBuf, ref outCount, in ins);
+                    continue;
+                }
+
+                int objVal = ins.Src0;
+                int siteId = ins.Aux;
+                anyChanged = true; // At minimum, strip the Tier-0 ProfileTypeToken from the hot path!
+
+                if ((uint)siteId >= (uint)typeProfiles.Length)
+                    continue;
+
+                var snap = typeProfiles[siteId];
+                if (snap.State == TypeProfileState.Uninitialized)
+                    continue;
+
+                // Recognize consecutive GuardTypeToken(objVal, tok_k, nextLbl_k) dispatch chain immediately following ProfileTypeToken
+                arms ??= new List<GuardDispatchArm>(8);
+                arms.Clear();
+
+                int scanPos = NextNonNop(i + 1);
+                bool chainValid = true;
+                while (scanPos < n && instrs[scanPos].Op == IrOp.GuardTypeToken && instrs[scanPos].Src0 == objVal)
+                {
+                    ref readonly var g = ref instrs[scanPos];
+                    int nextLbl = g.Src1;
+                    if ((uint)nextLbl >= (uint)labelCount)
+                    {
+                        chainValid = false;
+                        break;
+                    }
+                    int nextLblIdx = labelMarks[nextLbl];
+                    int bodyStart = scanPos + 1;
+                    int bodyEnd = nextLblIdx - 1;
+                    if (nextLblIdx <= scanPos || bodyEnd < bodyStart || !IsArmSelfContained(bodyStart, bodyEnd))
+                    {
+                        chainValid = false;
+                        break;
+                    }
+
+                    // Ensure no duplicate tokens in the chain
+                    for (int prev = 0; prev < arms.Count; prev++)
+                    {
+                        if (arms[prev].Token == g.Imm)
+                        {
+                            chainValid = false;
+                            break;
+                        }
+                    }
+                    if (!chainValid) break;
+
+                    // All internal separator labels (arms[0..K-2].NextLabel) must have sole predecessor = preceding GuardTypeToken.
+                    // Check the PREVIOUS arm's NextLabel now that we know another arm follows it!
+                    if (arms.Count > 0 && labelRefs[arms[^1].NextLabel] != 1)
+                    {
+                        chainValid = false;
+                        break;
+                    }
+
+                    arms.Add(new GuardDispatchArm(scanPos, g.Imm, nextLbl, bodyStart, bodyEnd, nextLblIdx));
+                    scanPos = NextNonNop(nextLblIdx + 1);
+                }
+
+                if (!chainValid || arms.Count == 0)
+                    continue;
+
+                int armCount = arms.Count;
+                hotIndices ??= new List<int>(2);
+                hotIndices.Clear();
+
+                int FindArmByToken(long tok)
+                {
+                    if (tok == 0 || tok == NativeTypeProfileSlot.MegamorphicSentinel)
+                        return -1;
+                    for (int a = 0; a < armCount; a++)
+                    {
+                        if (arms[a].Token == tok)
+                            return a;
+                    }
+                    return -1;
+                }
+
+                if (snap.State == TypeProfileState.Monomorphic)
+                {
+                    int h0 = FindArmByToken((long)snap.PrimaryToken);
+                    if (h0 >= 0) hotIndices.Add(h0);
+                }
+                else if (snap.State == TypeProfileState.Bimorphic)
+                {
+                    int h0 = FindArmByToken((long)snap.PrimaryToken);
+                    int h1 = FindArmByToken((long)snap.SecondaryToken);
+                    if (h0 >= 0) hotIndices.Add(h0);
+                    if (h1 >= 0 && h1 != h0) hotIndices.Add(h1);
+                }
+                else if (snap.State == TypeProfileState.Megamorphic)
+                {
+                    // Dominant-class GDV heuristic (RyuJIT PGO style): hoist dominant token if >= 75% of observations
+                    if (snap.PrimaryCount > 0 && snap.PrimaryCount >= 3 * Math.Max(1L, snap.SecondaryCount))
+                    {
+                        int h0 = FindArmByToken((long)snap.PrimaryToken);
+                        if (h0 >= 0) hotIndices.Add(h0);
+                    }
+                }
+
+                bool emitMissProfile = trackGuardMisses
+                    && hotIndices.Count > 0
+                    && snap.State is TypeProfileState.Monomorphic or TypeProfileState.Bimorphic;
+
+                // Build permutation: hot arms first (in descending frequency order), then remaining cold arms in original order
+                var perm = new int[armCount];
+                int pLen = 0;
+                for (int h = 0; h < hotIndices.Count; h++)
+                    perm[pLen++] = hotIndices[h];
+                for (int a = 0; a < armCount; a++)
+                {
+                    bool alreadyHot = false;
+                    for (int h = 0; h < hotIndices.Count; h++)
+                        if (hotIndices[h] == a) { alreadyHot = true; break; }
+                    if (!alreadyHot)
+                        perm[pLen++] = a;
+                }
+
+                int missOnlyLabel = (emitMissProfile && hotIndices.Count == armCount) ? fn.AllocLabel() : -1;
+
+                // Emit reordered chain, reusing original separator labels sepLabel[0..armCount-1] cleanly
+                for (int m = 0; m < armCount; m++)
+                {
+                    var arm = arms[perm[m]];
+                    int sepLbl = arms[m].NextLabel;
+                    int guardTarget = (m == armCount - 1 && missOnlyLabel >= 0) ? missOnlyLabel : sepLbl;
+
+                    AppendInstr(ref outBuf, ref outCount, new IrInstruction
+                    {
+                        Op = IrOp.GuardTypeToken,
+                        ResultType = IrType.Void,
+                        Dest = -1,
+                        Src0 = objVal,
+                        Src1 = guardTarget,
+                        Imm = arm.Token,
+                    });
+
+                    for (int b = arm.BodyStart; b <= arm.BodyEnd; b++)
+                        AppendInstr(ref outBuf, ref outCount, in instrs[b]);
+
+                    if (m < armCount - 1)
+                    {
+                        AppendInstr(ref outBuf, ref outCount, new IrInstruction
+                        {
+                            Op = IrOp.Label,
+                            ResultType = IrType.Void,
+                            Dest = -1,
+                            Src0 = sepLbl,
+                        });
+
+                        if (emitMissProfile && m + 1 == hotIndices.Count)
+                        {
+                            AppendInstr(ref outBuf, ref outCount, new IrInstruction
+                            {
+                                Op = IrOp.ProfileTypeToken,
+                                ResultType = IrType.Void,
+                                Dest = -1,
+                                Src0 = objVal,
+                                Src1 = 1, // Tier-1 guard-miss tracking
+                                Aux = siteId,
+                            });
+                        }
+                    }
+                    else
+                    {
+                        if (missOnlyLabel >= 0)
+                        {
+                            AppendInstr(ref outBuf, ref outCount, new IrInstruction
+                            {
+                                Op = IrOp.Label,
+                                ResultType = IrType.Void,
+                                Dest = -1,
+                                Src0 = missOnlyLabel,
+                            });
+                            AppendInstr(ref outBuf, ref outCount, new IrInstruction
+                            {
+                                Op = IrOp.ProfileTypeToken,
+                                ResultType = IrType.Void,
+                                Dest = -1,
+                                Src0 = objVal,
+                                Src1 = 1, // Tier-1 guard-miss tracking
+                                Aux = siteId,
+                            });
+                        }
+
+                        AppendInstr(ref outBuf, ref outCount, new IrInstruction
+                        {
+                            Op = IrOp.Label,
+                            ResultType = IrType.Void,
+                            Dest = -1,
+                            Src0 = sepLbl,
+                        });
+                    }
+                }
+
+                // Advance loop cursor to the end of the re-emitted chain (last NextLabelIdx)
+                i = arms[armCount - 1].NextLabelIdx;
+            }
+
+            if (anyChanged)
+            {
+                fn.ReplaceInstrs(outBuf, outCount);
+                outBuf = Array.Empty<IrInstruction>();
+            }
+
+            return anyChanged;
+        }
+        finally
+        {
+            if (rentedLabelRefs is not null) ArrayPool<int>.Shared.Return(rentedLabelRefs, clearArray: false);
+            if (rentedLabelMark is not null) ArrayPool<int>.Shared.Return(rentedLabelMark, clearArray: false);
+            if (outBuf.Length > 0) ArrayPool<IrInstruction>.Shared.Return(outBuf, clearArray: false);
         }
     }
 

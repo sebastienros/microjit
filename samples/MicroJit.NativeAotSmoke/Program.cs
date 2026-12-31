@@ -692,6 +692,136 @@ static void Require(bool condition, string message)
     Console.WriteLine("  [PASS] Phase 2 class/nested-ObjectRef/string/T[] accessors ([UnsafeAccessor], 0 B alloc, ObjPtr return, NullReference trap) in NativeAOT");
 }
 
+// 15. Phase 3: Zero-Reflection MethodTable* Type Tokens, GDV & Tiered Inline Caches
+{
+    Require(ClrObjectLayout.IsTypeTokenSupported, "Expected ClrObjectLayout.IsTypeTokenSupported == true in NativeAOT");
+    Require(ClrObjectLayout.TypeTokenOffset >= 0, $"Expected non-negative TypeTokenOffset, got {ClrObjectLayout.TypeTokenOffset}");
+
+    var tokBase = ClrObjectLayout.GetExactTypeToken<SmokePolyBase>();
+    var tokAlpha = ClrObjectLayout.GetExactTypeToken<SmokePolyAlpha>();
+    var tokBeta = ClrObjectLayout.GetExactTypeToken<SmokePolyBeta>();
+    var tokGamma = ClrObjectLayout.GetExactTypeToken<SmokePolyGamma>();
+    var tokStr = JitTypeToken.String;
+    var tokIntArr = JitTypeToken.ForArray<int>();
+    Require(tokBase.IsValid && tokAlpha.IsValid && tokBeta.IsValid && tokGamma.IsValid, "Expected valid NativeAOT type tokens");
+    Require(tokBase.RawToken != tokAlpha.RawToken && tokAlpha.RawToken != tokBeta.RawToken && tokBeta.RawToken != tokGamma.RawToken,
+        "Expected distinct NativeAOT exact type tokens for base and concrete derived classes");
+    Require(tokStr.IsValid && tokIntArr.IsValid && tokStr.RawToken != tokIntArr.RawToken, "Expected distinct string and array type tokens");
+
+    var fBaseId = JitField.Class((SmokePolyBase b) => ref b.BaseId, "BaseId");
+    var fAlphaScale = JitField.Class((SmokePolyAlpha a) => ref a.Scale, "Scale");
+    var fBetaBonus = JitField.Class((SmokePolyBeta b) => ref b.Bonus, "Bonus");
+    var fGammaMul = JitField.Class((SmokePolyGamma g) => ref g.Multiplier, "Multiplier");
+
+    // 15a. IsExactType<T> & CheckExactType<T>
+    var objParam = JitExpression.Parameter<SmokePolyBase>("obj");
+    var isAlphaExpr = JitExpression.Func<SmokePolyBase, bool>(JitExpression.IsExactType(objParam, tokAlpha), objParam, "smoke_is_alpha");
+    using (var compiledIs = isAlphaExpr.Compile(new JitCompileOptions { Backend = JitBackendKind.NativeJit, Optimization = OptimizationLevel.O2 }))
+    {
+        Require(compiledIs.Delegate(new SmokePolyAlpha { BaseId = 1, Scale = 2.0 }), "Expected IsExactType<Alpha>(alpha) == true");
+        Require(!compiledIs.Delegate(new SmokePolyBase { BaseId = 1 }), "Expected IsExactType<Alpha>(base) == false");
+        Require(!compiledIs.Delegate(new SmokePolyBeta { BaseId = 1, Bonus = 5.0 }), "Expected IsExactType<Alpha>(beta) == false");
+        Require(!compiledIs.Delegate(null!), "Expected IsExactType<Alpha>(null) == false");
+    }
+
+    var checkAlphaExpr = JitExpression.Func<SmokePolyBase, double>(
+        JitExpression.Field(JitExpression.CheckExactType(objParam, tokAlpha), fAlphaScale),
+        objParam, "smoke_check_alpha");
+    using (var compiledChk = checkAlphaExpr.Compile(new JitCompileOptions { Backend = JitBackendKind.NativeJit, Optimization = OptimizationLevel.O2 }))
+    {
+        Require(Math.Abs(compiledChk.Delegate(new SmokePolyAlpha { BaseId = 2, Scale = 3.5 }) - 3.5) < 1e-12, "Expected CheckExactType hit");
+        bool gotTypeMismatch = false;
+        try { _ = compiledChk.Delegate(new SmokePolyBeta { BaseId = 2, Bonus = 9.0 }); }
+        catch (JitTrapException ex) when (ex.Trap == TrapKind.TypeMismatch) { gotTypeMismatch = true; }
+        Require(gotTypeMismatch, "Expected TrapKind.TypeMismatch on CheckExactType mismatch");
+    }
+
+    // 15b. Tier-0 -> Tier-1 Monomorphic IC -> Deopt to Bimorphic -> Megamorphic + 0 B steady-state alloc
+    var arrParam = JitExpression.Parameter<SmokePolyBase[]>("items");
+    var sumVar = JitExpression.Variable<double>("sum");
+    var dispatchExpr = JitExpression.Func<SmokePolyBase[], double>(
+        JitExpression.Block(
+            [sumVar],
+            JitExpression.ForEachArray<SmokePolyBase>(arrParam, item =>
+                JitExpression.AddAssign(
+                    sumVar,
+                    JitExpression.TypeDispatch(
+                        item,
+                        fallback: JitExpression.Constant(-1.0),
+                        JitExpression.TypeCase(tokAlpha, a => JitExpression.Convert(JitExpression.Field(a, fBaseId), JitType.Double) * JitExpression.Field(a, fAlphaScale)),
+                        JitExpression.TypeCase(tokBeta, b => JitExpression.Convert(JitExpression.Field(b, fBaseId), JitType.Double) + JitExpression.Field(b, fBetaBonus)),
+                        JitExpression.TypeCase(tokGamma, g => JitExpression.Convert(JitExpression.Field(g, fBaseId), JitType.Double) * JitExpression.Convert(JitExpression.Field(g, fGammaMul), JitType.Double)))),
+                fuelPerIteration: 0),
+            sumVar),
+        arrParam, "smoke_poly_ic");
+
+    var gammaOnly = new SmokePolyBase[32];
+    var betaOnly = new SmokePolyBase[32];
+    var mixed = new SmokePolyBase[32];
+    double expGamma = 0, expBeta = 0, expMixed = 0;
+    for (int i = 0; i < 32; i++)
+    {
+        var g = new SmokePolyGamma { BaseId = i + 1, Multiplier = 3 };
+        var b = new SmokePolyBeta { BaseId = i + 1, Bonus = 7.5 };
+        var a = new SmokePolyAlpha { BaseId = i + 1, Scale = 2.5 };
+        gammaOnly[i] = g;
+        expGamma += (i + 1) * 3.0;
+        betaOnly[i] = b;
+        expBeta += (i + 1) + 7.5;
+        mixed[i] = (i % 3) switch { 0 => a, 1 => b, _ => g };
+        expMixed += (i % 3) switch { 0 => (i + 1) * 2.5, 1 => (i + 1) + 7.5, _ => (i + 1) * 3.0 };
+    }
+
+    using var compiledIc = dispatchExpr.Compile(new JitCompileOptions
+    {
+        Backend = JitBackendKind.NativeJit,
+        Optimization = OptimizationLevel.O2,
+        Tiering = new TieringOptions
+        {
+            Enabled = true,
+            InitialTier = ExecutionTier.O0,
+            LoopInitialTier = ExecutionTier.O1,
+            HotThreshold = 4,
+            DeoptMissThreshold = 8,
+            BackgroundCompilation = false,
+        },
+    });
+
+    Require(compiledIc.TypeProfileSiteCount == 1, $"Expected 1 type profile site, got {compiledIc.TypeProfileSiteCount}");
+    var icFn = compiledIc.Delegate;
+
+    // Warm monomorphically on Gamma (registered LAST!) -> promotes to O2 with Monomorphic IC
+    for (int i = 0; i < 6; i++)
+        Require(Math.Abs(icFn(gammaOnly) - expGamma) < 1e-9, "Gamma monomorphic IC result mismatch");
+
+    Require(compiledIc.CurrentOptimizationLevel == OptimizationLevel.O2, "Expected O2 after Tier-1 IC promotion");
+    var monoSnap = compiledIc.GetTypeProfile(0);
+    Require(monoSnap.State == TypeProfileState.Monomorphic && monoSnap.PrimaryToken == tokGamma.RawToken,
+        $"Expected Monomorphic Gamma profile, got {monoSnap}");
+
+    // Steady-state 0 B allocation on monomorphic IC hit
+    long allocStart = GC.GetAllocatedBytesForCurrentThread();
+    double icAcc = 0;
+    for (int i = 0; i < 500; i++)
+        icAcc += icFn(gammaOnly);
+    long allocEnd = GC.GetAllocatedBytesForCurrentThread();
+    Require(allocEnd - allocStart == 0, $"Expected 0 B allocated across 500 IC calls, got {allocEnd - allocStart} B");
+    Require(Math.Abs(icAcc - expGamma * 500.0) < 1e-5, "Steady-state monomorphic IC sum mismatch");
+
+    // Shift traffic to Beta -> triggers bounded deopt #1 (Monomorphic -> Bimorphic)
+    for (int i = 0; i < 4; i++)
+        Require(Math.Abs(icFn(betaOnly) - expBeta) < 1e-9, "Beta fallback/deopt result mismatch");
+    Require(compiledIc.DeoptCount >= 1, $"Expected DeoptCount >= 1 after type shift, got {compiledIc.DeoptCount}");
+    Require(compiledIc.GetTypeProfile(0).State == TypeProfileState.Bimorphic, $"Expected Bimorphic profile, got {compiledIc.GetTypeProfile(0)}");
+
+    // Shift traffic to 3-way mixed -> transitions to Megamorphic and stabilizes cleanly
+    for (int i = 0; i < 4; i++)
+        Require(Math.Abs(icFn(mixed) - expMixed) < 1e-9, "Mixed megamorphic result mismatch");
+    Require(compiledIc.GetTypeProfile(0).State == TypeProfileState.Megamorphic, $"Expected Megamorphic profile, got {compiledIc.GetTypeProfile(0)}");
+
+    Console.WriteLine($"  [PASS] Phase 3 GDV & inline caches (MethodTable* offset={ClrObjectLayout.TypeTokenOffset}, Mono->Bi->Mega deopts={compiledIc.DeoptCount}, 0 B alloc) in NativeAOT");
+}
+
 Console.WriteLine("=== ALL NATIVEAOT CHECKS PASSED! ===");
 
 sealed record SmokeOrder(string Customer, double UnitPrice, int Quantity);
@@ -725,6 +855,26 @@ sealed class SmokeOrderClass
     public double UnitPrice;
     public int Quantity;
     public bool IsTaxable;
+}
+
+class SmokePolyBase
+{
+    public int BaseId;
+}
+
+sealed class SmokePolyAlpha : SmokePolyBase
+{
+    public double Scale;
+}
+
+sealed class SmokePolyBeta : SmokePolyBase
+{
+    public double Bonus;
+}
+
+sealed class SmokePolyGamma : SmokePolyBase
+{
+    public int Multiplier;
 }
 
 static class SmokeClassAccessors

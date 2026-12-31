@@ -12,6 +12,8 @@ internal readonly struct NativeCodegenConfig
     public OptimizationOptions[]? PerFunctionOptimization { get; init; }
     public bool IndirectCrossFunctionCalls { get; init; }
     public nint[]? PerFunctionTierCounters { get; init; }
+    public nint TypeProfilesAddress { get; init; }
+    public nint[]? PerFunctionDeoptCounters { get; init; }
     public bool[]? SkipFunctionEmission { get; init; }
 
     public OptimizationOptions GetFunctionOptimization(int funcIndex)
@@ -22,6 +24,11 @@ internal readonly struct NativeCodegenConfig
     public nint GetTierCounterAddress(int funcIndex)
         => PerFunctionTierCounters is not null && (uint)funcIndex < (uint)PerFunctionTierCounters.Length
             ? PerFunctionTierCounters[funcIndex]
+            : 0;
+
+    public nint GetDeoptCounterAddress(int funcIndex)
+        => PerFunctionDeoptCounters is not null && (uint)funcIndex < (uint)PerFunctionDeoptCounters.Length
+            ? PerFunctionDeoptCounters[funcIndex]
             : 0;
 
     public bool ShouldSkipFunction(int funcIndex)

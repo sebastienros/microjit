@@ -334,6 +334,58 @@ using var compiled = scanExpr.Compile();
 double sum = compiled.Delegate(orderLines); // Zero HandleTable, zero reflection, 0 B allocated!
 ```
 
+## Guarded Devirtualization (GDV) & Inline Caches
+
+When working with interface, base-class, or `object` references (such as heterogeneous arrays, dynamic AST nodes, or polymorphic template models), MicroJit supports zero-reflection **guarded devirtualization** and **Tier-0 / Tier-1 inline caches** directly in cooperative-GC native code — inspired by RyuJIT's PGO GDV pipeline and 100% NativeAOT-safe.
+
+### 1. Exact Runtime Type Tokens (`JitTypeToken` & `ClrObjectLayout`)
+
+- **`ClrObjectLayout.GetExactTypeToken<T>()` / `JitTypeToken.For<T>()`**: Probes and caches the exact runtime `MethodTable*` / `EEType*` identity stored in the CLR object header (verified at startup across sealed, base, derived, `string`, and array probes — zero hardcoded layout assumptions, with automatic interpreter fallback if unavailable).
+- **`ClrObjectLayout.GetExactTypeToken<T>(sample)` / `JitTypeToken.For(sample)`**: Obtains a verified token for classes without a parameterless constructor and validates `sample.GetType() == typeof(T)`.
+- **`JitTypeToken.String` & `JitTypeToken.ForArray<T>()`**: Exact tokens for `string` and single-dimensional arrays `T[]`.
+
+### 2. Type-Guarded Expressions & Inline-Cached Dispatch
+
+- **`JitExpression.IsExactType<T>(obj)`**: Exact runtime type predicate (`obj != null && obj.GetType() == typeof(T)`), returning `JitType.Bool` without trapping on `null`.
+- **`JitExpression.CheckExactType<T>(obj)`**: Asserts an exact concrete runtime type, trapping with `TrapKind.NullReference` on `null` or `TrapKind.TypeMismatch` on mismatch, and narrows CLR type metadata for direct `JitField.Class` access.
+- **`JitExpression.GuardType<T>(obj, typed => fastPath, fallback)`**: Evaluates `obj` once, executes `fastPath` with a concrete-typed read-only variable on exact-type hit (`cmp [reg], MethodTable*; jne fallback`), and falls back cleanly on `null` or type mismatch.
+- **`JitExpression.TypeDispatch(obj, fallback, cases...)`**: Multi-way exact-type dispatch using `JitExpression.TypeCase<T>(typed => body)` with Tier-0 inline-cache profiling enabled by default (`enableInlineCache: true`).
+
+```csharp
+var arrParam = JitExpression.Parameter<IPricedLine[]>("lines");
+var total = JitExpression.Variable<double>("total");
+
+var polyScan = JitExpression.Func<IPricedLine[], double>(
+    JitExpression.Block(
+        [total],
+        JitExpression.ForEachArray<IPricedLine>(arrParam, item =>
+            JitExpression.AddAssign(
+                total,
+                JitExpression.TypeDispatch(
+                    item,
+                    fallback: JitExpression.Constant(0.0),
+                    JitExpression.TypeCase<StandardLine>(s => JitExpression.Field(s, FStdPrice) * JitExpression.Convert(JitExpression.Field(s, FStdQty), JitType.Double)),
+                    JitExpression.TypeCase<VipLine>(v => JitExpression.Field(v, FVipPrice) * JitExpression.Convert(JitExpression.Field(v, FVipQty), JitType.Double) * 0.85)))),
+        total),
+    arrParam);
+
+using var compiled = polyScan.Compile(new JitCompileOptions
+{
+    Tiering = new TieringOptions
+    {
+        Enabled = true,
+        HotThreshold = 16,
+        DeoptMissThreshold = 16, // Re-specializes Mono -> Bi -> Megamorphic on traffic shift
+    },
+});
+```
+
+### 3. Dominator GVN Elimination & Tier-0 → Tier-1 Inline-Cache Lifecycle
+
+- **Dominator exact-type folding**: At `O2+`, `IrOptimizer` tracks proven exact types along dominator paths so redundant `CheckExactType`, `GuardTypeToken`, and `ObjLoadTypeToken` checks on the same object collapse to a single inline comparison, and `IsExactType` + conditional branch patterns fuse directly into `GuardTypeToken`.
+- **Adaptive inline-cache specialization (`TieringOptions`)**: With `TieringOptions.EnableInlineCacheSpecialization = true` (default), Tier 0 records observed concrete types into fixed-size unmanaged `NativeTypeProfileSlot` counters (0 B managed allocation). On Tier-1 promotion, MicroJit hoists the hottest monomorphic or bimorphic concrete case(s) to the front of the native guard chain and strips profiling from the hot path.
+- **Bounded miss-triggered deoptimization**: When `TieringOptions.DeoptMissThreshold > 0` (default `16`), cold-path guard misses decrement a per-function counter and trigger bounded background re-specialization (monomorphic → bimorphic → megamorphic, capped at 2 re-specializations) before finalizing into zero-overhead steady-state native code. Inspect live inline-cache telemetry via `compiled.GetTypeProfile(siteId)`, `compiled.GetTypeProfiles()`, and `compiled.DeoptCount`.
+
 ## AST Rewriting with `JitExpressionVisitor`
 
 Subclass `JitExpressionVisitor` to inspect, optimize, constant-fold, or substitute parameters before lowering to IR:

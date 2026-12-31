@@ -124,6 +124,24 @@ var fluidOptions = new TemplateOptionsBuilder()
         m.Register<InvoiceModel, InvoiceCustomer>("customer", x => x.Customer);
         m.Register<InvoiceModel, InvoiceLineItem[]>("items", x => x.Items);
         m.Register<InvoiceModel, int>("subtotal", x => x.Subtotal);
+
+        m.Register<CatalogReportModel, string>("title", x => x.Title);
+        m.Register<CatalogReportModel, ICatalogLine[]>("lines", x => x.Lines);
+        m.Register<ICatalogLine, string>("code", x => x.Code);
+        m.Register<ICatalogLine, int>("units", x => x.Units);
+        m.Register<ICatalogLine, int>("rate", x => x.Rate);
+        m.Register<PhysicalProductLine, string>("code", x => x.Code);
+        m.Register<PhysicalProductLine, int>("units", x => x.Units);
+        m.Register<PhysicalProductLine, int>("rate", x => x.Rate);
+        m.Register<DigitalLicenseLine, string>("code", x => x.Code);
+        m.Register<DigitalLicenseLine, int>("units", x => x.Units);
+        m.Register<DigitalLicenseLine, int>("rate", x => x.Rate);
+        m.Register<CloudQuotaLine, string>("code", x => x.Code);
+        m.Register<CloudQuotaLine, int>("units", x => x.Units);
+        m.Register<CloudQuotaLine, int>("rate", x => x.Rate);
+        m.Register<ServiceContractLine, string>("code", x => x.Code);
+        m.Register<ServiceContractLine, int>("units", x => x.Units);
+        m.Register<ServiceContractLine, int>("rate", x => x.Rate);
     })
     .Build();
 
@@ -198,6 +216,78 @@ var fluidOptions = new TemplateOptionsBuilder()
     BenchmarkDirectTemplate("Invoice12(Obj[])", fluidTemplate, invoiceSchema, invoice, fluidOptions, outBuf);
 }
 
+// =============================================================================
+// Phase 3: Polymorphic Interface Array GDV + Tier-1 Inline Cache Templates
+// 4 concrete classes with distinct field layouts behind ICatalogLine[];
+// ServiceContractLine is registered LAST and hoisted FIRST by Tier-1 Monomorphic IC!
+// =============================================================================
+
+Console.WriteLine();
+Console.WriteLine("=== Phase 3: Polymorphic ICatalogLine[] GDV + Tier-1 Inline Cache (Zero Reflection) ===");
+Console.WriteLine($"{"Template",-18} | {"Out Chars",9} | {"Fluid Render",14} | {"MicroJit GDV+IC",16} | {"Speedup",9} | {"Tier-1 IC"}");
+Console.WriteLine(new string('-', 98));
+
+{
+    const string catalogTemplate =
+        """<section class="catalog"><h2>{{ title | upcase }}</h2><ul>{% for line in lines %}<li>{{ line.code }}: {{ line.units }} x ${{ line.rate }} = ${{ line.units | times: line.rate }}</li>{% endfor %}</ul></section>""";
+
+    if (!parser.TryParse(catalogTemplate, out var fluidTemplate, out var error))
+        throw new InvalidOperationException($"Fluid parse failed for CatalogReport: {error}");
+
+    var physicalSchema = new FluidModelSchema()
+        .AddString("code", JitField.Class((PhysicalProductLine x) => ref ModelAccessors.PhysCode(x), "Code"))
+        .AddInt32("units", JitField.Class((PhysicalProductLine x) => ref ModelAccessors.PhysUnits(x), "Units"))
+        .AddInt32("rate", JitField.Class((PhysicalProductLine x) => ref ModelAccessors.PhysRate(x), "Rate"));
+
+    var digitalSchema = new FluidModelSchema()
+        .AddString("code", JitField.Class((DigitalLicenseLine x) => ref ModelAccessors.DigCode(x), "Code"))
+        .AddInt32("units", JitField.Class((DigitalLicenseLine x) => ref ModelAccessors.DigUnits(x), "Units"))
+        .AddInt32("rate", JitField.Class((DigitalLicenseLine x) => ref ModelAccessors.DigRate(x), "Rate"));
+
+    var cloudSchema = new FluidModelSchema()
+        .AddString("code", JitField.Class((CloudQuotaLine x) => ref ModelAccessors.CloudCode(x), "Code"))
+        .AddInt32("units", JitField.Class((CloudQuotaLine x) => ref ModelAccessors.CloudUnits(x), "Units"))
+        .AddInt32("rate", JitField.Class((CloudQuotaLine x) => ref ModelAccessors.CloudRate(x), "Rate"));
+
+    var serviceSchema = new FluidModelSchema()
+        .AddString("code", JitField.Class((ServiceContractLine x) => ref ModelAccessors.SvcCode(x), "Code"))
+        .AddInt32("units", JitField.Class((ServiceContractLine x) => ref ModelAccessors.SvcUnits(x), "Units"))
+        .AddInt32("rate", JitField.Class((ServiceContractLine x) => ref ModelAccessors.SvcRate(x), "Rate"));
+
+    // Register ServiceContractLine LAST (4th) to verify Tier-1 Monomorphic IC hoists it to guard #1!
+    var polyLineSchema = new FluidModelSchema()
+        .AddPolymorphicVariant<PhysicalProductLine>(physicalSchema)
+        .AddPolymorphicVariant<DigitalLicenseLine>(digitalSchema)
+        .AddPolymorphicVariant<CloudQuotaLine>(cloudSchema)
+        .AddPolymorphicVariant<ServiceContractLine>(serviceSchema);
+
+    var catalogSchema = new FluidModelSchema()
+        .AddString("title", JitField.Class((CatalogReportModel m) => ref ModelAccessors.CatalogTitle(m), "Title"))
+        .AddArray<ICatalogLine>("lines", JitField.Class((CatalogReportModel m) => ref ModelAccessors.CatalogLines(m), "Lines"), polyLineSchema);
+
+    var monoLines = new ICatalogLine[12];
+    var polyLines = new ICatalogLine[12];
+    for (int i = 0; i < 12; i++)
+    {
+        int u = 1 + (i % 5);
+        int r = 20 + i * 9;
+        monoLines[i] = new ServiceContractLine { SlaLevel = 3, RegionCode = 10 + i, Notes = "24x7", Rate = r, Units = u, Code = $"SVC-{300 + i}" };
+        polyLines[i] = (i % 4) switch
+        {
+            0 => new PhysicalProductLine { Code = $"PHY-{100 + i}", Units = u, Rate = r, WeightGrams = 500 + i * 25 },
+            1 => new DigitalLicenseLine { LicenseTier = 2, Rate = r, Code = $"DIG-{200 + i}", Units = u },
+            2 => new CloudQuotaLine { RegionTag = "us-east", MarginBps = 250, Units = u, Code = $"CLD-{400 + i}", Rate = r },
+            _ => new ServiceContractLine { SlaLevel = 3, RegionCode = 10 + i, Notes = "24x7", Rate = r, Units = u, Code = $"SVC-{300 + i}" },
+        };
+    }
+
+    var monoModel = new CatalogReportModel { Title = "Enterprise Services", Lines = monoLines };
+    var polyModel = new CatalogReportModel { Title = "Mixed Catalog", Lines = polyLines };
+
+    BenchmarkPolymorphicTemplate("Catalog12(MonoIC)", fluidTemplate, catalogSchema, monoModel, fluidOptions, outBuf, TypeProfileState.Monomorphic);
+    BenchmarkPolymorphicTemplate("Catalog12(Poly4)", fluidTemplate, catalogSchema, polyModel, fluidOptions, outBuf, TypeProfileState.Megamorphic);
+}
+
 static void BenchmarkDirectTemplate<TModel>(
     string label,
     IFluidTemplate fluidTemplate,
@@ -245,6 +335,73 @@ static void BenchmarkDirectTemplate<TModel>(
     Console.WriteLine($"{label,-18} | {lenM,9} | {usFluid,11:F2} us | {usMj,13:F2} us | {usFluid / usMj,8:F1}x");
 }
 
+static void BenchmarkPolymorphicTemplate<TModel>(
+    string label,
+    IFluidTemplate fluidTemplate,
+    FluidModelSchema schema,
+    TModel model,
+    TemplateOptions fluidOptions,
+    Span<char> outBuf,
+    TypeProfileState expectedState)
+    where TModel : class
+{
+    var tiering = new TieringOptions
+    {
+        Enabled = true,
+        InitialTier = ExecutionTier.O0,
+        LoopInitialTier = ExecutionTier.O0,
+        TargetOptimization = OptimizationOptions.O2,
+        HotThreshold = 8,
+        BackgroundCompilation = false,
+    };
+
+    using var mj = FluidDirectObjectCompiler.Compile<TModel>(fluidTemplate, schema, JitBackendKind.NativeJit, tiering);
+    var ctx = new TemplateContext(model, fluidOptions);
+
+    // Verify char-for-char parity both at Tier 0 and after Tier-1 IC specialization!
+    string fluidOut = fluidTemplate.Render(ctx);
+    string mjTier0 = mj.Render(model);
+    if (!string.Equals(fluidOut, mjTier0, StringComparison.Ordinal))
+        throw new InvalidOperationException($"Polymorphic Tier-0 output mismatch on {label}!\nFluid:    '{fluidOut}'\nMicroJit: '{mjTier0}'");
+
+    for (int i = 0; i < 100; i++)
+    {
+        _ = fluidTemplate.Render(ctx);
+        _ = mj.RenderToSpan(outBuf, model);
+    }
+
+    string mjTier1 = mj.Render(model);
+    if (!string.Equals(fluidOut, mjTier1, StringComparison.Ordinal))
+        throw new InvalidOperationException($"Polymorphic Tier-1 output mismatch on {label}!\nFluid:    '{fluidOut}'\nMicroJit: '{mjTier1}'");
+
+    var profile = mj.Module.GetTypeProfile(0);
+    if (mj.RenderFn.CurrentOptimizationLevel != OptimizationLevel.O2 || profile.State != expectedState)
+        throw new InvalidOperationException($"Unexpected Tier-1 IC state on {label}: opt={mj.RenderFn.CurrentOptimizationLevel}, profile={profile.State} (expected {expectedState}).");
+
+    const int iters = 20_000;
+    var swFluid = Stopwatch.StartNew();
+    int lenF = 0;
+    for (int i = 0; i < iters; i++)
+        lenF = fluidTemplate.Render(ctx).Length;
+    swFluid.Stop();
+
+    var swMj = Stopwatch.StartNew();
+    int lenM = 0;
+    using (var session = mj.CreateSession())
+    {
+        for (int i = 0; i < iters; i++)
+            lenM = (int)session.InvokeWithCharsAndObject(outBuf, model);
+    }
+    swMj.Stop();
+
+    if (lenF != lenM)
+        throw new InvalidOperationException($"Length mismatch on {label}: {lenF} vs {lenM}");
+
+    double usFluid = swFluid.Elapsed.TotalMicroseconds / iters;
+    double usMj = swMj.Elapsed.TotalMicroseconds / iters;
+    Console.WriteLine($"{label,-18} | {lenM,9} | {usFluid,11:F2} us | {usMj,13:F2} us | {usFluid / usMj,8:F1}x | {mj.RenderFn.CurrentOptimizationLevel} {profile.State}");
+}
+
 public sealed class OrderCardModel
 {
     public string Name { get; set; } = string.Empty;
@@ -276,6 +433,54 @@ public sealed class InvoiceModel
     public InvoiceCustomer Customer { get; set; } = new();
     public InvoiceLineItem[] Items { get; set; } = [];
     public int Subtotal { get; set; }
+}
+
+public interface ICatalogLine
+{
+    string Code { get; }
+    int Units { get; }
+    int Rate { get; }
+}
+
+public sealed class PhysicalProductLine : ICatalogLine
+{
+    public string Code { get; set; } = string.Empty;
+    public int Units { get; set; }
+    public int Rate { get; set; }
+    public int WeightGrams { get; set; }
+}
+
+public sealed class DigitalLicenseLine : ICatalogLine
+{
+    public int LicenseTier { get; set; }
+    public int Rate { get; set; }
+    public string Code { get; set; } = string.Empty;
+    public int Units { get; set; }
+}
+
+public sealed class CloudQuotaLine : ICatalogLine
+{
+    public string RegionTag { get; set; } = string.Empty;
+    public int MarginBps { get; set; }
+    public int Units { get; set; }
+    public string Code { get; set; } = string.Empty;
+    public int Rate { get; set; }
+}
+
+public sealed class ServiceContractLine : ICatalogLine
+{
+    public int SlaLevel { get; set; }
+    public int RegionCode { get; set; }
+    public string Notes { get; set; } = string.Empty;
+    public int Rate { get; set; }
+    public int Units { get; set; }
+    public string Code { get; set; } = string.Empty;
+}
+
+public sealed class CatalogReportModel
+{
+    public string Title { get; set; } = string.Empty;
+    public ICatalogLine[] Lines { get; set; } = [];
 }
 
 internal static class ModelAccessors
@@ -310,4 +515,37 @@ internal static class ModelAccessors
     public static extern ref InvoiceLineItem[] InvoiceItems(InvoiceModel m);
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "<Subtotal>k__BackingField")]
     public static extern ref int InvoiceSubtotal(InvoiceModel m);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "<Title>k__BackingField")]
+    public static extern ref string CatalogTitle(CatalogReportModel m);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "<Lines>k__BackingField")]
+    public static extern ref ICatalogLine[] CatalogLines(CatalogReportModel m);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "<Code>k__BackingField")]
+    public static extern ref string PhysCode(PhysicalProductLine x);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "<Units>k__BackingField")]
+    public static extern ref int PhysUnits(PhysicalProductLine x);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "<Rate>k__BackingField")]
+    public static extern ref int PhysRate(PhysicalProductLine x);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "<Code>k__BackingField")]
+    public static extern ref string DigCode(DigitalLicenseLine x);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "<Units>k__BackingField")]
+    public static extern ref int DigUnits(DigitalLicenseLine x);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "<Rate>k__BackingField")]
+    public static extern ref int DigRate(DigitalLicenseLine x);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "<Code>k__BackingField")]
+    public static extern ref string CloudCode(CloudQuotaLine x);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "<Units>k__BackingField")]
+    public static extern ref int CloudUnits(CloudQuotaLine x);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "<Rate>k__BackingField")]
+    public static extern ref int CloudRate(CloudQuotaLine x);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "<Code>k__BackingField")]
+    public static extern ref string SvcCode(ServiceContractLine x);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "<Units>k__BackingField")]
+    public static extern ref int SvcUnits(ServiceContractLine x);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "<Rate>k__BackingField")]
+    public static extern ref int SvcRate(ServiceContractLine x);
 }

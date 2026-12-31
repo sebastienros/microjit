@@ -38,6 +38,7 @@ public sealed class IrModuleBuilder
     private readonly List<IrFunctionBuilder> _functions = new(1);
     private List<byte[]>? _constData;
     private List<IrFunctionSignature>? _declaredHelpers;
+    private int _typeProfileSiteCount;
     private bool _built;
 
     /// <summary>
@@ -160,6 +161,17 @@ public sealed class IrModuleBuilder
     }
 
     /// <summary>
+    /// Allocates a new zero-based inline-cache type-profiling site identifier for use with
+    /// <see cref="IrFunctionBuilder.ProfileTypeToken(ValObj, int)"/>.
+    /// </summary>
+    /// <returns>The allocated type-profile site identifier.</returns>
+    public int AllocateTypeProfileSite()
+    {
+        EnsureNotBuilt();
+        return _typeProfileSiteCount++;
+    }
+
+    /// <summary>
     /// Finalizes this builder into an immutable <see cref="IrModule"/> and optionally runs <see cref="IrVerifier.Verify"/>.
     /// </summary>
     /// <param name="verify">When <see langword="true"/> (default), validates all functions immediately and throws <see cref="IrVerificationException"/> on invalid IR.</param>
@@ -189,7 +201,7 @@ public sealed class IrModuleBuilder
         var helpersImm = _declaredHelpers is { Count: > 0 } ? [.. _declaredHelpers] : ImmutableArray<IrFunctionSignature>.Empty;
 #endif
 
-        var module = new IrModule(funcsImm, dataImm, helpersImm);
+        var module = new IrModule(funcsImm, dataImm, helpersImm, _typeProfileSiteCount);
 
         if (verify)
             IrVerifier.Verify(module);
@@ -246,6 +258,8 @@ public sealed class IrModuleBuilder
 public sealed class IrFunctionBuilder
 {
     private readonly IrModuleBuilder _module;
+
+    internal int AllocateTypeProfileSite() => _module.AllocateTypeProfileSite();
     private List<IrType>? _locals;
     private readonly List<IrInstruction> _instructions = new(16);
     private readonly List<IrType> _valueTypes = new(16);
@@ -2027,6 +2041,113 @@ public sealed class IrFunctionBuilder
     {
         CheckFn(window.FunctionId);
         return EmitObj(IrOp.WindowLoadObj, window.Id, imm: constByteOffset);
+    }
+
+    // --- Guarded Devirtualization (GDV) & Inline-Cache Type Profiling ---
+
+    /// <summary>
+    /// Loads the exact runtime type token (<c>MethodTable*</c> / <c>EEType*</c>) at header offset <c>0</c>
+    /// from verified non-null managed object <paramref name="nonNullObj"/> as an <see cref="IrType.I64"/>.
+    /// </summary>
+    /// <param name="nonNullObj">Dominating non-null object handle returned by <see cref="CheckNotNull"/>.</param>
+    /// <returns>The exact runtime type token as <see cref="ValI64"/>.</returns>
+    public ValI64 ObjLoadTypeToken(ValObj nonNullObj)
+    {
+        CheckFn(nonNullObj.FunctionId);
+        return EmitI64(IrOp.ObjLoadTypeToken, nonNullObj.Id);
+    }
+
+    /// <summary>
+    /// Verifies that verified non-null managed object <paramref name="nonNullObj"/> has exact runtime type token
+    /// <paramref name="expectedTypeToken"/>, trapping with <see cref="TrapKind.TypeMismatch"/> otherwise,
+    /// and returns a verified non-null, exact-type-checked <see cref="ValObj"/> handle.
+    /// </summary>
+    /// <param name="nonNullObj">Dominating non-null object handle returned by <see cref="CheckNotNull"/>.</param>
+    /// <param name="expectedTypeToken">Non-zero exact runtime type token obtained from <see cref="JitTypeToken"/> or <see cref="ClrObjectLayout"/>.</param>
+    /// <returns>The verified <see cref="ValObj"/> handle.</returns>
+    public ValObj CheckExactType(ValObj nonNullObj, long expectedTypeToken)
+    {
+        CheckFn(nonNullObj.FunctionId);
+        if (expectedTypeToken == 0 || expectedTypeToken == NativeTypeProfileSlot.MegamorphicSentinel)
+            throw new ArgumentOutOfRangeException(nameof(expectedTypeToken), "Expected type token must be a valid non-zero type token.");
+        return EmitObj(IrOp.CheckExactType, nonNullObj.Id, imm: expectedTypeToken);
+    }
+
+    /// <summary>
+    /// Verifies that <paramref name="nonNullObj"/> has exact runtime type <paramref name="expectedType"/>,
+    /// trapping with <see cref="TrapKind.TypeMismatch"/> otherwise.
+    /// </summary>
+    public ValObj CheckExactType(ValObj nonNullObj, JitTypeToken expectedType)
+    {
+        if (!expectedType.IsValid)
+            throw new ArgumentException("Expected type token is invalid.", nameof(expectedType));
+        return CheckExactType(nonNullObj, expectedType.TokenValue);
+    }
+
+    /// <summary>
+    /// Verifies that <paramref name="nonNullObj"/> has exact runtime type <typeparamref name="T"/>,
+    /// trapping with <see cref="TrapKind.TypeMismatch"/> otherwise.
+    /// </summary>
+    public ValObj CheckExactType<T>(ValObj nonNullObj, JitTypeToken<T> expectedType) where T : class
+    {
+        if (!expectedType.IsValid)
+            throw new ArgumentException("Expected type token is invalid.", nameof(expectedType));
+        return CheckExactType(nonNullObj, expectedType.TokenValue);
+    }
+
+    /// <summary>
+    /// Emits a guarded devirtualization branch: compares the exact runtime type token of verified non-null object
+    /// <paramref name="nonNullObj"/> against <paramref name="expectedTypeToken"/> and branches to <paramref name="mismatchLabel"/>
+    /// if they differ; falls through when they match.
+    /// </summary>
+    /// <param name="nonNullObj">Dominating non-null object handle returned by <see cref="CheckNotNull"/>.</param>
+    /// <param name="expectedTypeToken">Non-zero exact runtime type token to match.</param>
+    /// <param name="mismatchLabel">Fallback label jumped to on type mismatch.</param>
+    public void GuardTypeToken(ValObj nonNullObj, long expectedTypeToken, IrLabel mismatchLabel)
+    {
+        CheckFn(nonNullObj.FunctionId);
+        CheckFn(mismatchLabel.FunctionId);
+        if (expectedTypeToken == 0 || expectedTypeToken == NativeTypeProfileSlot.MegamorphicSentinel)
+            throw new ArgumentOutOfRangeException(nameof(expectedTypeToken), "Expected type token must be a valid non-zero type token.");
+        EmitVoid(IrOp.GuardTypeToken, src0: nonNullObj.Id, src1: mismatchLabel.Id, imm: expectedTypeToken);
+    }
+
+    /// <summary>
+    /// Emits a guarded devirtualization branch matching exact runtime type <paramref name="expectedType"/>,
+    /// branching to <paramref name="mismatchLabel"/> on mismatch.
+    /// </summary>
+    public void GuardTypeToken(ValObj nonNullObj, JitTypeToken expectedType, IrLabel mismatchLabel)
+    {
+        if (!expectedType.IsValid)
+            throw new ArgumentException("Expected type token is invalid.", nameof(expectedType));
+        GuardTypeToken(nonNullObj, expectedType.TokenValue, mismatchLabel);
+    }
+
+    /// <summary>
+    /// Emits a guarded devirtualization branch matching exact runtime type <typeparamref name="T"/>,
+    /// branching to <paramref name="mismatchLabel"/> on mismatch.
+    /// </summary>
+    public void GuardTypeToken<T>(ValObj nonNullObj, JitTypeToken<T> expectedType, IrLabel mismatchLabel) where T : class
+    {
+        if (!expectedType.IsValid)
+            throw new ArgumentException("Expected type token is invalid.", nameof(expectedType));
+        GuardTypeToken(nonNullObj, expectedType.TokenValue, mismatchLabel);
+    }
+
+    /// <summary>
+    /// Emits a Tier-0 inline-cache type-profiling hook recording the observed runtime type token of verified non-null
+    /// object <paramref name="nonNullObj"/> into profile site <paramref name="siteId"/> (allocated via
+    /// <see cref="IrModuleBuilder.AllocateTypeProfileSite"/>). Compiled to zero instructions when tiering is disabled
+    /// or after Tier-1 PGO specialization.
+    /// </summary>
+    /// <param name="nonNullObj">Dominating non-null object handle returned by <see cref="CheckNotNull"/>.</param>
+    /// <param name="siteId">Zero-based profile site identifier allocated on the owning <see cref="IrModuleBuilder"/>.</param>
+    public void ProfileTypeToken(ValObj nonNullObj, int siteId)
+    {
+        CheckFn(nonNullObj.FunctionId);
+        if (siteId < 0)
+            throw new ArgumentOutOfRangeException(nameof(siteId), "Type profile site ID must be non-negative.");
+        EmitVoid(IrOp.ProfileTypeToken, src0: nonNullObj.Id, src1: 0, aux: siteId);
     }
 
     private IrValue EmitCall(IrOp op, int targetId, IrFunctionSignature sig, IrValue[] args)

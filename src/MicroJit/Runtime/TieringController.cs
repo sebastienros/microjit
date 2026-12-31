@@ -104,11 +104,14 @@ internal readonly struct TierStep
 /// </summary>
 internal sealed unsafe class TieringController
 {
+    private const int MaxDeoptsPerFunction = 2;
+
     private readonly CompiledModule _module;
     private readonly TieringOptions _options;
     private readonly TierStep[][] _plans;
     private readonly bool[] _isCallLocalTarget;
     private readonly int[]?[] _reachableCallees;
+    private readonly int[]?[] _funcProfileSites;
     private readonly nint[]? _unmanagedHelpers;
     private readonly bool _retainIr;
     private readonly bool _useBackground;
@@ -119,10 +122,17 @@ internal sealed unsafe class TieringController
     private readonly FunctionDispatchSlot[] _slots;
     private readonly int[] _currentStep;
     private readonly int[] _inFlight;
+    private readonly int[] _deoptCount;
+    private readonly bool[] _trackingDeopt;
+    private readonly IrFunction?[]? _latestCompiledIr;
     private readonly long* _tierCounters;
+    private readonly NativeTypeProfileSlot* _typeProfiles;
+    private readonly int _typeProfileCount;
+    private readonly long* _deoptCounters;
 
     private IrModule? _sourceIr;
     private int _functionsBelowMaxTier;
+    private int _functionsTrackingDeopt;
     private int _pendingCount;
     private TaskCompletionSource? _idleTcs;
 
@@ -132,6 +142,9 @@ internal sealed unsafe class TieringController
         TieringOptions options,
         TierStep[][] plans,
         long* tierCounters,
+        NativeTypeProfileSlot* typeProfiles,
+        int typeProfileCount,
+        long* deoptCounters,
         nint[]? unmanagedHelpers,
         bool retainIr,
         nint* nativeFuncPointers,
@@ -144,6 +157,9 @@ internal sealed unsafe class TieringController
         _options = options;
         _plans = plans;
         _tierCounters = tierCounters;
+        _typeProfiles = typeProfiles;
+        _typeProfileCount = typeProfileCount;
+        _deoptCounters = deoptCounters;
         _unmanagedHelpers = unmanagedHelpers;
         _retainIr = retainIr;
         _useBackground = options.BackgroundCompilation && !OperatingSystem.IsBrowser();
@@ -152,9 +168,13 @@ internal sealed unsafe class TieringController
         int fnCount = plans.Length;
         _isCallLocalTarget = fnCount > 1 ? DirectF64AbiAnalyzer.FindCallLocalTargets(sourceIr) : new bool[fnCount];
         _reachableCallees = ComputeReachableCallees(sourceIr);
+        _funcProfileSites = ComputeFunctionProfileSites(sourceIr, _reachableCallees);
         _slots = new FunctionDispatchSlot[fnCount];
         _currentStep = new int[fnCount];
         _inFlight = new int[fnCount];
+        _deoptCount = new int[fnCount];
+        _trackingDeopt = new bool[fnCount];
+        _latestCompiledIr = retainIr ? new IrFunction?[fnCount] : null;
 
         int belowMax = 0;
         for (int i = 0; i < fnCount; i++)
@@ -192,6 +212,11 @@ internal sealed unsafe class TieringController
     public IrModule? SourceIr => Volatile.Read(ref _sourceIr);
 
     public bool HasSourceIr => Volatile.Read(ref _sourceIr) is not null;
+
+    public int GetDeoptCount(int funcIndex) => Volatile.Read(ref _deoptCount[funcIndex]);
+
+    public IrFunction? GetLatestCompiledIr(int funcIndex)
+        => _latestCompiledIr is not null ? Volatile.Read(ref _latestCompiledIr[funcIndex]) : null;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public FunctionDispatchSlot GetSlot(int funcIndex) => Volatile.Read(ref _slots[funcIndex]);
@@ -447,11 +472,99 @@ internal sealed unsafe class TieringController
         return result;
     }
 
+    private static int[]?[] ComputeFunctionProfileSites(IrModule module, int[]?[] reachableCallees)
+    {
+        int fnCount = module.Functions.Length;
+        var result = new int[]?[fnCount];
+        if (module.TypeProfileSiteCount <= 0)
+            return result;
+
+        var directSites = new List<int>?[fnCount];
+        for (int f = 0; f < fnCount; f++)
+        {
+            var instrs = module.Functions[f].Instructions;
+            for (int i = 0; i < instrs.Length; i++)
+            {
+                if (instrs[i].Op == IrOp.ProfileTypeToken)
+                {
+                    int site = instrs[i].Aux;
+                    var list = directSites[f] ??= new List<int>(2);
+                    if (!list.Contains(site))
+                        list.Add(site);
+                }
+            }
+        }
+
+        for (int f = 0; f < fnCount; f++)
+        {
+            List<int>? merged = null;
+            if (directSites[f] is { } own)
+                merged = new List<int>(own);
+
+            var callees = reachableCallees[f];
+            if (callees is not null)
+            {
+                for (int c = 0; c < callees.Length; c++)
+                {
+                    if (directSites[callees[c]] is { } cSites)
+                    {
+                        merged ??= new List<int>(cSites.Count);
+                        for (int k = 0; k < cSites.Count; k++)
+                        {
+                            if (!merged.Contains(cSites[k]))
+                                merged.Add(cSites[k]);
+                        }
+                    }
+                }
+            }
+
+            if (merged is not null && merged.Count > 0)
+                result[f] = merged.ToArray();
+        }
+
+        return result;
+    }
+
+    private TypeProfileSnapshot[]? SnapshotTypeProfiles()
+    {
+        if (_typeProfiles == null || _typeProfileCount <= 0)
+            return null;
+
+        var snapshots = new TypeProfileSnapshot[_typeProfileCount];
+        for (int s = 0; s < _typeProfileCount; s++)
+            snapshots[s] = _typeProfiles[s].ToSnapshot(s);
+        return snapshots;
+    }
+
+    private static bool HasNonMegamorphicSite(int[] sites, TypeProfileSnapshot[] snapshots)
+    {
+        for (int i = 0; i < sites.Length; i++)
+        {
+            int s = sites[i];
+            if ((uint)s < (uint)snapshots.Length && snapshots[s].State != TypeProfileState.Megamorphic)
+                return true;
+        }
+        return false;
+    }
+
+    private static bool FunctionHasMissProfiler(IrFunction fn)
+    {
+        var instrs = fn.Instructions;
+        for (int i = 0; i < instrs.Length; i++)
+        {
+            if (instrs[i].Op == IrOp.ProfileTypeToken && instrs[i].Src1 != 0)
+                return true;
+        }
+        return false;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void PollAfterNativeCall(int funcIndex, FunctionDispatchSlot slot)
     {
         if (_tierCounters[funcIndex] <= 0)
             OnCounterExpired(funcIndex);
+        else if (_deoptCounters is not null && _deoptCounters[funcIndex] <= 0)
+            OnDeoptExpired(funcIndex);
 
         var callees = slot.ReachableCallees;
         if (callees is not null)
@@ -466,6 +579,8 @@ internal sealed unsafe class TieringController
             int c = callees[i];
             if (_tierCounters[c] <= 0)
                 OnCounterExpired(c);
+            else if (_deoptCounters is not null && _deoptCounters[c] <= 0)
+                OnDeoptExpired(c);
         }
     }
 
@@ -552,6 +667,68 @@ internal sealed unsafe class TieringController
         }
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void OnDeoptExpired(int funcIndex)
+    {
+        if (_module.IsDisposed || _deoptCounters is null)
+            return;
+
+        if (Volatile.Read(ref _deoptCount[funcIndex]) >= MaxDeoptsPerFunction)
+        {
+            _deoptCounters[funcIndex] = long.MaxValue;
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _inFlight[funcIndex], 1, 0) != 0)
+            return;
+
+        if (_module.IsDisposed || Volatile.Read(ref _deoptCount[funcIndex]) >= MaxDeoptsPerFunction)
+        {
+            _deoptCounters[funcIndex] = long.MaxValue;
+            Volatile.Write(ref _inFlight[funcIndex], 0);
+            return;
+        }
+
+        // Prevent repeated re-triggering from concurrent callers while deopt re-specialization compiles.
+        _deoptCounters[funcIndex] = long.MaxValue;
+
+        if (!_module.TryEnterExecution())
+        {
+            Volatile.Write(ref _inFlight[funcIndex], 0);
+            return;
+        }
+
+        if (_useBackground)
+        {
+            lock (_waitLock)
+            {
+                _pendingCount++;
+            }
+
+            ThreadPool.UnsafeQueueUserWorkItem(
+                static state => state.Controller.RunBackgroundDeopt(state.FuncIndex),
+                (Controller: this, FuncIndex: funcIndex),
+                preferLocal: false);
+        }
+        else
+        {
+            try
+            {
+                if (!_module.IsDisposed)
+                    DeoptRecompileCore(funcIndex);
+            }
+            catch (ObjectDisposedException)
+            {
+                // Module or scoped CodeArena was disposed; keep existing tier safely.
+            }
+            finally
+            {
+                Volatile.Write(ref _inFlight[funcIndex], 0);
+                _module.ReleaseExecution();
+            }
+        }
+    }
+
     private void RunBackgroundPromotion(int funcIndex)
     {
         try
@@ -561,6 +738,37 @@ internal sealed unsafe class TieringController
             {
                 if (!_module.IsDisposed)
                     PromoteFunctionCore(funcIndex);
+            }
+            finally
+            {
+                _concurrencyGate.Release();
+            }
+        }
+        catch (ObjectDisposedException)
+        {
+            // Module or scoped CodeArena was disposed mid-flight; ignore cleanly.
+        }
+        catch
+        {
+            // Never crash a ThreadPool worker; leave function operating on its current working tier.
+        }
+        finally
+        {
+            Volatile.Write(ref _inFlight[funcIndex], 0);
+            _module.ReleaseExecution();
+            SignalPendingTaskComplete();
+        }
+    }
+
+    private void RunBackgroundDeopt(int funcIndex)
+    {
+        try
+        {
+            _concurrencyGate.Wait();
+            try
+            {
+                if (!_module.IsDisposed)
+                    DeoptRecompileCore(funcIndex);
             }
             finally
             {
@@ -623,6 +831,8 @@ internal sealed unsafe class TieringController
         public readonly ExecutableCodeBlock? UpgradedBatchSimdBlock;
         public readonly FunctionCallFlags CallFlags;
         public readonly bool IsFinalStep;
+        public readonly bool IsDeoptRecompile;
+        public readonly bool HasActiveDeoptGuard;
 
         public CompiledPromotionArtifact(
             int funcIndex,
@@ -634,7 +844,9 @@ internal sealed unsafe class TieringController
             ExecutableCodeBlock codeBlock,
             ExecutableCodeBlock? upgradedBatchSimdBlock,
             FunctionCallFlags callFlags,
-            bool isFinalStep)
+            bool isFinalStep,
+            bool isDeoptRecompile,
+            bool hasActiveDeoptGuard)
         {
             FuncIndex = funcIndex;
             TargetStepIndex = targetStepIndex;
@@ -646,6 +858,8 @@ internal sealed unsafe class TieringController
             UpgradedBatchSimdBlock = upgradedBatchSimdBlock;
             CallFlags = callFlags;
             IsFinalStep = isFinalStep;
+            IsDeoptRecompile = isDeoptRecompile;
+            HasActiveDeoptGuard = hasActiveDeoptGuard;
         }
     }
 
@@ -666,7 +880,24 @@ internal sealed unsafe class TieringController
             return;
         }
 
-        var artifact = CompileSinglePromotion(sourceIr, funcIndex, curStep, curStep + 1);
+        var artifact = CompileSinglePromotion(sourceIr, funcIndex, curStep, curStep + 1, isDeoptRecompile: false, allowMoreDeopts: true);
+        if (!artifact.HasValue)
+            return;
+
+        InstallPromotions(artifact.Value);
+    }
+
+    private void DeoptRecompileCore(int funcIndex)
+    {
+        var sourceIr = Volatile.Read(ref _sourceIr);
+        if (sourceIr is null || _module.IsDisposed)
+            return;
+
+        int newDeoptCount = Interlocked.Increment(ref _deoptCount[funcIndex]);
+        int finalStep = _plans[funcIndex].Length - 1;
+        bool allowMoreDeopts = newDeoptCount < MaxDeoptsPerFunction;
+
+        var artifact = CompileSinglePromotion(sourceIr, funcIndex, finalStep, finalStep, isDeoptRecompile: true, allowMoreDeopts: allowMoreDeopts);
         if (!artifact.HasValue)
             return;
 
@@ -698,7 +929,7 @@ internal sealed unsafe class TieringController
                     if (step >= _plans[f].Length - 1 || !_plans[f][step].IsInterpreted)
                         continue;
 
-                    var compiled = CompileSinglePromotion(sourceIr, f, step, step + 1);
+                    var compiled = CompileSinglePromotion(sourceIr, f, step, step + 1, isDeoptRecompile: false, allowMoreDeopts: true);
                     if (!compiled.HasValue)
                     {
                         DisposeArtifacts(artifacts);
@@ -750,7 +981,9 @@ internal sealed unsafe class TieringController
         IrModule sourceIr,
         int funcIndex,
         int fromStepIndex,
-        int targetStepIndex)
+        int targetStepIndex,
+        bool isDeoptRecompile,
+        bool allowMoreDeopts)
     {
         var fromStep = _plans[funcIndex][fromStepIndex];
         var targetStep = _plans[funcIndex][targetStepIndex];
@@ -758,9 +991,35 @@ internal sealed unsafe class TieringController
         bool isFinal = targetStepIndex >= _plans[funcIndex].Length - 1;
 
         var origFn = sourceIr.Functions[funcIndex];
+        var funcSites = _funcProfileSites[funcIndex];
+        bool useInlineCache = _options.EnableInlineCacheSpecialization && _typeProfiles != null && funcSites is not null;
+
+        TypeProfileSnapshot[]? snapshots = useInlineCache && opt.HasAnyIrOptimizations
+            ? SnapshotTypeProfiles()
+            : null;
+
+        bool canTrackMisses = useInlineCache
+            && opt.HasAnyIrOptimizations
+            && allowMoreDeopts
+            && _options.DeoptMissThreshold > 0
+            && _deoptCounters != null
+            && snapshots is not null
+            && HasNonMegamorphicSite(funcSites!, snapshots);
+
         var optFn = opt.HasAnyIrOptimizations
-            ? IrOptimizer.OptimizeFunction(sourceIr, funcIndex, opt)
+            ? IrOptimizer.OptimizeFunction(
+                sourceIr,
+                funcIndex,
+                opt,
+                typeProfiles: snapshots is not null ? snapshots.AsSpan() : default,
+                stripTypeProfiles: true,
+                trackGuardMisses: canTrackMisses)
             : origFn;
+
+        bool hasActiveDeoptGuard = isFinal && canTrackMisses && FunctionHasMissProfiler(optFn);
+        bool keepProfilingAtThisStep = !opt.HasAnyIrOptimizations
+            ? (useInlineCache && !isFinal)
+            : (canTrackMisses && FunctionHasMissProfiler(optFn));
 
         IrModule compileModule;
         if (ReferenceEquals(optFn, origFn))
@@ -775,10 +1034,13 @@ internal sealed unsafe class TieringController
             compileModule = new IrModule(
                 ImmutableCollectionsMarshal.AsImmutableArray(funcs),
                 sourceIr.ConstData,
-                sourceIr.ExpectedHelpers);
+                sourceIr.ExpectedHelpers,
+                sourceIr.TypeProfileSiteCount);
         }
 
         nint counterAddr = isFinal ? 0 : (nint)(_tierCounters + funcIndex);
+        nint typeProfilesAddr = keepProfilingAtThisStep ? (nint)_typeProfiles : 0;
+        nint deoptCounterAddr = hasActiveDeoptGuard ? (nint)(_deoptCounters + funcIndex) : 0;
         bool isCallLocalTarget = _isCallLocalTarget[funcIndex];
 
         CompiledSingleFunctionImage img;
@@ -791,7 +1053,9 @@ internal sealed unsafe class TieringController
                 isCallLocalTarget,
                 unmanagedHelpers: _unmanagedHelpers,
                 indirectCrossFunctionCalls: true,
-                tierCounterAddress: counterAddr);
+                tierCounterAddress: counterAddr,
+                typeProfilesAddress: typeProfilesAddr,
+                deoptCounterAddress: deoptCounterAddr);
         }
         else if (ArmBase.Arm64.IsSupported)
         {
@@ -802,7 +1066,9 @@ internal sealed unsafe class TieringController
                 isCallLocalTarget,
                 unmanagedHelpers: _unmanagedHelpers,
                 indirectCrossFunctionCalls: true,
-                tierCounterAddress: counterAddr);
+                tierCounterAddress: counterAddr,
+                typeProfilesAddress: typeProfilesAddr,
+                deoptCounterAddress: deoptCounterAddr);
         }
         else
         {
@@ -856,7 +1122,9 @@ internal sealed unsafe class TieringController
             block,
             upgradedBatchBlock,
             callFlags,
-            isFinal);
+            isFinal,
+            isDeoptRecompile,
+            hasActiveDeoptGuard);
     }
 
     private void InstallPromotions(in CompiledPromotionArtifact artifact)
@@ -872,14 +1140,13 @@ internal sealed unsafe class TieringController
                 return;
             }
 
-            installed = InstallSingleArtifactLocked(in artifact, publishSlotNow: true, out bool hitFinal);
-            if (installed && hitFinal && Interlocked.Decrement(ref _functionsBelowMaxTier) == 0)
-                allFinalized = true;
+            installed = InstallSingleArtifactLocked(in artifact, publishSlotNow: true, out allFinalized);
         }
 
         if (installed)
         {
-            JitMetrics.RecordTierPromotion(artifact.FromStep.MetricTag, artifact.TargetStep.MetricTag);
+            if (!artifact.IsDeoptRecompile)
+                JitMetrics.RecordTierPromotion(artifact.FromStep.MetricTag, artifact.TargetStep.MetricTag);
             if (allFinalized)
                 OnAllFunctionsFinalized();
         }
@@ -918,10 +1185,11 @@ internal sealed unsafe class TieringController
             for (int i = 0; i < artifacts.Count; i++)
             {
                 var a = artifacts[i];
-                if (PublishArtifactMetadataLocked(in a, out bool hitFinal))
+                if (PublishArtifactMetadataLocked(in a, out bool moduleFinalized))
                 {
-                    installedList.Add((a.FromStep.MetricTag, a.TargetStep.MetricTag));
-                    if (hitFinal && Interlocked.Decrement(ref _functionsBelowMaxTier) == 0)
+                    if (!a.IsDeoptRecompile)
+                        installedList.Add((a.FromStep.MetricTag, a.TargetStep.MetricTag));
+                    if (moduleFinalized)
                         allFinalized = true;
                 }
             }
@@ -934,7 +1202,7 @@ internal sealed unsafe class TieringController
             OnAllFunctionsFinalized();
     }
 
-    private bool InstallSingleArtifactLocked(in CompiledPromotionArtifact a, bool publishSlotNow, out bool hitFinal)
+    private bool InstallSingleArtifactLocked(in CompiledPromotionArtifact a, bool publishSlotNow, out bool moduleFinalized)
     {
         _module.InstallTierCodeBlockAndNativePointerLocked(
             a.FuncIndex,
@@ -945,13 +1213,13 @@ internal sealed unsafe class TieringController
             a.UpgradedBatchSimdBlock);
 
         if (publishSlotNow)
-            return PublishArtifactMetadataLocked(in a, out hitFinal);
+            return PublishArtifactMetadataLocked(in a, out moduleFinalized);
 
-        hitFinal = false;
+        moduleFinalized = false;
         return true;
     }
 
-    private bool PublishArtifactMetadataLocked(in CompiledPromotionArtifact a, out bool hitFinal)
+    private bool PublishArtifactMetadataLocked(in CompiledPromotionArtifact a, out bool moduleFinalized)
     {
         int f = a.FuncIndex;
         nint baseAddr = a.CodeBlock.BaseAddress;
@@ -970,12 +1238,35 @@ internal sealed unsafe class TieringController
             directKind,
             a.CallFlags);
 
+        if (_latestCompiledIr is not null)
+            Volatile.Write(ref _latestCompiledIr[f], a.CompiledFunction);
+
+        if (a.IsFinalStep && !a.IsDeoptRecompile)
+            Interlocked.Decrement(ref _functionsBelowMaxTier);
+
+        bool wasTracking = _trackingDeopt[f];
+        bool nowTracking = a.HasActiveDeoptGuard;
+        if (!wasTracking && nowTracking)
+        {
+            _trackingDeopt[f] = true;
+            Interlocked.Increment(ref _functionsTrackingDeopt);
+        }
+        else if (wasTracking && !nowTracking)
+        {
+            _trackingDeopt[f] = false;
+            Interlocked.Decrement(ref _functionsTrackingDeopt);
+        }
+
         _tierCounters[f] = a.IsFinalStep ? long.MaxValue : a.TargetStep.ThresholdToNext;
+        if (_deoptCounters is not null)
+            _deoptCounters[f] = nowTracking ? _options.DeoptMissThreshold : long.MaxValue;
         Volatile.Write(ref _currentStep[f], a.TargetStepIndex);
 
+        bool moduleHasActiveWork = Volatile.Read(ref _functionsBelowMaxTier) > 0
+            || Volatile.Read(ref _functionsTrackingDeopt) > 0;
         var prevSlot = Volatile.Read(ref _slots[f]);
         var callees = _reachableCallees[f];
-        bool needsPoll = !a.IsFinalStep || (callees is not null && Volatile.Read(ref _functionsBelowMaxTier) > 0);
+        bool needsPoll = !a.IsFinalStep || nowTracking || (callees is not null && moduleHasActiveWork);
         var newSlot = new FunctionDispatchSlot(
             version: prevSlot.Version + 1,
             stdPtr: stdPtr,
@@ -989,7 +1280,7 @@ internal sealed unsafe class TieringController
             reachableCallees: needsPoll ? callees : null);
 
         Volatile.Write(ref _slots[f], newSlot);
-        hitFinal = a.IsFinalStep;
+        moduleFinalized = !moduleHasActiveWork;
         return true;
     }
 

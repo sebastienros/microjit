@@ -295,7 +295,11 @@ public sealed unsafe partial class CompiledModule
                 ReturnObjectSlot = null,
             };
 
+#if NET8_0_OR_GREATER
+            result = IrInterpreter.Execute(ExecIrModule, funcIndex, &ctx, host, arg0, arg1, arg2, arg3, in objArgs, out objReturn, _typeProfiles, _typeProfileSiteCount, _deoptCounters);
+#else
             result = IrInterpreter.Execute(ExecIrModule, funcIndex, &ctx, host, arg0, arg1, arg2, arg3, in objArgs, out objReturn);
+#endif
 
             if (ctx.TrapCode != 0)
             {
@@ -817,7 +821,11 @@ public unsafe ref partial struct ExecutionSession
             long a2 = providedObjMask == 0 ? arg3 : arg2;
             long a3 = providedObjMask == 0 ? 0 : arg3;
 
+#if NET8_0_OR_GREATER
+            result = IrInterpreter.Execute(_module.ExecIrModule, _funcIndex, pCtx, host, a0, a1, a2, a3, in objArgs, out objReturn, _module.TypeProfiles, _module.TypeProfileSiteCount, _module.DeoptCounters);
+#else
             result = IrInterpreter.Execute(_module.ExecIrModule, _funcIndex, pCtx, host, a0, a1, a2, a3, in objArgs, out objReturn);
+#endif
 
             if (_ctx.TrapCode != 0 && (TrapKind)_ctx.TrapCode == TrapKind.HostException)
                 hostException = host.CapturedException;
@@ -1129,7 +1137,13 @@ public sealed unsafe partial class ExecutionHandle
                 arg2,
                 arg3,
                 in objArgs,
-                out objReturn);
+                out objReturn
+#if NET8_0_OR_GREATER
+                , _module.TypeProfiles,
+                _module.TypeProfileSiteCount,
+                _module.DeoptCounters
+#endif
+                );
 
             trapCode = ctx.TrapCode;
             if (trapCode != 0 && (TrapKind)trapCode == TrapKind.HostException)
