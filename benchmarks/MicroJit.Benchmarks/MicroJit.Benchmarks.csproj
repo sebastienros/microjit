@@ -6,6 +6,8 @@
     <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
     <IsPackable>false</IsPackable>
     <ServerGarbageCollection>true</ServerGarbageCollection>
+    <!-- Disable DATAS on .NET 10 Server GC to avoid GC.GetTotalAllocatedBytes non-monotonic jumps during Gen2 heap resizing (dotnet/runtime #131069) -->
+    <GarbageCollectionAdaptationMode>0</GarbageCollectionAdaptationMode>
     <!-- BenchmarkDotNet generates code referencing benchmark methods/types -->
     <PublishAot>false</PublishAot>
     <!-- Allow the PR benchmark workflow to compare against base commits that predate OptimizationOptions -->

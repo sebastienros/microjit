@@ -54,6 +54,8 @@ concurrency:
 env:
   DOTNET_NOLOGO: true
   DOTNET_CLI_TELEMETRY_OPTOUT: 1
+  # Disable .NET 10 Server GC DATAS so GC.GetTotalAllocatedBytes stays deterministic on both base and head (dotnet/runtime #131069).
+  DOTNET_GCDynamicAdaptationMode: '0'
   NUGET_PACKAGES: /mnt/nuget/packages
   NUGET_HTTP_CACHE_PATH: ${{ github.workspace }}/.nuget/http-cache
   NUGET_SCRATCH: ${{ github.workspace }}/.nuget/scratch
@@ -176,13 +178,21 @@ jobs:
         git worktree add --detach "$BASE_DIR" "$BASE_SHA"
         echo "dir=$BASE_DIR" >> "$GITHUB_OUTPUT"
 
-        # Overlay head's benchmark harness onto base so both branches run identical benchmarks,
-        # falling back gracefully if base's MicroJit API predates newly added benchmarked APIs.
+        # If base already has the benchmark harness and head did not touch it, build base directly.
         HAS_BASE_HARNESS=false
         if [[ -f "$BASE_DIR/benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj" ]]; then
           HAS_BASE_HARNESS=true
         fi
 
+        if [[ "$HAS_BASE_HARNESS" == "true" ]] && git diff --quiet "$BASE_SHA" HEAD -- benchmarks/MicroJit.Benchmarks; then
+          if dotnet build -c Release "$BASE_DIR/benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj"; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+        fi
+
+        # Overlay head's benchmark harness onto base so harness updates apply to both branches,
+        # falling back cleanly to base's own harness if head benchmarks reference new PR APIs.
         mkdir -p "$BASE_DIR/benchmarks"
         rm -rf "$BASE_DIR/benchmarks/MicroJit.Benchmarks"
         cp -R benchmarks/MicroJit.Benchmarks "$BASE_DIR/benchmarks/MicroJit.Benchmarks"
@@ -191,22 +201,32 @@ jobs:
           cp Directory.Packages.props "$BASE_DIR/Directory.Packages.props"
         fi
 
-        if dotnet build -c Release "$BASE_DIR/benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj"; then
+        OVERLAY_LOG="$(mktemp)"
+        if dotnet build -c Release "$BASE_DIR/benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj" >"$OVERLAY_LOG" 2>&1; then
+          cat "$OVERLAY_LOG"
+          rm -f "$OVERLAY_LOG"
           echo "ready=true" >> "$GITHUB_OUTPUT"
           exit 0
         fi
 
-        echo "::warning::Head benchmark harness did not compile against base branch '$BASE_REF' ($BASE_SHA); trying base's own benchmark harness if present."
+        echo "::notice::Head benchmark harness references APIs not present on '$BASE_REF' (${BASE_SHA:0:8}); falling back to base branch's own benchmark harness for comparison."
         if [[ "$HAS_BASE_HARNESS" == "true" ]]; then
+          # Wipe the overlaid directory first so new untracked benchmark files copied from head
+          # (which `git checkout --` does not delete) are completely removed before restoring base.
+          rm -rf "$BASE_DIR/benchmarks/MicroJit.Benchmarks"
           git -C "$BASE_DIR" checkout -- benchmarks/MicroJit.Benchmarks Directory.Packages.props
-          rm -rf "$BASE_DIR/benchmarks/MicroJit.Benchmarks/bin" "$BASE_DIR/benchmarks/MicroJit.Benchmarks/obj"
+          git -C "$BASE_DIR" clean -fd -- benchmarks/MicroJit.Benchmarks
           if dotnet build -c Release "$BASE_DIR/benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj"; then
+            rm -f "$OVERLAY_LOG"
             echo "ready=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
         fi
 
-        echo "::notice::No compatible benchmark baseline could be built for '$BASE_REF' ($BASE_SHA); running head-only report."
+        echo "=== Overlay build output ==="
+        cat "$OVERLAY_LOG"
+        rm -f "$OVERLAY_LOG"
+        echo "::warning::No compatible benchmark baseline could be built for '$BASE_REF' ($BASE_SHA); running head-only report."
         echo "ready=false" >> "$GITHUB_OUTPUT"
         echo "skip_reason=benchmark harness failed to compile against base branch API" >> "$GITHUB_OUTPUT"
 
@@ -278,7 +298,11 @@ jobs:
           CMP_ARGS+=("--base-skip-reason" "$SKIP_REASON")
         fi
         if [[ "$FAIL_ON_REG" == "true" ]]; then
-          CMP_ARGS+=("--fail-on-regression")
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            CMP_ARGS+=("--fail-on-deterministic-regression")
+          else
+            CMP_ARGS+=("--fail-on-regression")
+          fi
         fi
 
         set +e

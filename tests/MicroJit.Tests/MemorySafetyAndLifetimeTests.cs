@@ -250,16 +250,17 @@ public sealed class MemorySafetyAndLifetimeTests
             var readerTask = Task.Run(() =>
             {
                 using var session = baseMod.CreateSession("base_fn");
-                started.Set();
                 long iter = 0;
-                while (!stop.IsCancellationRequested)
+                do
                 {
                     long x = iter & 0xFF;
                     long actual = session.InvokeI64(x);
                     if (actual != x * 3 + 7)
                         throw new InvalidOperationException($"Unexpected concurrent execution result {actual} for x={x}.");
                     iter++;
-                }
+                    if (iter == 1)
+                        started.Set();
+                } while (!stop.IsCancellationRequested);
                 return iter;
             }, ct);
 

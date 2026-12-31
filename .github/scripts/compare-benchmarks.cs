@@ -39,6 +39,7 @@ long minAllocDeltaBytes = 32;
 double sizeRegressionPct = 5.0;
 int minSizeDeltaBytes = 16;
 bool failOnRegression = false;
+bool failOnDeterministicOnly = false;
 
 for (int i = 0; i < args.Length; i++)
 {
@@ -60,6 +61,7 @@ for (int i = 0; i < args.Length; i++)
         case "--alloc-threshold" when i + 1 < args.Length: allocRegressionPct = double.Parse(args[++i], CultureInfo.InvariantCulture); break;
         case "--size-threshold" when i + 1 < args.Length: sizeRegressionPct = double.Parse(args[++i], CultureInfo.InvariantCulture); break;
         case "--fail-on-regression": failOnRegression = true; break;
+        case "--fail-on-deterministic-regression": failOnDeterministicOnly = true; break;
         default:
             Console.Error.WriteLine($"Unknown argument: {args[i]}");
             return 2;
@@ -443,13 +445,21 @@ if (!string.IsNullOrWhiteSpace(markdownOut))
     File.WriteAllText(markdownOut, reportText);
 }
 
-Console.WriteLine($"Compared {matchedRows.Count}/{rows.Count} benchmarks and {matchedSizeCount}/{sizeRows.Count} code-size entries: {regressionCount} regression(s), {warningCount} warning(s), {improvements.Count} improvement(s).");
+int deterministicRegressionCount = findings.Count(f => f.Severity == Severity.Regression && f.Category is "Alloc" or "Code Size");
+
+Console.WriteLine($"Compared {matchedRows.Count}/{rows.Count} benchmarks and {matchedSizeCount}/{sizeRows.Count} code-size entries: {regressionCount} regression(s) ({deterministicRegressionCount} deterministic), {warningCount} warning(s), {improvements.Count} improvement(s).");
 foreach (var f in findings)
     Console.WriteLine($"  [{f.Severity}] [{f.Category}] {f.Name}: {f.BaseVal} -> {f.HeadVal} ({f.Delta}, {f.Evidence})");
 
 if (failOnRegression && regressionCount > 0)
 {
     Console.Error.WriteLine($"Failing build: {regressionCount} performance regression(s) exceeded configured thresholds.");
+    return 1;
+}
+
+if (failOnDeterministicOnly && deterministicRegressionCount > 0)
+{
+    Console.Error.WriteLine($"Failing build: {deterministicRegressionCount} deterministic regression(s) (Alloc / Code Size) exceeded configured thresholds.");
     return 1;
 }
 
@@ -699,6 +709,7 @@ static string FormatSuiteName(string suiteType) => suiteType switch
     "RuntimeBufferAndSimdBenchmarks" => "Runtime Buffer & SIMD",
     "InterpreterBenchmarks" => "Runtime Interpreter",
     "TieringAndStartupBenchmarks" => "Startup & Tiering",
+    "DotNetInteropBenchmarks" => ".NET Interop",
     _ => string.IsNullOrWhiteSpace(suiteType) ? "Other" : suiteType,
 };
 
