@@ -202,6 +202,7 @@ internal sealed class CodeBytesColumn : IColumn
             else if (method.Contains("_O3", StringComparison.Ordinal)) level = OptimizationLevel.O3;
             else if (method.Contains("_Os", StringComparison.Ordinal)) level = OptimizationLevel.Os;
             else if (method.Contains("_Oz", StringComparison.Ordinal)) level = OptimizationLevel.Oz;
+            else if (method.Contains("ForEachStruct", StringComparison.OrdinalIgnoreCase)) level = OptimizationLevel.O2;
         }
 
         if (method.Contains("Wasm", StringComparison.OrdinalIgnoreCase))
@@ -242,6 +243,8 @@ internal sealed class CodeBytesColumn : IColumn
             return BenchmarkWorkloads.TemplateRender;
         if (method.Contains("TwentyFunc", StringComparison.OrdinalIgnoreCase))
             return BenchmarkWorkloads.TwentyFunctions;
+        if (method.Contains("ForEachStruct", StringComparison.OrdinalIgnoreCase) && method.Contains("SpanScan", StringComparison.OrdinalIgnoreCase))
+            return BenchmarkWorkloads.StructOrderScan;
         return null;
     }
 }

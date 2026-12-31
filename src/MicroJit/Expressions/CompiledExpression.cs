@@ -251,6 +251,142 @@ public class CompiledExpression : IDisposable
         return session.InvokeWithReadOnlyChars(buffer0, a0, a1, a2, a3) != 0;
     }
 
+    /// <summary>
+    /// Creates a heap-storable, disposable <see cref="ExecutionHandle"/> holding a single ref-count lease across repeated invocations.
+    /// </summary>
+    public ExecutionHandle CreateHandle(ExecutionOptions? options = null, HandleTable? handles = null, object? callState = null)
+        => _module.CreateHandle(new FuncId(0), options ?? _defaultOptions, handles, callState);
+
+    /// <summary>Invokes an expression bound to a read-only unmanaged struct span (<see cref="BufferId"/> <c>0</c>), returning <see cref="double"/>.</summary>
+    public double InvokeDouble<T>(ReadOnlySpan<T> buffer0, long a0 = 0, long a1 = 0, long a2 = 0, long a3 = 0, ExecutionOptions? options = null)
+        where T : unmanaged
+    {
+        using var session = CreateSession(options);
+        return session.InvokeF64WithReadOnlySpan(buffer0, a0, a1, a2, a3);
+    }
+
+    /// <summary>Invokes an expression bound to a writable unmanaged struct span (<see cref="BufferId"/> <c>0</c>), returning <see cref="double"/>.</summary>
+    public double InvokeDouble<T>(Span<T> buffer0, long a0 = 0, long a1 = 0, long a2 = 0, long a3 = 0, ExecutionOptions? options = null)
+        where T : unmanaged
+    {
+        using var session = CreateSession(options);
+        return BitConverter.Int64BitsToDouble(session.InvokeWithSpan(buffer0, a0, a1, a2, a3));
+    }
+
+    /// <summary>Invokes an expression bound to a single read-only unmanaged struct (<see cref="BufferId"/> <c>0</c>), returning <see cref="double"/>.</summary>
+    public double InvokeDoubleWithReadOnlyStruct<T>(in T value, long a0 = 0, long a1 = 0, long a2 = 0, long a3 = 0, ExecutionOptions? options = null)
+        where T : unmanaged
+    {
+        using var session = CreateSession(options);
+        return session.InvokeF64WithReadOnlyStruct(in value, a0, a1, a2, a3);
+    }
+
+    /// <summary>Invokes an expression bound to a single writable unmanaged struct (<see cref="BufferId"/> <c>0</c>), returning <see cref="double"/>.</summary>
+    public double InvokeDoubleWithStruct<T>(ref T value, long a0 = 0, long a1 = 0, long a2 = 0, long a3 = 0, ExecutionOptions? options = null)
+        where T : unmanaged
+    {
+        using var session = CreateSession(options);
+        return BitConverter.Int64BitsToDouble(session.InvokeWithStruct(ref value, a0, a1, a2, a3));
+    }
+
+    /// <summary>Invokes an expression bound to a read-only unmanaged struct span (<see cref="BufferId"/> <c>0</c>), returning <see cref="int"/>.</summary>
+    public int InvokeInt32<T>(ReadOnlySpan<T> buffer0, long a0 = 0, long a1 = 0, long a2 = 0, long a3 = 0, ExecutionOptions? options = null)
+        where T : unmanaged
+    {
+        using var session = CreateSession(options);
+        return (int)session.InvokeWithReadOnlySpan(buffer0, a0, a1, a2, a3);
+    }
+
+    /// <summary>Invokes an expression bound to a writable unmanaged struct span (<see cref="BufferId"/> <c>0</c>), returning <see cref="int"/>.</summary>
+    public int InvokeInt32<T>(Span<T> buffer0, long a0 = 0, long a1 = 0, long a2 = 0, long a3 = 0, ExecutionOptions? options = null)
+        where T : unmanaged
+    {
+        using var session = CreateSession(options);
+        return (int)session.InvokeWithSpan(buffer0, a0, a1, a2, a3);
+    }
+
+    /// <summary>Invokes an expression bound to a single read-only unmanaged struct (<see cref="BufferId"/> <c>0</c>), returning <see cref="int"/>.</summary>
+    public int InvokeInt32WithReadOnlyStruct<T>(in T value, long a0 = 0, long a1 = 0, long a2 = 0, long a3 = 0, ExecutionOptions? options = null)
+        where T : unmanaged
+    {
+        using var session = CreateSession(options);
+        return (int)session.InvokeWithReadOnlyStruct(in value, a0, a1, a2, a3);
+    }
+
+    /// <summary>Invokes an expression bound to a single writable unmanaged struct (<see cref="BufferId"/> <c>0</c>), returning <see cref="int"/>.</summary>
+    public int InvokeInt32WithStruct<T>(ref T value, long a0 = 0, long a1 = 0, long a2 = 0, long a3 = 0, ExecutionOptions? options = null)
+        where T : unmanaged
+    {
+        using var session = CreateSession(options);
+        return (int)session.InvokeWithStruct(ref value, a0, a1, a2, a3);
+    }
+
+    /// <summary>Invokes an expression bound to a read-only unmanaged struct span (<see cref="BufferId"/> <c>0</c>), returning <see cref="long"/>.</summary>
+    public long InvokeInt64<T>(ReadOnlySpan<T> buffer0, long a0 = 0, long a1 = 0, long a2 = 0, long a3 = 0, ExecutionOptions? options = null)
+        where T : unmanaged
+    {
+        using var session = CreateSession(options);
+        return session.InvokeWithReadOnlySpan(buffer0, a0, a1, a2, a3);
+    }
+
+    /// <summary>Invokes an expression bound to a single read-only unmanaged struct (<see cref="BufferId"/> <c>0</c>), returning <see cref="long"/>.</summary>
+    public long InvokeInt64WithReadOnlyStruct<T>(in T value, long a0 = 0, long a1 = 0, long a2 = 0, long a3 = 0, ExecutionOptions? options = null)
+        where T : unmanaged
+    {
+        using var session = CreateSession(options);
+        return session.InvokeWithReadOnlyStruct(in value, a0, a1, a2, a3);
+    }
+
+    /// <summary>Invokes an expression bound to a read-only unmanaged struct span (<see cref="BufferId"/> <c>0</c>), returning <see cref="bool"/>.</summary>
+    public bool InvokeBool<T>(ReadOnlySpan<T> buffer0, long a0 = 0, long a1 = 0, long a2 = 0, long a3 = 0, ExecutionOptions? options = null)
+        where T : unmanaged
+    {
+        using var session = CreateSession(options);
+        return session.InvokeWithReadOnlySpan(buffer0, a0, a1, a2, a3) != 0;
+    }
+
+    /// <summary>Invokes an expression bound to a single read-only unmanaged struct (<see cref="BufferId"/> <c>0</c>), returning <see cref="bool"/>.</summary>
+    public bool InvokeBoolWithReadOnlyStruct<T>(in T value, long a0 = 0, long a1 = 0, long a2 = 0, long a3 = 0, ExecutionOptions? options = null)
+        where T : unmanaged
+    {
+        using var session = CreateSession(options);
+        return session.InvokeWithReadOnlyStruct(in value, a0, a1, a2, a3) != 0;
+    }
+
+    /// <summary>Invokes a void expression bound to a writable unmanaged struct span (<see cref="BufferId"/> <c>0</c>).</summary>
+    public void InvokeVoid<T>(Span<T> buffer0, long a0 = 0, long a1 = 0, long a2 = 0, long a3 = 0, ExecutionOptions? options = null)
+        where T : unmanaged
+    {
+        using var session = CreateSession(options);
+        _ = session.InvokeWithSpan(buffer0, a0, a1, a2, a3);
+    }
+
+    /// <summary>Invokes a void expression bound to a single writable unmanaged struct (<see cref="BufferId"/> <c>0</c>).</summary>
+    public void InvokeVoidWithStruct<T>(ref T value, long a0 = 0, long a1 = 0, long a2 = 0, long a3 = 0, ExecutionOptions? options = null)
+        where T : unmanaged
+    {
+        using var session = CreateSession(options);
+        _ = session.InvokeWithStruct(ref value, a0, a1, a2, a3);
+    }
+
+    /// <summary>Invokes an expression transforming a read-only unmanaged input span (<see cref="BufferId"/> <c>0</c>) into a writable unmanaged output span (<see cref="BufferId"/> <c>1</c>), returning <see cref="int"/>.</summary>
+    public int InvokeInt32<TRead, TWrite>(ReadOnlySpan<TRead> readBuf0, Span<TWrite> writeBuf1, long a0 = 0, long a1 = 0, long a2 = 0, long a3 = 0, ExecutionOptions? options = null)
+        where TRead : unmanaged
+        where TWrite : unmanaged
+    {
+        using var session = CreateSession(options);
+        return (int)session.InvokeWithReadAndWriteSpans(readBuf0, writeBuf1, a0, a1, a2, a3);
+    }
+
+    /// <summary>Invokes a void expression transforming a read-only unmanaged input span (<see cref="BufferId"/> <c>0</c>) into a writable unmanaged output span (<see cref="BufferId"/> <c>1</c>).</summary>
+    public void InvokeVoid<TRead, TWrite>(ReadOnlySpan<TRead> readBuf0, Span<TWrite> writeBuf1, long a0 = 0, long a1 = 0, long a2 = 0, long a3 = 0, ExecutionOptions? options = null)
+        where TRead : unmanaged
+        where TWrite : unmanaged
+    {
+        using var session = CreateSession(options);
+        _ = session.InvokeWithReadAndWriteSpans(readBuf0, writeBuf1, a0, a1, a2, a3);
+    }
+
     /// <summary>Marks the underlying <see cref="CompiledModule"/> as disposed and frees native memory once in-flight calls complete.</summary>
     public void Dispose()
     {

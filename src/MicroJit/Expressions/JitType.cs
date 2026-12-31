@@ -45,6 +45,13 @@ public enum JitType : byte
 
     /// <summary>32-bit IEEE-754 single-precision floating-point number; lowers to <see cref="IrType.F32"/>.</summary>
     Single = 7,
+
+    /// <summary>
+    /// Scoped, physically-promoted unmanaged .NET value type (<c>struct</c>) created via
+    /// <see cref="JitExpression.StructVariable{TStruct}(string?)"/> or <see cref="JitExpression.NewStruct{TStruct}(ValueTuple{JitField, JitExpression}[])"/>.
+    /// Lowered into independent scalar IR locals during compilation; cannot appear in function signatures or escape to IR.
+    /// </summary>
+    Struct = 8,
 }
 
 /// <summary>
@@ -389,6 +396,23 @@ public enum JitExpressionType
 
     /// <summary>SIMD-accelerated search for a byte in a buffer (<see cref="JitScanExpression"/>).</summary>
     FindByte,
+
+    // --- .NET Struct Field Accessors & Physical Promotion ---
+
+    /// <summary>Reads or targets a scalar field on a struct window, local struct variable, or inline struct constructor (<see cref="JitFieldAccessExpression"/>).</summary>
+    FieldAccess,
+
+    /// <summary>Lexically scoped hoisted bounds-checked unmanaged struct element window (<see cref="JitStructScopeExpression"/>).</summary>
+    StructScope,
+
+    /// <summary>Byte-offset stepped loop over every unmanaged struct element in a buffer (<see cref="JitForEachStructExpression"/>).</summary>
+    ForEachStruct,
+
+    /// <summary>Physically-promoted inline unmanaged struct value constructor (<see cref="JitNewStructExpression"/>).</summary>
+    NewStruct,
+
+    /// <summary>Writes scalar fields of a struct value into a writable scoped struct window (<see cref="JitStoreStructExpression"/>).</summary>
+    StoreStruct,
 }
 
 /// <summary>
@@ -447,8 +471,8 @@ public sealed class JitLabelTarget
 
     internal JitLabelTarget(JitType type, string? name)
     {
-        if (type == JitType.BufferWindow)
-            throw new ArgumentException("A label target cannot carry a BufferWindow value.", nameof(type));
+        if (type is JitType.BufferWindow or JitType.Struct)
+            throw new ArgumentException($"A label target cannot carry a {type} value.", nameof(type));
         Type = type;
         Name = name;
     }
@@ -655,6 +679,12 @@ internal static class JitTypeHelpers
 
     public static bool IsStorableValue(this JitType type) =>
         type is JitType.Bool or JitType.Int32 or JitType.Int64 or JitType.Single or JitType.Double or JitType.Object;
+
+    public static bool IsBlockVariableType(this JitType type) =>
+        type.IsStorableValue() || type == JitType.Struct;
+
+    public static bool IsNonEscapingType(this JitType type) =>
+        type is JitType.BufferWindow or JitType.Struct;
 
     public static bool IsInteger(this JitType type) =>
         type is JitType.Int32 or JitType.Int64;

@@ -1165,6 +1165,168 @@ public sealed unsafe class ExecutionHandle : IDisposable
         }
     }
 
+    /// <summary>
+    /// Invokes the bound function with a read-only unmanaged struct span bound to <c>BufferId(0)</c> for the duration of the call.
+    /// </summary>
+    /// <typeparam name="T">The unmanaged element type.</typeparam>
+    /// <param name="buf0">Read-only element span exposed as <c>BufferId(0)</c>.</param>
+    /// <param name="arg0">First scalar argument.</param>
+    /// <param name="arg1">Second scalar argument.</param>
+    /// <param name="arg2">Third scalar argument.</param>
+    /// <param name="arg3">Fourth scalar argument.</param>
+    /// <returns>The raw 64-bit value returned by the function.</returns>
+#if NET8_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public long InvokeWithReadOnlySpan<T>(ReadOnlySpan<T> buf0, long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0)
+        where T : unmanaged
+    {
+        var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(buf0);
+        fixed (byte* p0 = bytes)
+        {
+            NativeBufferDescriptor desc;
+            desc.Ptr = p0;
+            desc.ByteLength = bytes.Length;
+            desc.Flags = (uint)BufferFlags.Readable;
+            return InvokeCore(&desc, 1, arg0, arg1, arg2, arg3);
+        }
+    }
+
+    /// <summary>
+    /// Invokes the bound function with a readable and writable unmanaged struct span bound to <c>BufferId(0)</c> for the duration of the call.
+    /// </summary>
+    /// <typeparam name="T">The unmanaged element type.</typeparam>
+    /// <param name="buf0">Readable/writable element span exposed as <c>BufferId(0)</c>.</param>
+    /// <param name="arg0">First scalar argument.</param>
+    /// <param name="arg1">Second scalar argument.</param>
+    /// <param name="arg2">Third scalar argument.</param>
+    /// <param name="arg3">Fourth scalar argument.</param>
+    /// <returns>The raw 64-bit value returned by the function.</returns>
+#if NET8_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public long InvokeWithSpan<T>(Span<T> buf0, long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0)
+        where T : unmanaged
+    {
+        var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(buf0);
+        fixed (byte* p0 = bytes)
+        {
+            NativeBufferDescriptor desc;
+            desc.Ptr = p0;
+            desc.ByteLength = bytes.Length;
+            desc.Flags = (uint)BufferFlags.ReadWrite;
+            return InvokeCore(&desc, 1, arg0, arg1, arg2, arg3);
+        }
+    }
+
+    /// <summary>
+    /// Invokes the bound function with a single read-only unmanaged struct pinned to <c>BufferId(0)</c> for the duration of the call.
+    /// </summary>
+    /// <typeparam name="T">The unmanaged struct type.</typeparam>
+    /// <param name="value">Read-only struct reference exposed as <c>BufferId(0)</c>.</param>
+    /// <param name="arg0">First scalar argument.</param>
+    /// <param name="arg1">Second scalar argument.</param>
+    /// <param name="arg2">Third scalar argument.</param>
+    /// <param name="arg3">Fourth scalar argument.</param>
+    /// <returns>The raw 64-bit value returned by the function.</returns>
+#if NET8_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public long InvokeWithReadOnlyStruct<T>(in T value, long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0)
+        where T : unmanaged
+    {
+        fixed (T* p0 = &value)
+        {
+            NativeBufferDescriptor desc;
+            desc.Ptr = (byte*)p0;
+            desc.ByteLength = sizeof(T);
+            desc.Flags = (uint)BufferFlags.Readable;
+            return InvokeCore(&desc, 1, arg0, arg1, arg2, arg3);
+        }
+    }
+
+    /// <summary>
+    /// Invokes the bound function with a single readable and writable unmanaged struct pinned to <c>BufferId(0)</c> for the duration of the call.
+    /// </summary>
+    /// <typeparam name="T">The unmanaged struct type.</typeparam>
+    /// <param name="value">Mutable struct reference exposed as <c>BufferId(0)</c>.</param>
+    /// <param name="arg0">First scalar argument.</param>
+    /// <param name="arg1">Second scalar argument.</param>
+    /// <param name="arg2">Third scalar argument.</param>
+    /// <param name="arg3">Fourth scalar argument.</param>
+    /// <returns>The raw 64-bit value returned by the function.</returns>
+#if NET8_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public long InvokeWithStruct<T>(ref T value, long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0)
+        where T : unmanaged
+    {
+        fixed (T* p0 = &value)
+        {
+            NativeBufferDescriptor desc;
+            desc.Ptr = (byte*)p0;
+            desc.ByteLength = sizeof(T);
+            desc.Flags = (uint)BufferFlags.ReadWrite;
+            return InvokeCore(&desc, 1, arg0, arg1, arg2, arg3);
+        }
+    }
+
+    /// <summary>
+    /// Invokes a function returning <see cref="IrType.F64"/> with a read-only unmanaged struct span bound to <c>BufferId(0)</c>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public double InvokeF64WithReadOnlySpan<T>(ReadOnlySpan<T> buf0, long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0)
+        where T : unmanaged
+        => BitConverter.Int64BitsToDouble(InvokeWithReadOnlySpan(buf0, arg0, arg1, arg2, arg3));
+
+    /// <summary>
+    /// Invokes a function returning <see cref="IrType.F64"/> with a single read-only unmanaged struct pinned to <c>BufferId(0)</c>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public double InvokeF64WithReadOnlyStruct<T>(in T value, long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0)
+        where T : unmanaged
+        => BitConverter.Int64BitsToDouble(InvokeWithReadOnlyStruct(in value, arg0, arg1, arg2, arg3));
+
+    /// <summary>
+    /// Invokes the bound function with a read-only unmanaged input span (<c>BufferId(0)</c>) and a writable unmanaged output span (<c>BufferId(1)</c>).
+    /// </summary>
+    /// <typeparam name="TRead">The unmanaged input element type.</typeparam>
+    /// <typeparam name="TWrite">The unmanaged output element type.</typeparam>
+    /// <param name="readBuf0">Read-only input span exposed as <c>BufferId(0)</c>.</param>
+    /// <param name="writeBuf1">Readable/writable output span exposed as <c>BufferId(1)</c>.</param>
+    /// <param name="arg0">First scalar argument.</param>
+    /// <param name="arg1">Second scalar argument.</param>
+    /// <param name="arg2">Third scalar argument.</param>
+    /// <param name="arg3">Fourth scalar argument.</param>
+    /// <returns>The raw 64-bit value returned by the function.</returns>
+#if NET8_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public long InvokeWithReadAndWriteSpans<TRead, TWrite>(ReadOnlySpan<TRead> readBuf0, Span<TWrite> writeBuf1, long arg0 = 0, long arg1 = 0, long arg2 = 0, long arg3 = 0)
+        where TRead : unmanaged
+        where TWrite : unmanaged
+    {
+        var readBytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(readBuf0);
+        var writeBytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(writeBuf1);
+        fixed (byte* p0 = readBytes)
+        fixed (byte* p1 = writeBytes)
+        {
+            NativeBufferDescriptorPair descs;
+            descs.First.Ptr = p0;
+            descs.First.ByteLength = readBytes.Length;
+            descs.First.Flags = (uint)BufferFlags.Readable;
+            descs.Second.Ptr = p1;
+            descs.Second.ByteLength = writeBytes.Length;
+            descs.Second.Flags = (uint)BufferFlags.ReadWrite;
+            return InvokeCore(&descs.First, 2, arg0, arg1, arg2, arg3);
+        }
+    }
+
     private void ValidateBatchSignature(IrType elementType, int columnCount)
     {
         var sig = _module.GetFunctionSignature(_funcIndex);

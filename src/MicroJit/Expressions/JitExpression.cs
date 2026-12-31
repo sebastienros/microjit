@@ -120,8 +120,8 @@ public abstract partial class JitExpression
     /// <summary>Creates a <see cref="JitDefaultExpression"/> producing the default value of <paramref name="type"/> (<c>false</c>, <c>0</c>, <c>0L</c>, <c>0.0f</c>, <c>0.0</c>, <see langword="null"/>, or <see cref="JitType.Void"/>).</summary>
     public static JitDefaultExpression Default(JitType type)
     {
-        if (type == JitType.BufferWindow)
-            throw new ArgumentException("BufferWindow has no default value.", nameof(type));
+        if (type.IsNonEscapingType())
+            throw new ArgumentException($"{type} has no default value.", nameof(type));
         return type switch
         {
             JitType.Void => s_empty,
@@ -459,9 +459,21 @@ public abstract partial class JitExpression
     // Assignments & Compound Assignments
     // =========================================================================
 
-    /// <summary>Creates an assignment expression (<c>left = right</c>) targeting a mutable <see cref="JitParameterExpression"/>.</summary>
+    /// <summary>Creates an assignment expression (<c>left = right</c>) targeting a mutable <see cref="JitParameterExpression"/> (including physically-promoted <see cref="JitType.Struct"/> locals).</summary>
     public static JitBinaryExpression Assign(JitParameterExpression left, JitExpression right)
     {
+        ArgumentNullException.ThrowIfNull(left);
+        ArgumentNullException.ThrowIfNull(right);
+        if (left.Type == JitType.Struct)
+        {
+            Type? rightClr = GetExpressionClrType(right);
+            if ((right.Type is not (JitType.Struct or JitType.BufferWindow)) || rightClr != left.ClrType)
+                throw new ArgumentException(
+                    $"Struct variable '{left}' of type '{left.ClrType?.Name}' can only be assigned a NewStruct, StructVariable, or struct window of the same type (got {right.Type} '{rightClr?.Name}').",
+                    nameof(right));
+            return new JitBinaryExpression(JitExpressionType.Assign, left, right, JitType.Void);
+        }
+
         RequireAssignable(left, nameof(left));
         RequireType(right, left.Type, nameof(right));
         return new JitBinaryExpression(JitExpressionType.Assign, left, right, left.Type);
@@ -537,14 +549,14 @@ public abstract partial class JitExpression
     {
         ArgumentNullException.ThrowIfNull(variables);
         ArgumentNullException.ThrowIfNull(expressions);
-        if (type == JitType.BufferWindow)
-            throw new ArgumentException("Block cannot return a BufferWindow.", nameof(type));
+        if (type.IsNonEscapingType())
+            throw new ArgumentException($"Block cannot return a {type}.", nameof(type));
 
         var varList = variables.ToImmutableArray();
         var seen = new HashSet<JitParameterExpression>(ReferenceEqualityComparer.Instance);
         foreach (var v in varList)
         {
-            RequireAssignable(v, nameof(variables));
+            RequireBlockVariable(v, nameof(variables));
             if (!seen.Add(v))
                 throw new ArgumentException($"Duplicate local variable '{v}' in block.", nameof(variables));
         }
@@ -569,8 +581,8 @@ public abstract partial class JitExpression
         ArgumentNullException.ThrowIfNull(ifFalse);
         if (ifTrue.Type != ifFalse.Type)
             throw new ArgumentException($"Condition branches must have identical types (got {ifTrue.Type} and {ifFalse.Type}).");
-        if (ifTrue.Type == JitType.BufferWindow)
-            throw new ArgumentException("Condition cannot return a BufferWindow.");
+        if (ifTrue.Type.IsNonEscapingType())
+            throw new ArgumentException($"Condition cannot return a {ifTrue.Type}.");
         return new JitConditionalExpression(test, ifTrue, ifFalse, ifTrue.Type);
     }
 
@@ -595,8 +607,8 @@ public abstract partial class JitExpression
         RequireType(test, JitType.Bool, nameof(test));
         ArgumentNullException.ThrowIfNull(ifTrue);
         ArgumentNullException.ThrowIfNull(ifFalse);
-        if (type == JitType.BufferWindow)
-            throw new ArgumentException("Condition cannot return a BufferWindow.", nameof(type));
+        if (type.IsNonEscapingType())
+            throw new ArgumentException($"Condition cannot return a {type}.", nameof(type));
         if (type != JitType.Void && (ifTrue.Type != type || ifFalse.Type != type))
             throw new ArgumentException($"Both branches must match explicit condition type {type} (got {ifTrue.Type} and {ifFalse.Type}).");
         return new JitConditionalExpression(test, ifTrue, ifFalse, type);
@@ -705,8 +717,8 @@ public abstract partial class JitExpression
             throw new ArgumentException("Switch must contain at least one case.", nameof(cases));
 
         JitType resultType = defaultBody?.Type ?? JitType.Void;
-        if (resultType == JitType.BufferWindow)
-            throw new ArgumentException("Switch cannot return a BufferWindow.", nameof(defaultBody));
+        if (resultType.IsNonEscapingType())
+            throw new ArgumentException($"Switch cannot return a {resultType}.", nameof(defaultBody));
 
         var allKeys = new HashSet<int>();
         foreach (var c in caseArr)
@@ -743,8 +755,8 @@ public abstract partial class JitExpression
     /// <summary>Creates a direct early <c>return</c> from the enclosing lambda (void).</summary>
     public static JitGotoExpression Return(JitType expressionType = JitType.Void)
     {
-        if (expressionType == JitType.BufferWindow)
-            throw new ArgumentException("Goto expression cannot have BufferWindow type.", nameof(expressionType));
+        if (expressionType.IsNonEscapingType())
+            throw new ArgumentException($"Goto expression cannot have {expressionType} type.", nameof(expressionType));
         return new JitGotoExpression(JitGotoKind.Return, null, null, expressionType);
     }
 
@@ -754,8 +766,8 @@ public abstract partial class JitExpression
         ArgumentNullException.ThrowIfNull(value);
         if (!value.Type.IsStorableValue())
             throw new ArgumentException($"Cannot return value of type {value.Type}.", nameof(value));
-        if (expressionType == JitType.BufferWindow)
-            throw new ArgumentException("Goto expression cannot have BufferWindow type.", nameof(expressionType));
+        if (expressionType.IsNonEscapingType())
+            throw new ArgumentException($"Goto expression cannot have {expressionType} type.", nameof(expressionType));
         return new JitGotoExpression(JitGotoKind.Return, null, value, expressionType);
     }
 
@@ -780,8 +792,8 @@ public abstract partial class JitExpression
     {
         if (trapKind == TrapKind.None)
             throw new ArgumentException("TrapKind cannot be None.", nameof(trapKind));
-        if (type == JitType.BufferWindow)
-            throw new ArgumentException("Trap expression cannot have BufferWindow type.", nameof(type));
+        if (type.IsNonEscapingType())
+            throw new ArgumentException($"Trap expression cannot have {type} type.", nameof(type));
         return new JitTrapExpression(trapKind, type);
     }
 
@@ -872,8 +884,8 @@ public abstract partial class JitExpression
     {
         if (id.Index < 0)
             throw new ArgumentOutOfRangeException(nameof(id), "HelperId index must be non-negative.");
-        if (returnType == JitType.BufferWindow)
-            throw new ArgumentException("Helper return type cannot be BufferWindow.", nameof(returnType));
+        if (returnType.IsNonEscapingType())
+            throw new ArgumentException($"Helper return type cannot be {returnType}.", nameof(returnType));
         if (parameterTypes.Length > IrFunctionSignature.MaxParameters)
             throw new ArgumentException($"Helpers support at most {IrFunctionSignature.MaxParameters} parameters.", nameof(parameterTypes));
         for (int i = 0; i < parameterTypes.Length; i++)
@@ -956,8 +968,8 @@ public abstract partial class JitExpression
         var winParam = new JitParameterExpression(JitType.BufferWindow, $"win_buf{buffer.Index}");
         var body = bodyFactory(winParam);
         ArgumentNullException.ThrowIfNull(body);
-        if (body.Type == JitType.BufferWindow)
-            throw new ArgumentException("UsingWindow body cannot return a BufferWindow handle.");
+        if (body.Type.IsNonEscapingType())
+            throw new ArgumentException($"UsingWindow body cannot return a {body.Type} handle.");
         return new JitWindowScopeExpression(buffer, byteOffset, byteLength, writable, winParam, body);
     }
 
@@ -1733,6 +1745,8 @@ public abstract partial class JitExpression
     {
         JitParameterExpression p => p.ClrType,
         JitInvokeExpression inv => inv.ClrReturnType,
+        JitNewStructExpression ns => ns.StructType,
+        JitFieldAccessExpression fa => fa.Field.FieldType,
         _ => null,
     };
 
@@ -1747,8 +1761,8 @@ public abstract partial class JitExpression
 
     internal static ImmutableArray<JitParameterExpression> ValidateLambdaParams(JitExpression body, IEnumerable<JitParameterExpression> parameters)
     {
-        if (body.Type == JitType.BufferWindow)
-            throw new ArgumentException("Lambda body cannot return a BufferWindow.", nameof(body));
+        if (body.Type.IsNonEscapingType())
+            throw new ArgumentException($"Lambda body cannot return a {body.Type}.", nameof(body));
         var arr = parameters.ToImmutableArray();
         if (arr.Length > IrFunctionSignature.MaxParameters)
             throw new ArgumentException($"MicroJit lambdas support at most {IrFunctionSignature.MaxParameters} parameters (got {arr.Length}).", nameof(parameters));
@@ -1788,6 +1802,13 @@ public abstract partial class JitExpression
         ArgumentNullException.ThrowIfNull(variable, paramName);
         if (!variable.Type.IsStorableValue())
             throw new ArgumentException($"Variable '{variable}' of type {variable.Type} is not a mutable value variable.", paramName);
+    }
+
+    private static void RequireBlockVariable(JitParameterExpression variable, string paramName)
+    {
+        ArgumentNullException.ThrowIfNull(variable, paramName);
+        if (!variable.Type.IsBlockVariableType())
+            throw new ArgumentException($"Variable '{variable}' of type {variable.Type} cannot be declared as a block local variable.", paramName);
     }
 
     private static JitBinaryExpression MakeNumericBinary(JitExpressionType op, JitExpression left, JitExpression right)
@@ -1931,8 +1952,8 @@ public abstract partial class JitExpression
     private static JitGotoExpression MakeGoto(JitGotoKind kind, JitLabelTarget target, JitExpression? value, JitType expressionType)
     {
         ArgumentNullException.ThrowIfNull(target);
-        if (expressionType == JitType.BufferWindow)
-            throw new ArgumentException("Goto expression cannot have BufferWindow type.", nameof(expressionType));
+        if (expressionType.IsNonEscapingType())
+            throw new ArgumentException($"Goto expression cannot have {expressionType} type.", nameof(expressionType));
         if (target.Type == JitType.Void)
         {
             if (value is not null)

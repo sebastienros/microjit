@@ -40,7 +40,8 @@ double h2 = hypot(5.0, 12.0); // 13.0
 | `JitType.Int32` | `int` | `IrType.I32` | Signed 32-bit integer (plus unsigned compare/shift helpers) |
 | `JitType.Int64` | `long` | `IrType.I64` | Signed 64-bit integer |
 | `JitType.Double` | `double` | `IrType.F64` | IEEE-754 double with hardware `Sqrt`, `Abs`, `Floor`, `Ceiling`, `Min`, `Max` and direct `libm` transcendentals (`Sin`, `Cos`, `Tan`, `Asin`, `Acos`, `Atan`, `Sinh`, `Cosh`, `Tanh`, `Exp`, `Log`, `Log10`, `Log2`, `Pow`, `Atan2`) |
-| `JitType.BufferWindow` | *(scoped handle)* | `IrType.Ptr` | Lexically scoped hoisted buffer slice created by `UsingWindow` |
+| `JitType.BufferWindow` | *(scoped handle)* | `IrType.Ptr` | Lexically scoped hoisted buffer slice created by `UsingWindow`, `UsingStruct`, `UsingStructElement`, or `ForEachStruct` |
+| `JitType.Struct` | Any `unmanaged` .NET `struct` | *(promoted scalars)* | Block-scoped local value type (`StructVariable<T>` / `NewStruct<T>`) physically promoted into independent scalar IR locals |
 | `JitType.Object` | Any .NET reference type or delegate | `IrType.I64` | GC-safe generational handle (`0L` = `null`) backed by a per-call `HandleTable` |
 
 Implicit conversions from `bool`, `int`, `long`, and `double` literals let you write `x * 2 + 1` or `JitExpression.LessThan(i, 10)` without repetitive `Constant(...)` calls. Use `JitExpression.Parameter<T>("name")` / `JitExpression.Variable<T>("name")` for any scalar, .NET reference type, or delegate, and `JitExpression.Null()` for a null `JitType.Object` handle. Equality operators (`==`, `!=`) are intentionally **not** overloaded so reference identity on `JitParameterExpression` and `JitLabelTarget` works just like `System.Linq.Expressions`.
@@ -207,6 +208,73 @@ int result = compiled.InvokeInt32(myByteSpan, 4);
 ```
 
 Because `UsingWindow` binds the `BufferWindow` parameter strictly within its callback scope, leaking a window handle out of scope is rejected statically during lowering and IR verification.
+
+## Zero-Reflection .NET Struct Accessors & Physical Promotion
+
+For hot loops over `unmanaged` .NET `struct` values and `Span<T>` / `ReadOnlySpan<T>` buffers, `MicroJit.Expressions` compiles typed field reads and writes straight into native register loads and stores — with **zero reflection**, **zero managed-transition overhead**, and **100% NativeAOT compatibility**.
+
+### 1. Probing Runtime Field Offsets (`JitField.Struct`)
+
+Define cached `static readonly` field descriptors once using a `ref`-returning (or `in` / `ref readonly`) lambda. MicroJit computes the exact runtime byte offset via `Unsafe.ByteOffset` against a stack sample, honoring `LayoutKind.Auto`, `LayoutKind.Sequential`, `LayoutKind.Explicit`, nested structs, alignment padding, and primitive-backed `enum`s on both CoreCLR and NativeAOT:
+
+```csharp
+struct OrderLine
+{
+    public double UnitPrice;
+    public int Quantity;
+    public bool IsTaxable;
+}
+
+struct Totals
+{
+    public double Net;
+    public int Items;
+}
+
+static readonly JitField<OrderLine, double> FPrice   = JitField.Struct((ref OrderLine x) => ref x.UnitPrice, "UnitPrice");
+static readonly JitField<OrderLine, int>    FQty     = JitField.Struct((ref OrderLine x) => ref x.Quantity, "Quantity");
+static readonly JitField<OrderLine, bool>   FTaxable = JitField.Struct((ref OrderLine x) => ref x.IsTaxable, "IsTaxable");
+
+static readonly JitField<Totals, double> FTotNet   = JitField.Struct((ref Totals t) => ref t.Net, "Net");
+static readonly JitField<Totals, int>    FTotItems = JitField.Struct((ref Totals t) => ref t.Items, "Items");
+```
+
+### 2. Hoisted Struct Windows, `ForEachStruct<T>` & Physical Promotion
+
+- **`UsingStruct<T>` / `UsingStructElement<T>`**: Validates bounds (and signed 32-bit stride overflow) once and binds a lexically scoped `BufferWindow` so every `JitExpression.Field(win, field)` read or compound write (`Assign`, `AddAssign`, `PreIncrementAssign`, etc.) emits a direct `[base + offset]` instruction with zero per-field bounds checks. Acyclic `UsingStruct` functions automatically run with `[SuppressGCTransition]`.
+- **`ForEachStruct<T>`**: Emits a byte-offset stepped loop (`off += sizeof(T)`, zero multiplication per iteration) with optional `(index, elem)` binding, valued `Break`, `Continue`, and automatic `fuelPerIteration` sandboxing.
+- **Physical Promotion (`StructVariable<T>` + `NewStruct<T>`)**: Inspired by RyuJIT struct physical promotion, local `StructVariable<T>` bindings are scalar-replaced during lowering into independent scalar IR locals (register-allocated with zero stack-frame struct copies). Pure scalar functions using `StructVariable<T>` remain eligible for the register-only Direct-F64 ABI and columnar AVX2/SSE2/NEON `InvokeBatch`.
+
+```csharp
+var buf = new BufferId(0);
+var taxRate = JitExpression.Parameter<double>("taxRate");
+var acc = JitExpression.StructVariable<Totals>("acc");
+
+var scanExpr = JitExpression.Lambda(
+    "order_totals",
+    JitExpression.Block(
+        [acc],
+        JitExpression.ForEachStruct<OrderLine>(buf, writable: false, line =>
+            JitExpression.Block(
+                JitExpression.AddAssign(
+                    JitExpression.Field(acc, FTotNet),
+                    JitExpression.Field(line, FPrice)
+                    * JitExpression.Convert(JitExpression.Field(line, FQty), JitType.Double)
+                    * JitExpression.Condition(JitExpression.Field(line, FTaxable), 1.0 + taxRate, 1.0)),
+                JitExpression.AddAssign(
+                    JitExpression.Field(acc, FTotItems),
+                    JitExpression.Field(line, FQty)))),
+        JitExpression.Field(acc, FTotNet)),
+    taxRate);
+
+using var compiled = scanExpr.Compile();
+using var handle = compiled.CreateHandle();
+
+// Zero-allocation invocation pinning the ReadOnlySpan<OrderLine> directly to BufferId(0):
+double total = handle.InvokeF64WithReadOnlySpan<OrderLine>(orderLines, BitConverter.DoubleToInt64Bits(0.0825));
+```
+
+For single structs, two-buffer pipelines (`ReadOnlySpan<TIn>` → `Span<TOut>`), and in-place mutations, use `InvokeDoubleWithReadOnlyStruct<T>(in value)` / `InvokeDoubleWithStruct<T>(ref value)`, `InvokeVoid<T>(Span<T>)`, `InvokeInt32<TRead, TWrite>(readSpan, writeSpan)`, or the corresponding `ExecutionHandle` / `ExecutionSession` / `CompiledFunction` `InvokeWithReadOnlySpan<T>`, `InvokeWithSpan<T>`, `InvokeWithReadOnlyStruct<T>`, `InvokeWithStruct<T>`, and `InvokeWithReadAndWriteSpans<TRead, TWrite>` overloads.
 
 ## AST Rewriting with `JitExpressionVisitor`
 

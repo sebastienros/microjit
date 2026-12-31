@@ -39,8 +39,8 @@ public sealed class JitProgramBuilder
     public JitFunctionSymbol DeclareFunction(string name, JitType returnType, params JitType[] parameterTypes)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
-        if (returnType == JitType.BufferWindow)
-            throw new ArgumentException("Function return type cannot be BufferWindow.", nameof(returnType));
+        if (returnType.IsNonEscapingType())
+            throw new ArgumentException($"Function return type cannot be {returnType}.", nameof(returnType));
         if (parameterTypes.Length > IrFunctionSignature.MaxParameters)
             throw new ArgumentException($"Functions support at most {IrFunctionSignature.MaxParameters} parameters.", nameof(parameterTypes));
 
@@ -172,8 +172,8 @@ public sealed class JitProgramBuilder
     {
         ArgumentNullException.ThrowIfNull(parameterTypes);
         ArgumentNullException.ThrowIfNull(callback);
-        if (returnType == JitType.BufferWindow)
-            throw new ArgumentException("Helper return type cannot be BufferWindow.", nameof(returnType));
+        if (returnType.IsNonEscapingType())
+            throw new ArgumentException($"Helper return type cannot be {returnType}.", nameof(returnType));
 
         var irParams = new IrType[parameterTypes.Length];
         for (int i = 0; i < parameterTypes.Length; i++)

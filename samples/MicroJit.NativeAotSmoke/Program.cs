@@ -498,6 +498,129 @@ static void Require(bool condition, string message)
     Console.WriteLine("  [PASS] All 6 optimization presets (O0..Oz) + background tiered compilation in NativeAOT");
 }
 
+// 13. Zero-reflection Unmanaged Struct Accessors, ForEachStruct, Physical Promotion & 0-Byte Span Interop
+{
+    var fPrice = JitField.Struct((ref SmokeLineItem x) => ref x.UnitPrice, "UnitPrice");
+    var fQty = JitField.Struct((ref SmokeLineItem x) => ref x.Quantity, "Quantity");
+    var fTaxable = JitField.Struct((ref SmokeLineItem x) => ref x.IsTaxable, "IsTaxable");
+    var fTier = JitField.Struct((ref SmokeLineItem x) => ref x.Tier, "Tier");
+
+    var fVecX = JitField.Struct((ref SmokeVec2 v) => ref v.X, "X");
+    var fVecY = JitField.Struct((ref SmokeVec2 v) => ref v.Y, "Y");
+
+    var buf = new BufferId(0);
+
+    // 13a. Single-struct read-only & mutable window access (LayoutKind.Auto)
+    var singlePriceExpr = JitExpression.Lambda(
+        "smoke_single_line",
+        JitExpression.UsingStruct<SmokeLineItem>(buf, writable: true, item =>
+        {
+            var net = JitExpression.Variable<double>("net");
+            return JitExpression.Block(
+                [net],
+                JitExpression.Assign(
+                    net,
+                    JitExpression.Field(item, fPrice)
+                    * JitExpression.Convert(JitExpression.Field(item, fQty), JitType.Double)
+                    * JitExpression.Condition(JitExpression.Field(item, fTaxable), 1.1, 1.0)),
+                JitExpression.PreIncrementAssign(JitExpression.Field(item, fQty)),
+                net);
+        }));
+
+    using (var compiledSingle = singlePriceExpr.Compile(new JitCompileOptions { Backend = JitBackendKind.NativeJit, Optimization = OptimizationLevel.O2 }))
+    {
+        var single = new SmokeLineItem { UnitPrice = 25.0, Quantity = 4, IsTaxable = true, Tier = SmokeTier.Gold };
+        double p = compiledSingle.InvokeDoubleWithStruct(ref single);
+        Require(Math.Abs(p - 110.0) < 1e-12, $"Expected single struct price 110.0, got {p}");
+        Require(single.Quantity == 5, $"Expected mutated Quantity == 5, got {single.Quantity}");
+    }
+
+    // 13b. ForEachStruct<T> aggregation into a physically-promoted StructVariable<SmokeVec2> with 0B steady-state allocations
+    var acc = JitExpression.StructVariable<SmokeVec2>("acc");
+    var aggExpr = JitExpression.Lambda(
+        "smoke_agg_lines",
+        JitExpression.Block(
+            [acc],
+            JitExpression.ForEachStruct<SmokeLineItem>(buf, writable: false, item =>
+                JitExpression.Block(
+                    JitExpression.AddAssign(
+                        JitExpression.Field(acc, fVecX),
+                        JitExpression.Field(item, fPrice)
+                        * JitExpression.Convert(JitExpression.Field(item, fQty), JitType.Double)
+                        * JitExpression.Condition(JitExpression.Field(item, fTaxable), 1.08, 1.0)),
+                    JitExpression.AddAssign(
+                        JitExpression.Field(acc, fVecY),
+                        JitExpression.Convert(JitExpression.Field(item, fTier), JitType.Double)))),
+            JitExpression.Field(acc, fVecX) + JitExpression.Field(acc, fVecY)));
+
+    var items = new SmokeLineItem[128];
+    double expectedAgg = 0.0;
+    for (int i = 0; i < items.Length; i++)
+    {
+        double price = 10.0 + (i % 7) * 3.5;
+        int qty = 1 + (i % 5);
+        bool tax = (i & 1) == 0;
+        var tier = (SmokeTier)(i % 3);
+        items[i] = new SmokeLineItem { UnitPrice = price, Quantity = qty, IsTaxable = tax, Tier = tier };
+        expectedAgg += price * qty * (tax ? 1.08 : 1.0) + (int)tier;
+    }
+
+    using (var compiledAgg = aggExpr.Compile(new JitCompileOptions { Backend = JitBackendKind.NativeJit, Optimization = OptimizationLevel.O2 }))
+    using (var handle = compiledAgg.CreateHandle())
+    {
+        double warm = handle.InvokeF64WithReadOnlySpan<SmokeLineItem>(items);
+        Require(Math.Abs(warm - expectedAgg) < 1e-9, $"Expected span agg {expectedAgg}, got {warm}");
+
+        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        double totalCheck = 0.0;
+        for (int i = 0; i < 1000; i++)
+            totalCheck += handle.InvokeF64WithReadOnlySpan<SmokeLineItem>(items);
+        long allocAfter = GC.GetAllocatedBytesForCurrentThread();
+        Require(allocAfter - allocBefore == 0, $"Expected 0 bytes allocated across 1000 span invocations, got {allocAfter - allocBefore} B");
+        Require(Math.Abs(totalCheck - expectedAgg * 1000.0) < 1e-6, "Steady-state span agg sum mismatch");
+    }
+
+    // 13c. Pure scalar physical promotion preserves DirectF64 ABI + SIMD batch eligibility in NativeAOT
+    var ax = JitExpression.Parameter<double>("ax");
+    var ay = JitExpression.Parameter<double>("ay");
+    var v = JitExpression.StructVariable<SmokeVec2>("v");
+    var promotedScalar = JitExpression.Func<double, double, double>(
+        JitExpression.Block(
+            [v],
+            JitExpression.Assign(v, JitExpression.NewStruct<SmokeVec2>((fVecX, ax * 2.0), (fVecY, ay + 3.0))),
+            JitExpression.Sqrt(
+                JitExpression.Field(v, fVecX) * JitExpression.Field(v, fVecX)
+                + JitExpression.Field(v, fVecY) * JitExpression.Field(v, fVecY))),
+        ax, ay);
+
+    using (var compiledScalar = promotedScalar.Compile(new JitCompileOptions { Backend = JitBackendKind.NativeJit, Optimization = OptimizationLevel.O2 }))
+    {
+        Require(compiledScalar.UsesDirectF64Abi, "Expected physically-promoted scalar Vec2 function to use DirectF64 ABI");
+        Require(compiledScalar.CanCompileSimdBatchKernel, "Expected physically-promoted scalar Vec2 function to support SIMD batch kernel");
+        double res = compiledScalar.Delegate(1.5, 1.0); // sqrt(3^2 + 4^2) = 5.0
+        Require(Math.Abs(res - 5.0) < 1e-12, $"Expected promoted Vec2 hypot == 5.0, got {res}");
+    }
+
+    Console.WriteLine("  [PASS] Zero-reflection struct accessors (LayoutKind.Auto), ForEachStruct (0 B alloc), and physical promotion (DirectF64 + SIMD)");
+}
+
 Console.WriteLine("=== ALL NATIVEAOT CHECKS PASSED! ===");
 
 sealed record SmokeOrder(string Customer, double UnitPrice, int Quantity);
+
+enum SmokeTier : byte { Standard = 0, Gold = 1, Platinum = 2 }
+
+[StructLayout(LayoutKind.Auto)]
+struct SmokeLineItem
+{
+    public double UnitPrice;
+    public int Quantity;
+    public bool IsTaxable;
+    public SmokeTier Tier;
+}
+
+struct SmokeVec2
+{
+    public double X;
+    public double Y;
+}

@@ -165,4 +165,46 @@ public abstract class JitExpressionVisitor
     /// <summary>Visits a <see cref="JitScanExpression"/>.</summary>
     protected internal virtual JitExpression VisitScan(JitScanExpression node)
         => node.Update(Visit(node.StartIndex)!, Visit(node.Arg1), Visit(node.Arg2));
+
+    /// <summary>Visits a <see cref="JitFieldAccessExpression"/>.</summary>
+    protected internal virtual JitExpression VisitFieldAccess(JitFieldAccessExpression node)
+        => node.Update(Visit(node.Target)!);
+
+    /// <summary>Visits a <see cref="JitStructScopeExpression"/>.</summary>
+    protected internal virtual JitExpression VisitStructScope(JitStructScopeExpression node)
+        => node.Update(Visit(node.ElementIndex)!, Visit(node.Body)!);
+
+    /// <summary>Visits a <see cref="JitForEachStructExpression"/>.</summary>
+    protected internal virtual JitExpression VisitForEachStruct(JitForEachStructExpression node)
+        => node.Update(Visit(node.Body)!);
+
+    /// <summary>Visits a <see cref="JitFieldInit"/> binding inside a <see cref="JitNewStructExpression"/>.</summary>
+    protected virtual JitFieldInit VisitFieldInit(JitFieldInit init)
+        => init.Update(Visit(init.Value)!);
+
+    /// <summary>Visits a <see cref="JitNewStructExpression"/>.</summary>
+    protected internal virtual JitExpression VisitNewStruct(JitNewStructExpression node)
+    {
+        ImmutableArray<JitFieldInit>.Builder? builder = null;
+        for (int i = 0; i < node.Initializers.Length; i++)
+        {
+            var cur = node.Initializers[i];
+            var visited = VisitFieldInit(cur);
+            if (builder is not null)
+            {
+                builder.Add(visited);
+            }
+            else if (!ReferenceEquals(visited.Value, cur.Value))
+            {
+                builder = ImmutableArray.CreateBuilder<JitFieldInit>(node.Initializers.Length);
+                for (int j = 0; j < i; j++) builder.Add(node.Initializers[j]);
+                builder.Add(visited);
+            }
+        }
+        return node.Update(builder?.MoveToImmutable() ?? node.Initializers);
+    }
+
+    /// <summary>Visits a <see cref="JitStoreStructExpression"/>.</summary>
+    protected internal virtual JitExpression VisitStoreStruct(JitStoreStructExpression node)
+        => node.Update(node.Window, Visit(node.Value)!);
 }
