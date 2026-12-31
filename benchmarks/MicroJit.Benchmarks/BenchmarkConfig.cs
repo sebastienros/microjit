@@ -27,6 +27,8 @@ internal static class BenchmarkPresets
 #if MICROJIT_LEGACY_BASE
     public static IEnumerable<OptimizationLevel> AllLevels => [OptimizationLevel.O1];
     public static IEnumerable<OptimizationLevel> SpeedLevels => [OptimizationLevel.O1];
+    public static IEnumerable<OptimizationLevel> Arm64CodegenLevels => [OptimizationLevel.O1];
+    public static IEnumerable<OptimizationLevel> IrOptLevels => [OptimizationLevel.O1];
     public static IEnumerable<OptimizationLevel> WasmLevels => [OptimizationLevel.O1];
     public static IEnumerable<OptimizationLevel> InterpLevels => [OptimizationLevel.O1];
 #else
@@ -43,6 +45,20 @@ internal static class BenchmarkPresets
             : IsPrMode
                 ? [OptimizationLevel.O0, OptimizationLevel.O1, OptimizationLevel.O2, OptimizationLevel.O3]
                 : [OptimizationLevel.O0, OptimizationLevel.O1, OptimizationLevel.O2, OptimizationLevel.O3, OptimizationLevel.Os, OptimizationLevel.Oz];
+
+    public static IEnumerable<OptimizationLevel> Arm64CodegenLevels =>
+        IsSmokeMode
+            ? [OptimizationLevel.O1, OptimizationLevel.O2]
+            : IsPrMode
+                ? [OptimizationLevel.O0, OptimizationLevel.O1, OptimizationLevel.O2]
+                : [OptimizationLevel.O0, OptimizationLevel.O1, OptimizationLevel.O2, OptimizationLevel.O3, OptimizationLevel.Os, OptimizationLevel.Oz];
+
+    public static IEnumerable<OptimizationLevel> IrOptLevels =>
+        IsSmokeMode
+            ? [OptimizationLevel.O2]
+            : IsPrMode
+                ? [OptimizationLevel.O2, OptimizationLevel.O3, OptimizationLevel.Oz]
+                : [OptimizationLevel.O2, OptimizationLevel.O3, OptimizationLevel.Os, OptimizationLevel.Oz];
 
     public static IEnumerable<OptimizationLevel> WasmLevels =>
         IsSmokeMode
@@ -153,6 +169,7 @@ internal sealed class CodeBytesColumn : IColumn
         string method = benchmarkCase.Descriptor.WorkloadMethod.Name;
 
         if (method.Contains("OptimizeIr", StringComparison.OrdinalIgnoreCase)
+            || method.Contains("LowerExpr", StringComparison.OrdinalIgnoreCase)
             || method.Contains("Interpreter_", StringComparison.OrdinalIgnoreCase))
         {
             return false;
@@ -222,6 +239,18 @@ internal sealed class CodeBytesColumn : IColumn
             return true;
         }
 
+        if (method.Contains("EmitX64", StringComparison.OrdinalIgnoreCase))
+        {
+            bytes = BenchmarkCompat.EmitX64(ir, level).Length;
+            return true;
+        }
+
+        if (method.Contains("EmitArm64", StringComparison.OrdinalIgnoreCase))
+        {
+            bytes = BenchmarkCompat.EmitArm64(ir, level).Length;
+            return true;
+        }
+
         if (!JitCompiler.IsNativeJitSupported)
             return false;
 
@@ -267,6 +296,8 @@ internal sealed class CodeBytesColumn : IColumn
             return BenchmarkWorkloads.TemplateRender;
         if (method.Contains("TwentyFunc", StringComparison.OrdinalIgnoreCase))
             return BenchmarkWorkloads.TwentyFunctions;
+        if (method.Contains("LargeCfg", StringComparison.OrdinalIgnoreCase))
+            return BenchmarkWorkloads.LargeCfg;
         if (method.Contains("ForEachArray", StringComparison.OrdinalIgnoreCase) && method.Contains("ArrayScan", StringComparison.OrdinalIgnoreCase))
             return BenchmarkWorkloads.ClassOrderScan;
         if (method.Contains("PolymorphicOrderScan", StringComparison.OrdinalIgnoreCase)

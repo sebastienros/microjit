@@ -21,6 +21,7 @@ internal static class BenchmarkWorkloads
     public static IrModule WordCountBitmap { get; } = BuildWordCountBitmapModule();
     public static IrModule TemplateRender { get; } = BuildTemplateRenderModule();
     public static IrModule TwentyFunctions { get; } = BuildTwentyFunctionModule();
+    public static IrModule LargeCfg { get; } = BuildLargeCfgModule();
     public static IrModule SingleStructPrice { get; } = DotNetInteropBenchmarks.BuildSingleStructPriceIr();
     public static IrModule IndexedStructLookup { get; } = DotNetInteropBenchmarks.BuildIndexedStructLookupIr();
     public static IrModule StructOrderScan { get; } = DotNetInteropBenchmarks.BuildStructOrderScanIr();
@@ -48,6 +49,7 @@ internal static class BenchmarkWorkloads
         ("WordCountBitmap", WordCountBitmap),
         ("TemplateRender", TemplateRender),
         ("TwentyFunctions", TwentyFunctions),
+        ("LargeCfg", LargeCfg),
         ("SingleStructPrice", SingleStructPrice),
         ("IndexedStructLookup", IndexedStructLookup),
         ("StructOrderScan", StructOrderScan),
@@ -549,6 +551,166 @@ internal static class BenchmarkWorkloads
                 fn.Return(acc);
             }
         }
+        return mb.Build();
+    }
+
+    // -------------------------------------------------------------------------
+    // 12. LargeCfg: 845-op, ~46-block, 20-local single-function CFG stress test
+    //     Exercises dominance, liveness, LSRA spilling, GVN/CSE, LICM, if-conversion,
+    //     magic constant division, nested loop unrolling, and branch relaxation.
+    // -------------------------------------------------------------------------
+    private static IrModule BuildLargeCfgModule()
+    {
+        var mb = new IrModuleBuilder();
+        var fn = mb.DefineFunction("large_cfg_eval", IrType.I64, IrType.I32, IrType.I64, IrType.I64, IrType.F64);
+        var iterations = fn.ArgI32(0);
+        var seedA = fn.ArgI64(1);
+        var seedB = fn.ArgI64(2);
+        var scale = fn.ArgF64(3);
+
+        // 12 I64 locals + 4 I32 locals + 4 F64 locals = 20 locals (exceeds allocatable GPRs to stress LSRA)
+        var i64Locs = new LocalI64[12];
+        for (int s = 0; s < i64Locs.Length; s++)
+        {
+            i64Locs[s] = fn.DeclareLocalI64();
+            fn.StoreLocal(i64Locs[s], fn.Xor(fn.Add(seedA, fn.ConstI64((s + 1) * 17L)), fn.Mul(seedB, fn.ConstI64((s % 5) + 1))));
+        }
+
+        var locOuter = fn.DeclareLocalI32();
+        var locInner = fn.DeclareLocalI32();
+        var locMask = fn.DeclareLocalI32();
+        var locFlag = fn.DeclareLocalI32();
+        fn.StoreLocal(locOuter, fn.ConstI32(0));
+        fn.StoreLocal(locInner, fn.ConstI32(0));
+        fn.StoreLocal(locMask, fn.ConstI32(0x5A5A));
+        fn.StoreLocal(locFlag, fn.ConstI32(0));
+
+        var f64Locs = new LocalF64[4];
+        for (int s = 0; s < f64Locs.Length; s++)
+        {
+            f64Locs[s] = fn.DeclareLocalF64();
+            fn.StoreLocal(f64Locs[s], fn.Add(fn.Mul(scale, fn.ConstF64(0.25 * (s + 1))), fn.ConstF64(1.0 + s)));
+        }
+
+        var lblOuter = fn.DefineLabel();
+        var lblOuterDone = fn.DefineLabel();
+        fn.MarkLabel(lblOuter);
+        fn.CheckFuel(1);
+        var outerIv = fn.LoadLocal(locOuter);
+        fn.BranchIfTrue(fn.GeS(outerIv, iterations), lblOuterDone);
+
+        // Loop-invariant computations duplicated inside stages for LICM + GVN/CSE
+        var invA = fn.Add(fn.Mul(seedA, fn.ConstI64(5)), fn.Mul(seedB, fn.ConstI64(9)));
+        var invB = fn.Xor(fn.Mul(seedA, fn.ConstI64(3)), fn.Add(seedB, fn.ConstI64(31)));
+        var invScale = fn.Add(fn.Mul(scale, fn.ConstF64(0.5)), fn.ConstF64(0.125));
+
+        for (int stage = 0; stage < 12; stage++)
+        {
+            int dstA = stage % 12;
+            int dstB = (stage + 5) % 12;
+            int srcC = (stage + 9) % 12;
+            int fpIdx = stage % 4;
+            int fpNext = (stage + 1) % 4;
+
+            if ((stage & 1) == 0)
+            {
+                // 3-way multi-block branch with redundant subexpressions & constant-divisor arithmetic
+                var lblMid = fn.DefineLabel();
+                var lblElse = fn.DefineLabel();
+                var lblJoin = fn.DefineLabel();
+
+                var selector = fn.And(fn.Add(outerIv, fn.ConstI32(stage)), fn.ConstI32(3));
+                fn.BranchIfTrue(fn.Eq(selector, fn.ConstI32(0)), lblMid);
+                fn.BranchIfTrue(fn.Eq(selector, fn.ConstI32(1)), lblElse);
+
+                // Branch 0: arithmetic + GVN duplicate + constant division/remainder
+                var dupInv = fn.Add(fn.Mul(seedA, fn.ConstI64(5)), fn.Mul(seedB, fn.ConstI64(9)));
+                var v0 = fn.Add(fn.LoadLocal(i64Locs[dstA]), fn.Xor(dupInv, fn.LoadLocal(i64Locs[srcC])));
+                var q0 = fn.DivS(fn.And(v0, fn.ConstI64(0xFFFF)), fn.ConstI64((stage % 2 == 0) ? 7 : 13));
+                var r0 = fn.RemS(fn.And(fn.LoadLocal(i64Locs[dstB]), fn.ConstI64(0xFFFF)), fn.ConstI64(11));
+                fn.StoreLocal(i64Locs[dstA], fn.Add(v0, fn.Add(q0, r0)));
+                fn.StoreLocal(f64Locs[fpIdx], fn.Add(fn.Mul(fn.LoadLocal(f64Locs[fpIdx]), fn.ConstF64(0.5)), invScale));
+                fn.Jump(lblJoin);
+
+                // Branch 1: shifts, masks, and cross-local updates
+                fn.MarkLabel(lblMid);
+                var v1 = fn.Xor(fn.LoadLocal(i64Locs[dstB]), fn.Add(invB, fn.ToI64(outerIv)));
+                var shifted = fn.Or(fn.ShrU(v1, fn.ConstI64(3)), fn.And(fn.LoadLocal(i64Locs[srcC]), fn.ConstI64(0xFF)));
+                fn.StoreLocal(i64Locs[dstB], fn.Add(fn.LoadLocal(i64Locs[dstA]), shifted));
+                fn.StoreLocal(locMask, fn.Xor(fn.LoadLocal(locMask), fn.Add(outerIv, fn.ConstI32(stage * 3 + 1))));
+                fn.Jump(lblJoin);
+
+                // Branch 2: FP mix + integer update
+                fn.MarkLabel(lblElse);
+                var dupInvB = fn.Xor(fn.Mul(seedA, fn.ConstI64(3)), fn.Add(seedB, fn.ConstI64(31)));
+                var v2 = fn.Sub(fn.Add(fn.LoadLocal(i64Locs[srcC]), invA), dupInvB);
+                fn.StoreLocal(i64Locs[dstA], fn.Xor(fn.LoadLocal(i64Locs[dstB]), v2));
+                fn.StoreLocal(f64Locs[fpNext], fn.Sub(fn.Add(fn.LoadLocal(f64Locs[fpNext]), invScale), fn.Mul(fn.LoadLocal(f64Locs[fpIdx]), fn.ConstF64(0.25))));
+
+                fn.MarkLabel(lblJoin);
+            }
+            else if (stage is 1 or 5 or 9)
+            {
+                // Nested counted inner loop (stresses nested loop depth, pinning, LICM, O3 unrolling)
+                fn.StoreLocal(locInner, fn.ConstI32(0));
+                var lblInHdr = fn.DefineLabel();
+                var lblInDone = fn.DefineLabel();
+                fn.MarkLabel(lblInHdr);
+                fn.CheckFuel(1);
+                var k = fn.LoadLocal(locInner);
+                fn.BranchIfTrue(fn.GeS(k, fn.ConstI32(4)), lblInDone);
+
+                var innerInv = fn.Add(fn.Mul(seedA, fn.ConstI64(3)), fn.ConstI64(stage * 11 + 5));
+                var acc = fn.LoadLocal(i64Locs[dstA]);
+                var mix = fn.Xor(fn.Add(fn.LoadLocal(i64Locs[dstB]), innerInv), fn.ToI64(k));
+                fn.StoreLocal(i64Locs[dstA], fn.Add(acc, fn.Add(mix, fn.ShrU(acc, fn.ConstI64(5)))));
+                fn.StoreLocal(f64Locs[fpIdx], fn.Add(fn.Mul(fn.LoadLocal(f64Locs[fpIdx]), fn.ConstF64(0.75)), invScale));
+                fn.StoreLocal(locInner, fn.Add(k, fn.ConstI32(1)));
+                fn.Jump(lblInHdr);
+                fn.MarkLabel(lblInDone);
+            }
+            else
+            {
+                // Trap-free conditional diamond (exercises if-conversion / Select + short-branch relaxation)
+                var lblThen = fn.DefineLabel();
+                var lblEnd = fn.DefineLabel();
+                var cond = fn.Gt(fn.LoadLocal(f64Locs[fpIdx]), fn.LoadLocal(f64Locs[fpNext]));
+                fn.BranchIfTrue(cond, lblThen);
+                fn.StoreLocal(locFlag, fn.Add(fn.LoadLocal(locMask), fn.ConstI32(stage + 1)));
+                fn.Jump(lblEnd);
+                fn.MarkLabel(lblThen);
+                fn.StoreLocal(locFlag, fn.Xor(fn.LoadLocal(locMask), fn.ConstI32((stage + 1) * 7)));
+                fn.MarkLabel(lblEnd);
+
+                var flag64 = fn.ToI64(fn.LoadLocal(locFlag));
+                fn.StoreLocal(i64Locs[dstB], fn.Add(fn.LoadLocal(i64Locs[dstB]), fn.Xor(flag64, invA)));
+            }
+        }
+
+        fn.StoreLocal(locOuter, fn.Add(outerIv, fn.ConstI32(1)));
+        fn.Jump(lblOuter);
+
+        fn.MarkLabel(lblOuterDone);
+
+        // Combine all 12 I64 locals, I32 locals, and deterministic FP sign/order bits
+        var finalAcc = fn.ToI64(fn.Xor(fn.LoadLocal(locMask), fn.LoadLocal(locFlag)));
+        for (int s = 0; s < i64Locs.Length; s++)
+            finalAcc = fn.Xor(fn.Add(finalAcc, fn.LoadLocal(i64Locs[s])), fn.ShrU(fn.LoadLocal(i64Locs[s]), fn.ConstI64(7)));
+
+        var fpSum = fn.Add(
+            fn.Add(fn.LoadLocal(f64Locs[0]), fn.LoadLocal(f64Locs[1])),
+            fn.Add(fn.LoadLocal(f64Locs[2]), fn.LoadLocal(f64Locs[3])));
+        var lblFpPos = fn.DefineLabel();
+        var lblFpDone = fn.DefineLabel();
+        var locFpTag = fn.DeclareLocalI64();
+        fn.BranchIfTrue(fn.Gt(fpSum, fn.ConstF64(0.0)), lblFpPos);
+        fn.StoreLocal(locFpTag, fn.ConstI64(0));
+        fn.Jump(lblFpDone);
+        fn.MarkLabel(lblFpPos);
+        fn.StoreLocal(locFpTag, fn.ConstI64(1));
+        fn.MarkLabel(lblFpDone);
+
+        fn.Return(fn.Xor(finalAcc, fn.LoadLocal(locFpTag)));
         return mb.Build();
     }
 

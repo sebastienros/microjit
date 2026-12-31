@@ -7,7 +7,7 @@ namespace MicroJit.Benchmarks;
 /// Measures cold startup latency of static presets vs. RyuJIT-style and interpreter-start tiered compilation,
 /// lazy vs. eager first-batch SIMD latency, and end-to-end tier-up lifecycles.
 /// </summary>
-[BenchmarkCategory("tiering", "compile", "runtime")]
+[BenchmarkCategory("tiering", "compile", "codegen")]
 public class TieringAndStartupBenchmarks
 {
     private CompilationOptions _o1Opts;
@@ -95,7 +95,7 @@ public class TieringAndStartupBenchmarks
 
 #if !MICROJIT_LEGACY_BASE
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-codegen")]
     public int Startup_TwentyFuncs_O0()
     {
         using var mod = JitCompiler.Compile(BenchmarkWorkloads.TwentyFunctions, _o0Opts);
@@ -104,7 +104,7 @@ public class TieringAndStartupBenchmarks
 #endif
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-codegen")]
     public int Startup_TwentyFuncs_O1()
     {
         using var mod = JitCompiler.Compile(BenchmarkWorkloads.TwentyFunctions, _o1Opts);
@@ -113,7 +113,7 @@ public class TieringAndStartupBenchmarks
 
 #if !MICROJIT_LEGACY_BASE
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-codegen")]
     public int Startup_TwentyFuncs_O2()
     {
         using var mod = JitCompiler.Compile(BenchmarkWorkloads.TwentyFunctions, _o2Opts);
@@ -121,7 +121,7 @@ public class TieringAndStartupBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-codegen")]
     public int Startup_TwentyFuncs_TieredDefault()
     {
         using var mod = JitCompiler.Compile(BenchmarkWorkloads.TwentyFunctions, _tieredDefaultOpts);
@@ -129,7 +129,7 @@ public class TieringAndStartupBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-codegen")]
     public int Startup_TwentyFuncs_TieredInterpreter()
     {
         using var mod = JitCompiler.Compile(BenchmarkWorkloads.TwentyFunctions, _tieredInterpOpts);
@@ -137,7 +137,7 @@ public class TieringAndStartupBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-codegen")]
     public double FirstBatch_PricingExpr_O2_Lazy()
     {
         using var mod = JitCompiler.Compile(BenchmarkWorkloads.PricingExpr, _o2Opts);
@@ -146,7 +146,7 @@ public class TieringAndStartupBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-codegen")]
     public double FirstBatch_PricingExpr_O3_Eager()
     {
         using var mod = JitCompiler.Compile(BenchmarkWorkloads.PricingExpr, _o3Opts);
@@ -155,6 +155,7 @@ public class TieringAndStartupBenchmarks
     }
 
     [Benchmark]
+    [BenchmarkCategory("pr", "pr-codegen")]
     public long TierUp_CallGraph_ColdToHot_Sync()
     {
         using var mod = JitCompiler.Compile(BenchmarkWorkloads.CallGraph, _tieredSyncPromoOpts);
@@ -166,7 +167,7 @@ public class TieringAndStartupBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-codegen")]
     public double TierUp_PolymorphicScan_MonoIc_Sync()
     {
         using var mod = JitCompiler.Compile(BenchmarkWorkloads.PolymorphicOrderScan, _tieredPolyIcOpts);

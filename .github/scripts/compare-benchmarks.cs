@@ -3,24 +3,29 @@
 #:property ImplicitUsings=enable
 #:property PublishAot=false
 
-// Compares two BenchmarkDotNet artifact directories (base vs. head) produced by MicroJit.Benchmarks
-// and emits a GitHub-flavored Markdown regression report covering:
+// Compares BenchmarkDotNet artifact directories (base vs. head) produced by MicroJit.Benchmarks
+// (including merged parallel slices such as codegen + runtime) and emits a GitHub-flavored Markdown
+// regression report covering:
 //   1. Execution & compilation latency (Median ratio + two-sided Mann-Whitney U test + noise floor)
+//      - Syscall-free pure codegen benchmarks (x64, ARM64, Wasm, IR optimizer, expression lowering)
+//        support a dedicated PR hard gate (--fail-on-pr-gate + --codegen-time-threshold).
 //   2. Managed heap allocations per operation (deterministic, flags 0 B -> >0 B and >= alloc threshold)
 //   3. Emitted code size across x64, ARM64, and WebAssembly 2.0 (deterministic from codesize.json)
 //
 // Usage:
 //   dotnet run .github/scripts/compare-benchmarks.cs -- \
-//     --base <base-artifacts-dir> --head <head-artifacts-dir> \
-//     [--markdown-out report.md] [--time-threshold 15] [--warn-threshold 7] \
-//     [--alloc-threshold 5] [--size-threshold 5] [--fail-on-regression]
+//     --base <base-artifacts-dir> [--base <dir2> ...] \
+//     --head <head-artifacts-dir> [--head <dir2> ...] \
+//     [--markdown-out report.md] [--time-threshold 15] [--codegen-time-threshold 35] \
+//     [--warn-threshold 7] [--alloc-threshold 5] [--size-threshold 5] \
+//     [--fail-on-regression | --fail-on-pr-gate | --fail-on-deterministic-regression]
 
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
 
-string? baseDir = null;
-string? headDir = null;
+var baseDirs = new List<string>();
+var headDirs = new List<string>();
 string? markdownOut = null;
 string? baseRef = null;
 string? headRef = null;
@@ -29,9 +34,11 @@ string? headSha = null;
 string? baseSkipReason = null;
 string modeLabel = "PR";
 double timeRegressionPct = 15.0;
+double codegenTimeRegressionPct = 35.0;
 double timeWarnPct = 7.0;
 double timeImprovePct = 5.0;
 double minTimeDeltaNs = 1.5;
+double minCodegenTimeDeltaNs = 500.0;
 double maxRegressionPValue = 0.01;
 double maxWarnPValue = 0.05;
 double allocRegressionPct = 5.0;
@@ -39,14 +46,15 @@ long minAllocDeltaBytes = 32;
 double sizeRegressionPct = 5.0;
 int minSizeDeltaBytes = 16;
 bool failOnRegression = false;
+bool failOnPrGate = false;
 bool failOnDeterministicOnly = false;
 
 for (int i = 0; i < args.Length; i++)
 {
     switch (args[i])
     {
-        case "--base" when i + 1 < args.Length: baseDir = args[++i]; break;
-        case "--head" when i + 1 < args.Length: headDir = args[++i]; break;
+        case "--base" when i + 1 < args.Length: baseDirs.Add(args[++i]); break;
+        case "--head" when i + 1 < args.Length: headDirs.Add(args[++i]); break;
         case "--markdown-out" when i + 1 < args.Length: markdownOut = args[++i]; break;
         case "--base-ref" when i + 1 < args.Length: baseRef = args[++i]; break;
         case "--head-ref" when i + 1 < args.Length: headRef = args[++i]; break;
@@ -55,12 +63,15 @@ for (int i = 0; i < args.Length; i++)
         case "--base-skip-reason" when i + 1 < args.Length: baseSkipReason = args[++i]; break;
         case "--mode" when i + 1 < args.Length: modeLabel = args[++i]; break;
         case "--time-threshold" when i + 1 < args.Length: timeRegressionPct = double.Parse(args[++i], CultureInfo.InvariantCulture); break;
+        case "--codegen-time-threshold" when i + 1 < args.Length: codegenTimeRegressionPct = double.Parse(args[++i], CultureInfo.InvariantCulture); break;
         case "--warn-threshold" when i + 1 < args.Length: timeWarnPct = double.Parse(args[++i], CultureInfo.InvariantCulture); break;
         case "--min-time-delta-ns" when i + 1 < args.Length: minTimeDeltaNs = double.Parse(args[++i], CultureInfo.InvariantCulture); break;
+        case "--min-codegen-delta-ns" when i + 1 < args.Length: minCodegenTimeDeltaNs = double.Parse(args[++i], CultureInfo.InvariantCulture); break;
         case "--p-value" when i + 1 < args.Length: maxRegressionPValue = double.Parse(args[++i], CultureInfo.InvariantCulture); break;
         case "--alloc-threshold" when i + 1 < args.Length: allocRegressionPct = double.Parse(args[++i], CultureInfo.InvariantCulture); break;
         case "--size-threshold" when i + 1 < args.Length: sizeRegressionPct = double.Parse(args[++i], CultureInfo.InvariantCulture); break;
         case "--fail-on-regression": failOnRegression = true; break;
+        case "--fail-on-pr-gate": failOnPrGate = true; break;
         case "--fail-on-deterministic-regression": failOnDeterministicOnly = true; break;
         default:
             Console.Error.WriteLine($"Unknown argument: {args[i]}");
@@ -68,20 +79,23 @@ for (int i = 0; i < args.Length; i++)
     }
 }
 
-if (string.IsNullOrWhiteSpace(headDir) || !Directory.Exists(headDir))
+var existingHeadDirs = headDirs.Where(d => !string.IsNullOrWhiteSpace(d) && Directory.Exists(d)).ToList();
+if (existingHeadDirs.Count == 0)
 {
-    Console.Error.WriteLine($"Head artifacts directory not found: '{headDir}'");
+    Console.Error.WriteLine($"Head artifacts directory not found: '{string.Join(", ", headDirs)}'");
     return 2;
 }
 
-var (headEnv, headBenchmarks) = LoadBdnResults(headDir);
-var (baseEnv, baseBenchmarks) = (!string.IsNullOrWhiteSpace(baseDir) && Directory.Exists(baseDir))
-    ? LoadBdnResults(baseDir)
-    : (null, new Dictionary<string, BdnRecord>(StringComparer.Ordinal));
+var existingBaseDirs = baseDirs.Where(d => !string.IsNullOrWhiteSpace(d) && Directory.Exists(d)).ToList();
 
-var headCodeSizes = LoadCodeSizeReport(headDir);
-var baseCodeSizes = (!string.IsNullOrWhiteSpace(baseDir) && Directory.Exists(baseDir))
-    ? LoadCodeSizeReport(baseDir)
+var (headHosts, headBenchmarks) = LoadBdnResults(existingHeadDirs);
+var (_, baseBenchmarks) = existingBaseDirs.Count > 0
+    ? LoadBdnResults(existingBaseDirs)
+    : (new List<HostInfo>(), new Dictionary<string, BdnRecord>(StringComparer.Ordinal));
+
+var headCodeSizes = LoadCodeSizeReports(existingHeadDirs);
+var baseCodeSizes = existingBaseDirs.Count > 0
+    ? LoadCodeSizeReports(existingBaseDirs)
     : new Dictionary<string, CodeSizeRow>(StringComparer.Ordinal);
 
 bool hasBaseline = baseBenchmarks.Count > 0;
@@ -116,35 +130,50 @@ foreach (var kv in headBenchmarks.OrderBy(k => k.Key, StringComparer.Ordinal))
         ? pValue.Value <= maxWarnPValue
         : rangesDisjoint;
 
+    bool isPureCodegen = IsPureCodegenBenchmark(head);
+    bool isBlockingPureCodegen = isPureCodegen
+        && timeDeltaPct >= codegenTimeRegressionPct
+        && absDeltaNs >= minCodegenTimeDeltaNs
+        && significantRegression;
+
     if (timeDeltaPct >= timeRegressionPct && absDeltaNs >= minTimeDeltaNs && significantRegression)
     {
         timeStatus = "🔴";
+        string statStr = pValue.HasValue ? $"p={pValue.Value:0.0000}" : "disjoint IQR";
+        string gateNote = isBlockingPureCodegen
+            ? $"{statStr} · pure-codegen gate"
+            : (failOnPrGate || failOnDeterministicOnly)
+                ? $"{statStr} · advisory"
+                : statStr;
+
         findings.Add(new Finding(
             Severity.Regression,
-            "Timing",
+            isPureCodegen ? "Codegen Time" : "Timing",
             head.DisplayName,
             FormatDuration(baseNs),
             FormatDuration(headNs),
             $"+{timeDeltaPct:F1}% ({timeRatio:F2}×)",
-            pValue.HasValue ? $"p={pValue.Value:0.0000}" : "disjoint IQR"));
+            gateNote,
+            IsBlockingPrGate: isBlockingPureCodegen));
     }
     else if (timeDeltaPct >= timeWarnPct && absDeltaNs >= minTimeDeltaNs && significantWarn)
     {
         timeStatus = "⚠️";
         findings.Add(new Finding(
             Severity.Warning,
-            "Timing",
+            isPureCodegen ? "Codegen Time" : "Timing",
             head.DisplayName,
             FormatDuration(baseNs),
             FormatDuration(headNs),
             $"+{timeDeltaPct:F1}% ({timeRatio:F2}×)",
-            pValue.HasValue ? $"p={pValue.Value:0.0000}" : "disjoint IQR"));
+            pValue.HasValue ? $"p={pValue.Value:0.0000}" : "disjoint IQR",
+            IsBlockingPrGate: false));
     }
     else if (timeDeltaPct <= -timeImprovePct && absDeltaNs >= minTimeDeltaNs && significantWarn)
     {
         timeStatus = "🟢";
         improvements.Add(new Improvement(
-            "Timing",
+            isPureCodegen ? "Codegen Time" : "Timing",
             head.DisplayName,
             FormatDuration(baseNs),
             FormatDuration(headNs),
@@ -170,7 +199,8 @@ foreach (var kv in headBenchmarks.OrderBy(k => k.Key, StringComparer.Ordinal))
                 "0 B",
                 FormatBytes(hAlloc),
                 "0 → non-zero",
-                "deterministic"));
+                "deterministic",
+                IsBlockingPrGate: true));
         }
         else if (bAlloc > 0)
         {
@@ -186,7 +216,8 @@ foreach (var kv in headBenchmarks.OrderBy(k => k.Key, StringComparer.Ordinal))
                     FormatBytes(bAlloc),
                     FormatBytes(hAlloc),
                     $"+{pct:F1}% (+{FormatBytes(dAlloc)})",
-                    "deterministic"));
+                    "deterministic",
+                    IsBlockingPrGate: true));
             }
             else if (pct <= -allocRegressionPct && -dAlloc >= minAllocDeltaBytes)
             {
@@ -236,7 +267,8 @@ void CheckSizeMetric(string workload, string level, string arch, int baseBytes, 
             $"{baseBytes:N0} B",
             $"{headBytes:N0} B",
             $"+{pct:F1}% (+{delta} B)",
-            "deterministic"));
+            "deterministic",
+            IsBlockingPrGate: true));
     }
     else if (pct <= -sizeRegressionPct && -delta >= minSizeDeltaBytes)
     {
@@ -250,6 +282,9 @@ void CheckSizeMetric(string workload, string level, string arch, int baseBytes, 
 }
 
 int regressionCount = findings.Count(f => f.Severity == Severity.Regression);
+int blockingPrCount = findings.Count(f => f.Severity == Severity.Regression && f.IsBlockingPrGate);
+int deterministicRegressionCount = findings.Count(f => f.Severity == Severity.Regression && f.Category is "Alloc" or "Code Size");
+int pureCodegenBlockingCount = findings.Count(f => f.Severity == Severity.Regression && f.Category == "Codegen Time" && f.IsBlockingPrGate);
 int warningCount = findings.Count(f => f.Severity == Severity.Warning);
 var matchedRows = rows.Where(r => r.Base is not null).ToList();
 int newRowCount = rows.Count - matchedRows.Count;
@@ -276,9 +311,17 @@ else if (!string.IsNullOrWhiteSpace(headRef) || !string.IsNullOrWhiteSpace(headS
 {
     md.AppendLine($"> **Branch**: {headDisplay}");
 }
-if (headEnv is not null)
+
+if (headHosts.Count == 1)
 {
-    md.AppendLine($"> **Host**: `{headEnv.Processor}` · `{headEnv.Os}` (`{headEnv.Arch}`) · `{headEnv.Runtime}`");
+    var h = headHosts[0];
+    md.AppendLine($"> **Host**: `{h.Processor}` · `{h.Os}` (`{h.Arch}`) · `{h.Runtime}`");
+}
+else if (headHosts.Count > 1)
+{
+    string cpus = string.Join(", ", headHosts.Select(h => $"`{h.Processor}`").Distinct(StringComparer.Ordinal));
+    var h0 = headHosts[0];
+    md.AppendLine($"> **Hosts** *(each base/head slice paired on the same runner)*: {cpus} · `{h0.Os}` (`{h0.Arch}`) · `{h0.Runtime}`");
 }
 md.AppendLine();
 
@@ -295,16 +338,40 @@ if (!hasBaseline)
 }
 else
 {
-    string overallBadge = regressionCount > 0
-        ? $"🔴 **{regressionCount} regression(s) detected**"
-        : warningCount > 0
-            ? $"⚠️ **No hard regressions** ({warningCount} timing warning(s))"
-            : "✅ **No regressions detected**";
+    string overallBadge;
+    if (failOnPrGate)
+    {
+        overallBadge = blockingPrCount > 0
+            ? $"🔴 **{regressionCount} regression(s) detected** ({blockingPrCount} blocking PR gate)"
+            : regressionCount > 0
+                ? $"🟠 **{regressionCount} advisory timing regression(s)** (0 blocking)"
+                : warningCount > 0
+                    ? $"⚠️ **No hard regressions** ({warningCount} timing warning(s))"
+                    : "✅ **No regressions detected**";
+    }
+    else if (failOnDeterministicOnly)
+    {
+        overallBadge = deterministicRegressionCount > 0
+            ? $"🔴 **{regressionCount} regression(s) detected** ({deterministicRegressionCount} deterministic)"
+            : regressionCount > 0
+                ? $"🟠 **{regressionCount} advisory timing regression(s)** (0 deterministic)"
+                : warningCount > 0
+                    ? $"⚠️ **No hard regressions** ({warningCount} timing warning(s))"
+                    : "✅ **No regressions detected**";
+    }
+    else
+    {
+        overallBadge = regressionCount > 0
+            ? $"🔴 **{regressionCount} regression(s) detected**"
+            : warningCount > 0
+                ? $"⚠️ **No hard regressions** ({warningCount} timing warning(s))"
+                : "✅ **No regressions detected**";
+    }
 
     string newPart = newRowCount > 0 ? $" · {newRowCount} new" : "";
     md.AppendLine($"{overallBadge} · **{matchedRows.Count} compared** ({baseName} vs {headName}){newPart} · {matchedSizeCount}/{sizeRows.Count} deterministic code-size entries compared · 🟢 {improvements.Count} improvement(s)");
     md.AppendLine();
-    md.AppendLine($"<sub>Thresholds: Timing 🔴 ≥ +{timeRegressionPct:F0}% (p ≤ {maxRegressionPValue:0.##}, Δ ≥ {minTimeDeltaNs:0.#} ns) · ⚠️ ≥ +{timeWarnPct:F0}% (p ≤ {maxWarnPValue:0.##}) · Alloc 🔴 ≥ +{allocRegressionPct:F0}% (or 0 → non-zero) · Code Size 🔴 ≥ +{sizeRegressionPct:F0}% (≥ {minSizeDeltaBytes} B)</sub>");
+    md.AppendLine($"<sub>Thresholds: Timing 🔴 ≥ +{timeRegressionPct:F0}% (p ≤ {maxRegressionPValue:0.##}, Δ ≥ {minTimeDeltaNs:0.#} ns; pure-codegen PR gate ≥ +{codegenTimeRegressionPct:F0}%, Δ ≥ {minCodegenTimeDeltaNs:0.#} ns) · ⚠️ ≥ +{timeWarnPct:F0}% (p ≤ {maxWarnPValue:0.##}) · Alloc 🔴 ≥ +{allocRegressionPct:F0}% (or 0 → non-zero) · Code Size 🔴 ≥ +{sizeRegressionPct:F0}% (≥ {minSizeDeltaBytes} B)</sub>");
     md.AppendLine();
 }
 
@@ -314,7 +381,7 @@ if (regressionCount > 0)
     md.AppendLine();
     md.AppendLine($"| Metric | Benchmark | {baseCol} | {headCol} | Delta | Evidence |");
     md.AppendLine("|---|---|---:|---:|---:|---|");
-    foreach (var f in findings.Where(x => x.Severity == Severity.Regression))
+    foreach (var f in findings.Where(x => x.Severity == Severity.Regression).OrderByDescending(x => x.IsBlockingPrGate))
         md.AppendLine($"| {f.Category} | `{f.Name}` | {f.BaseVal} | {f.HeadVal} | **{f.Delta}** | {f.Evidence} |");
     md.AppendLine();
 }
@@ -358,7 +425,10 @@ if (hasBaseline && matchedRows.Count > 0)
         md.AppendLine();
         md.AppendLine("| Suite | Compared | Geomean Time Δ | Regressions | Improvements |");
         md.AppendLine("|---|---:|---:|---:|---:|");
-        foreach (var group in matchedRows.GroupBy(r => FormatSuiteName(r.Head.Suite)).OrderBy(g => g.Key, StringComparer.Ordinal))
+        foreach (var group in matchedRows
+            .GroupBy(r => FormatSuiteName(r.Head))
+            .OrderBy(g => GetSuiteOrder(g.Key))
+            .ThenBy(g => g.Key, StringComparer.Ordinal))
         {
             double logSum = 0.0;
             int valid = 0;
@@ -445,15 +515,19 @@ if (!string.IsNullOrWhiteSpace(markdownOut))
     File.WriteAllText(markdownOut, reportText);
 }
 
-int deterministicRegressionCount = findings.Count(f => f.Severity == Severity.Regression && f.Category is "Alloc" or "Code Size");
-
-Console.WriteLine($"Compared {matchedRows.Count}/{rows.Count} benchmarks and {matchedSizeCount}/{sizeRows.Count} code-size entries: {regressionCount} regression(s) ({deterministicRegressionCount} deterministic), {warningCount} warning(s), {improvements.Count} improvement(s).");
+Console.WriteLine($"Compared {matchedRows.Count}/{rows.Count} benchmarks and {matchedSizeCount}/{sizeRows.Count} code-size entries: {regressionCount} regression(s) ({deterministicRegressionCount} deterministic, {pureCodegenBlockingCount} severe pure-codegen), {warningCount} warning(s), {improvements.Count} improvement(s).");
 foreach (var f in findings)
     Console.WriteLine($"  [{f.Severity}] [{f.Category}] {f.Name}: {f.BaseVal} -> {f.HeadVal} ({f.Delta}, {f.Evidence})");
 
 if (failOnRegression && regressionCount > 0)
 {
     Console.Error.WriteLine($"Failing build: {regressionCount} performance regression(s) exceeded configured thresholds.");
+    return 1;
+}
+
+if (failOnPrGate && blockingPrCount > 0)
+{
+    Console.Error.WriteLine($"Failing build: {blockingPrCount} PR-gating regression(s) ({deterministicRegressionCount} Alloc/Code Size, {pureCodegenBlockingCount} severe pure-codegen time) exceeded configured thresholds.");
     return 1;
 }
 
@@ -469,12 +543,21 @@ return 0;
 // Parsing, Statistics & Formatting Helpers
 // ============================================================================
 
-static (HostInfo? Env, Dictionary<string, BdnRecord> Records) LoadBdnResults(string artifactsDir)
+static bool IsPureCodegenBenchmark(BdnRecord r) => r.Suite is
+    "CodegenX64Benchmarks"
+    or "CodegenArm64Benchmarks"
+    or "CodegenIrBenchmarks"
+    or "CodegenFrontendAndSizeBenchmarks"
+    or "CompileWasmAndIrBenchmarks";
+
+static (List<HostInfo> Hosts, Dictionary<string, BdnRecord> Records) LoadBdnResults(IEnumerable<string> artifactsDirs)
 {
     var map = new Dictionary<string, BdnRecord>(StringComparer.Ordinal);
-    HostInfo? env = null;
+    var hosts = new List<HostInfo>();
+    var seenHosts = new HashSet<string>(StringComparer.Ordinal);
 
-    var jsonFiles = Directory.EnumerateFiles(artifactsDir, "*-report-full*.json", SearchOption.AllDirectories)
+    var jsonFiles = artifactsDirs
+        .SelectMany(dir => Directory.EnumerateFiles(dir, "*-report-full*.json", SearchOption.AllDirectories))
         .OrderBy(f => f, StringComparer.Ordinal)
         .ToList();
 
@@ -484,13 +567,16 @@ static (HostInfo? Env, Dictionary<string, BdnRecord> Records) LoadBdnResults(str
         using var doc = JsonDocument.Parse(stream);
         var root = doc.RootElement;
 
-        if (env is null && root.TryGetProperty("HostEnvironmentInfo", out var he))
+        if (root.TryGetProperty("HostEnvironmentInfo", out var he))
         {
-            env = new HostInfo(
+            var host = new HostInfo(
                 GetString(he, "ProcessorName") ?? "Unknown CPU",
                 GetString(he, "OsVersion") ?? "Unknown OS",
                 GetString(he, "Architecture") ?? "Unknown",
                 GetString(he, "RuntimeVersion") ?? ".NET");
+            string hostKey = $"{host.Processor}|{host.Os}|{host.Arch}|{host.Runtime}";
+            if (seenHosts.Add(hostKey))
+                hosts.Add(host);
         }
 
         if (!root.TryGetProperty("Benchmarks", out var benchmarks) || benchmarks.ValueKind != JsonValueKind.Array)
@@ -539,33 +625,37 @@ static (HostInfo? Env, Dictionary<string, BdnRecord> Records) LoadBdnResults(str
         }
     }
 
-    return (env, map);
+    return (hosts, map);
 }
 
-static Dictionary<string, CodeSizeRow> LoadCodeSizeReport(string artifactsDir)
+static Dictionary<string, CodeSizeRow> LoadCodeSizeReports(IEnumerable<string> artifactsDirs)
 {
     var result = new Dictionary<string, CodeSizeRow>(StringComparer.Ordinal);
-    string? path = Directory.EnumerateFiles(artifactsDir, "codesize.json", SearchOption.AllDirectories).FirstOrDefault();
-    if (path is null) return result;
+    var paths = artifactsDirs
+        .SelectMany(dir => Directory.EnumerateFiles(dir, "codesize.json", SearchOption.AllDirectories))
+        .OrderBy(f => f, StringComparer.Ordinal);
 
-    using var stream = File.OpenRead(path);
-    using var doc = JsonDocument.Parse(stream);
-    if (!doc.RootElement.TryGetProperty("Entries", out var entries) || entries.ValueKind != JsonValueKind.Array)
-        return result;
-
-    foreach (var e in entries.EnumerateArray())
+    foreach (string path in paths)
     {
-        string workload = GetString(e, "Workload") ?? "";
-        string level = GetString(e, "Level") ?? "";
-        var row = new CodeSizeRow(
-            workload,
-            level,
-            GetInt(e, "X64Bytes"),
-            GetInt(e, "Arm64Bytes"),
-            GetInt(e, "WasmBytes"),
-            GetInt(e, "NativeHostBytes"),
-            GetInt(e, "OptimizedIrInstructions"));
-        result[$"{workload}|{level}"] = row;
+        using var stream = File.OpenRead(path);
+        using var doc = JsonDocument.Parse(stream);
+        if (!doc.RootElement.TryGetProperty("Entries", out var entries) || entries.ValueKind != JsonValueKind.Array)
+            continue;
+
+        foreach (var e in entries.EnumerateArray())
+        {
+            string workload = GetString(e, "Workload") ?? "";
+            string level = GetString(e, "Level") ?? "";
+            var row = new CodeSizeRow(
+                workload,
+                level,
+                GetInt(e, "X64Bytes"),
+                GetInt(e, "Arm64Bytes"),
+                GetInt(e, "WasmBytes"),
+                GetInt(e, "NativeHostBytes"),
+                GetInt(e, "OptimizedIrInstructions"));
+            result[$"{workload}|{level}"] = row;
+        }
     }
 
     return result;
@@ -701,16 +791,45 @@ static string FormatBranchColumn(string? branchRef, string fallbackLabel)
     return $"`{clean}`";
 }
 
-static string FormatSuiteName(string suiteType) => suiteType switch
+static string FormatSuiteName(BdnRecord record)
 {
-    "CompileNativeBenchmarks" => "Native Compile",
-    "CompileWasmAndIrBenchmarks" => "Wasm & IR Compile",
-    "RuntimeScalarAndLoopBenchmarks" => "Runtime Scalar & Loop",
-    "RuntimeBufferAndSimdBenchmarks" => "Runtime Buffer & SIMD",
-    "InterpreterBenchmarks" => "Runtime Interpreter",
-    "TieringAndStartupBenchmarks" => "Startup & Tiering",
-    "DotNetInteropBenchmarks" => ".NET Interop",
-    _ => string.IsNullOrWhiteSpace(suiteType) ? "Other" : suiteType,
+    if (record.Suite == "DotNetInteropBenchmarks"
+        && record.DisplayName.StartsWith("Compile_", StringComparison.Ordinal))
+    {
+        return "Compile: Native End-to-End";
+    }
+
+    return record.Suite switch
+    {
+        "CodegenX64Benchmarks" => "Codegen: x64 (Pure)",
+        "CodegenArm64Benchmarks" => "Codegen: ARM64 (Pure)",
+        "CompileWasmAndIrBenchmarks" => "Codegen: Wasm (Pure)",
+        "CodegenIrBenchmarks" => "Codegen: IR Optimizer (Pure)",
+        "CodegenFrontendAndSizeBenchmarks" => "Codegen: Frontend, Interop & -Oz (Pure)",
+        "CompileNativeBenchmarks" => "Compile: Native End-to-End",
+        "TieringAndStartupBenchmarks" => "Compile: Startup & Tiering",
+        "RuntimeScalarAndLoopBenchmarks" => "Runtime: Scalar & Loop",
+        "RuntimeBufferAndSimdBenchmarks" => "Runtime: Buffer & SIMD",
+        "InterpreterBenchmarks" => "Runtime: Interpreter",
+        "DotNetInteropBenchmarks" => "Runtime: .NET Interop",
+        _ => string.IsNullOrWhiteSpace(record.Suite) ? "Other" : record.Suite,
+    };
+}
+
+static int GetSuiteOrder(string formattedSuite) => formattedSuite switch
+{
+    "Codegen: x64 (Pure)" => 0,
+    "Codegen: ARM64 (Pure)" => 1,
+    "Codegen: Wasm (Pure)" => 2,
+    "Codegen: IR Optimizer (Pure)" => 3,
+    "Codegen: Frontend, Interop & -Oz (Pure)" => 4,
+    "Compile: Native End-to-End" => 5,
+    "Compile: Startup & Tiering" => 6,
+    "Runtime: Scalar & Loop" => 7,
+    "Runtime: Buffer & SIMD" => 8,
+    "Runtime: Interpreter" => 9,
+    "Runtime: .NET Interop" => 10,
+    _ => 99,
 };
 
 static string FormatSignedPct(double pct)
@@ -739,7 +858,7 @@ enum Severity { Warning, Regression }
 sealed record HostInfo(string Processor, string Os, string Arch, string Runtime);
 sealed record BdnRecord(string Key, string Suite, string DisplayName, double MedianNs, double MeanNs, double StdDevNs, double Q1Ns, double Q3Ns, long? AllocatedBytes, double[] SamplesNs);
 sealed record CodeSizeRow(string Workload, string Level, int X64Bytes, int Arm64Bytes, int WasmBytes, int NativeHostBytes, int OptimizedIrInstructions);
-sealed record Finding(Severity Severity, string Category, string Name, string BaseVal, string HeadVal, string Delta, string Evidence);
+sealed record Finding(Severity Severity, string Category, string Name, string BaseVal, string HeadVal, string Delta, string Evidence, bool IsBlockingPrGate);
 sealed record Improvement(string Category, string Name, string BaseVal, string HeadVal, string Delta);
 sealed record ComparisonRow(string Name, BdnRecord? Base, BdnRecord Head, double? TimeDeltaPct, double? PValue, double? AllocDeltaPct, string Status);
 sealed record CodeSizeDiff(string Workload, string Level, CodeSizeRow? Base, CodeSizeRow Head);

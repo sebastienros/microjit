@@ -924,7 +924,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark(OperationsPerInvoke = SingleOps)]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public double SingleStruct_MicroJit_UsingStruct()
     {
         using var session = _singleStructCompiled.CreateSession();
@@ -937,7 +937,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark(OperationsPerInvoke = SingleOps)]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public double SingleStruct_MicroJit_DelegateCallback()
     {
         var fn = _singleClassCallbackCompiled.Delegate;
@@ -966,7 +966,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark(OperationsPerInvoke = SingleOps)]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public double SingleClass_MicroJit_ClassFields()
     {
         using var session = _singleClassDirectCompiled.CreateSession();
@@ -979,7 +979,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark(OperationsPerInvoke = SingleOps)]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public double SingleClass_MicroJit_ClassFields_Delegate()
     {
         var fn = _singleClassDirectCompiled.Delegate;
@@ -1014,7 +1014,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark(OperationsPerInvoke = SingleOps)]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public double IndexedStruct_MicroJit_UsingStructElement()
     {
         using var session = _indexedStructCompiled.CreateSession();
@@ -1049,12 +1049,12 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public double StructSpanScan_1024_MicroJit_ForEachStruct()
         => _spanScanHandle.InvokeF64WithReadOnlySpan<BenchOrderLine>(_lines, BitConverter.DoubleToInt64Bits(TaxRate));
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public double StructSpanScan_1024_MicroJit_DelegateCallbacks()
         => _spanCallbackCompiled.Delegate(_classLines, TaxRate);
 
@@ -1076,7 +1076,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public double ClassArrayScan_1024_MicroJit_ForEachArray()
         => _classArrayScanHandle.InvokeF64WithObject(_classLines, BitConverter.DoubleToInt64Bits(TaxRate));
 
@@ -1099,7 +1099,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public int StructSpanMutate_1024_MicroJit_ForEachStruct()
         => (int)_spanMutateHandle.InvokeWithSpan<BenchOrderLine>(_mutateWork);
 
@@ -1118,7 +1118,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public int ClassArrayMutate_1024_MicroJit_ForEachArray()
         => _classArrayMutateHandle.InvokeI32WithObject(_classMutateWork);
 
@@ -1149,7 +1149,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public int StructSpanTransform_1024_MicroJit_StoreStruct()
         => (int)_spanTransformHandle.InvokeWithReadAndWriteSpans<BenchOrderLine, BenchOrderSummary>(
             _lines, _transformOut, BitConverter.DoubleToInt64Bits(TaxRate));
@@ -1177,7 +1177,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public double NestedClassAndStringScan_1024_MicroJit_ObjPtr()
         => _nestedClassStringScanHandle.InvokeF64WithObject(_envelopes);
 
@@ -1204,7 +1204,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark(OperationsPerInvoke = SingleOps)]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public double PromotedVec2_MicroJit_StructVariable()
     {
         using var session = _promotedVec2Compiled.CreateSession();
@@ -1235,7 +1235,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public double PromotedVec2Batch_4096_MicroJit_InvokeBatch()
     {
         _promotedVec2Handle.InvokeBatch(_batchX, _batchY, _batchOut);
@@ -1262,7 +1262,7 @@ public class DotNetInteropBenchmarks
         => _polyDelegateCompiled.Delegate(_polyMonoLines, TaxRate);
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public double PolymorphicScan_1024_MicroJit_GdvMonoIc()
         => _polyMonoGdvHandle.InvokeF64WithObject(_polyMonoLines, BitConverter.DoubleToInt64Bits(TaxRate));
 
@@ -1277,7 +1277,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public double PolymorphicScan_1024_MicroJit_GdvBimorphicIc()
         => _polyBimorphicGdvHandle.InvokeF64WithObject(_polyBimorphicLines, BitConverter.DoubleToInt64Bits(TaxRate));
 
@@ -1292,7 +1292,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public double PolymorphicScan_1024_MicroJit_GdvPolyMix()
         => _polyMixGdvHandle.InvokeF64WithObject(_polyMixLines, BitConverter.DoubleToInt64Bits(TaxRate));
 
@@ -1301,7 +1301,7 @@ public class DotNetInteropBenchmarks
     // -------------------------------------------------------------------------
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-codegen", "compile", "codegen")]
     public int Compile_StructOrderScan_O2()
     {
         using var compiled = s_spanScanLambda.Compile(_o2CompileOptions);
@@ -1309,7 +1309,7 @@ public class DotNetInteropBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-codegen", "compile", "codegen")]
     public int Compile_PolymorphicOrderScan_O2()
     {
         using var compiled = s_polyScanLambda.Compile(_o2CompileOptions);

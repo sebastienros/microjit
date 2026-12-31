@@ -1,10 +1,12 @@
 name: Benchmarks
 
 # Authoritative BenchmarkDotNet regression suite for Pull Requests & manual runs.
-# Runs the base commit and PR head back-to-back on the SAME runner to eliminate
-# cross-VM hardware/CPU-SKU drift, compares timing (Mann-Whitney U), managed allocations
-# (deterministic), and x64/ARM64/Wasm code size (deterministic), publishes a report to
-# the Job Summary (and sticky PR comment on same-repo PRs), and fails on hard regressions.
+# Runs `codegen` and `runtime` slices in parallel; within each slice the base commit and
+# PR head execute back-to-back on the SAME runner to eliminate cross-VM CPU-SKU drift.
+# Compares timing (Mann-Whitney U), managed allocations (deterministic), and x64/ARM64/Wasm
+# code size (deterministic), publishes a single unified report to the Job Summary (and sticky
+# PR comment on same-repo PRs), and gates PRs on deterministic regressions (Alloc / Code Size)
+# plus severe syscall-free pure-codegen timing regressions.
 
 on:
   pull_request:
@@ -20,13 +22,21 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Benchmark mode (pr = ~2-3 min curated gate, full = all 6 presets, smoke = dry sanity check)'
+        description: 'Benchmark mode (pr = curated gate, full = all 6 presets, smoke = dry sanity check)'
         type: choice
         default: pr
         options:
           - pr
           - full
           - smoke
+      slice:
+        description: 'Suite slice to run (all = parallel codegen + runtime, codegen = compile/codegen only, runtime = execution only)'
+        type: choice
+        default: all
+        options:
+          - all
+          - codegen
+          - runtime
       filter:
         description: 'Optional BenchmarkDotNet --filter glob (e.g. *CountedLoop*)'
         type: string
@@ -43,6 +53,10 @@ on:
         description: 'Timing regression percentage threshold (default 15%)'
         type: string
         default: '15'
+      codegen_time_threshold:
+        description: 'Pure-codegen PR hard-gate timing regression threshold (default 35%)'
+        type: string
+        default: '35'
 
 permissions:
   contents: read
@@ -63,23 +77,59 @@ env:
 
 jobs:
   benchmark:
+    name: Benchmark (${{ matrix.slice }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    permissions:
-      contents: read
-      pull-requests: write
+    strategy:
+      fail-fast: false
+      matrix:
+        slice: [ codegen, runtime ]
 
     steps:
+    - name: Determine whether slice should run
+      id: plan
+      shell: bash
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        MATRIX_SLICE: ${{ matrix.slice }}
+        INPUT_SLICE: ${{ inputs.slice }}
+        INPUT_FILTER: ${{ inputs.filter }}
+      run: |
+        set -euo pipefail
+        SHOULD_RUN="true"
+        EFFECTIVE_SLICE="$MATRIX_SLICE"
+
+        if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+          if [[ -n "${INPUT_FILTER:-}" ]]; then
+            # Custom --filter runs once on the codegen leg without slice restriction
+            if [[ "$MATRIX_SLICE" == "codegen" ]]; then
+              EFFECTIVE_SLICE="all"
+            else
+              SHOULD_RUN="false"
+            fi
+          elif [[ "${INPUT_SLICE:-all}" != "all" && "${INPUT_SLICE:-all}" != "$MATRIX_SLICE" ]]; then
+            SHOULD_RUN="false"
+          fi
+        fi
+
+        {
+          echo "should_run=$SHOULD_RUN"
+          echo "effective_slice=$EFFECTIVE_SLICE"
+        } >> "$GITHUB_OUTPUT"
+
     - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      if: steps.plan.outputs.should_run == 'true'
       with:
         fetch-depth: 0
         persist-credentials: false
 
     - name: Prepare Linux NuGet package directory
+      if: steps.plan.outputs.should_run == 'true'
       shell: bash
       run: sudo install -d -o "$(id -u)" -g "$(id -g)" "$NUGET_PACKAGES"
 
     - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5.4.0
+      if: steps.plan.outputs.should_run == 'true'
       with:
         dotnet-version: |
           10.0.x
@@ -89,6 +139,7 @@ jobs:
 
     - name: Resolve base & head branches
       id: refs
+      if: steps.plan.outputs.should_run == 'true'
       shell: bash
       env:
         EVENT_NAME: ${{ github.event_name }}
@@ -101,6 +152,7 @@ jobs:
         INPUT_FILTER: ${{ inputs.filter }}
         INPUT_BASE_REF: ${{ inputs.base_ref }}
         INPUT_TIME_THRESHOLD: ${{ inputs.time_threshold }}
+        INPUT_CODEGEN_TIME_THRESHOLD: ${{ inputs.codegen_time_threshold }}
         INPUT_FAIL_ON_REG: ${{ inputs.fail_on_regression }}
       run: |
         set -euo pipefail
@@ -110,11 +162,13 @@ jobs:
           MODE="${INPUT_MODE:-pr}"
           FILTER="${INPUT_FILTER:-}"
           TIME_THRESHOLD="${INPUT_TIME_THRESHOLD:-15}"
+          CODEGEN_TIME_THRESHOLD="${INPUT_CODEGEN_TIME_THRESHOLD:-35}"
           FAIL_ON_REG="${INPUT_FAIL_ON_REG:-true}"
         else
           MODE="pr"
           FILTER=""
           TIME_THRESHOLD="15"
+          CODEGEN_TIME_THRESHOLD="35"
           FAIL_ON_REG="true"
         fi
 
@@ -156,10 +210,12 @@ jobs:
           echo "mode=$MODE"
           echo "filter=$FILTER"
           echo "time_threshold=$TIME_THRESHOLD"
+          echo "codegen_time_threshold=$CODEGEN_TIME_THRESHOLD"
           echo "fail_on_regression=$FAIL_ON_REG"
         } >> "$GITHUB_OUTPUT"
 
     - name: Build head benchmarks (${{ steps.refs.outputs.head_ref || 'head' }})
+      if: steps.plan.outputs.should_run == 'true'
       shell: bash
       run: |
         set -euo pipefail
@@ -167,7 +223,7 @@ jobs:
 
     - name: Prepare & build base worktree (${{ steps.refs.outputs.base_ref || 'base' }})
       id: base_prep
-      if: steps.refs.outputs.base_sha != ''
+      if: steps.plan.outputs.should_run == 'true' && steps.refs.outputs.base_sha != ''
       shell: bash
       env:
         BASE_REF: ${{ steps.refs.outputs.base_ref }}
@@ -232,37 +288,58 @@ jobs:
         echo "skip_reason=benchmark harness failed to compile against base branch API" >> "$GITHUB_OUTPUT"
 
     - name: Run benchmarks on base branch (${{ steps.refs.outputs.base_ref || 'base' }})
-      if: steps.base_prep.outputs.ready == 'true'
+      if: steps.plan.outputs.should_run == 'true' && steps.base_prep.outputs.ready == 'true'
       shell: bash
       env:
         BASE_DIR: ${{ steps.base_prep.outputs.dir }}
         BENCH_MODE: ${{ steps.refs.outputs.mode }}
+        BENCH_SLICE: ${{ steps.plan.outputs.effective_slice }}
         BENCH_FILTER: ${{ steps.refs.outputs.filter }}
       run: |
         set -euo pipefail
         ARGS=("--${BENCH_MODE}" "--artifacts" "$GITHUB_WORKSPACE/artifacts/bench-base")
         if [[ -n "$BENCH_FILTER" ]]; then
           ARGS+=("--filter" "$BENCH_FILTER")
+        elif [[ "$BENCH_SLICE" != "all" ]]; then
+          if grep -q '"--slice"' "$BASE_DIR/benchmarks/MicroJit.Benchmarks/Program.cs"; then
+            ARGS+=("--slice" "$BENCH_SLICE")
+          elif [[ "$BENCH_SLICE" == "codegen" ]]; then
+            ARGS+=("--anyCategories" "compile" "tiering")
+          else
+            ARGS+=("--anyCategories" "runtime" "interop")
+          fi
+        fi
+        if [[ "$BENCH_SLICE" == "runtime" ]] && grep -q '"--skip-codesize"' "$BASE_DIR/benchmarks/MicroJit.Benchmarks/Program.cs"; then
+          ARGS+=("--skip-codesize")
         fi
         dotnet run -c Release --no-build --project "$BASE_DIR/benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj" -- "${ARGS[@]}"
 
     - name: Run benchmarks on head branch (${{ steps.refs.outputs.head_ref || 'head' }})
+      if: steps.plan.outputs.should_run == 'true'
       shell: bash
       env:
         BENCH_MODE: ${{ steps.refs.outputs.mode }}
+        BENCH_SLICE: ${{ steps.plan.outputs.effective_slice }}
         BENCH_FILTER: ${{ steps.refs.outputs.filter }}
       run: |
         set -euo pipefail
         ARGS=("--${BENCH_MODE}" "--artifacts" "$GITHUB_WORKSPACE/artifacts/bench-head")
         if [[ -n "$BENCH_FILTER" ]]; then
           ARGS+=("--filter" "$BENCH_FILTER")
+        elif [[ "$BENCH_SLICE" != "all" ]]; then
+          ARGS+=("--slice" "$BENCH_SLICE")
+        fi
+        if [[ "$BENCH_SLICE" == "runtime" ]]; then
+          ARGS+=("--skip-codesize")
         fi
         dotnet run -c Release --no-build --project benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj -- "${ARGS[@]}"
 
-    - name: Compare ${{ steps.refs.outputs.base_ref || 'base' }} vs. ${{ steps.refs.outputs.head_ref || 'head' }}
-      id: compare
+    - name: Write slice metadata
+      if: always() && steps.plan.outputs.should_run == 'true'
       shell: bash
       env:
+        SLICE: ${{ matrix.slice }}
+        EFFECTIVE_SLICE: ${{ steps.plan.outputs.effective_slice }}
         HEAD_REF: ${{ steps.refs.outputs.head_ref }}
         HEAD_SHA: ${{ steps.refs.outputs.head_sha }}
         BASE_REF: ${{ steps.refs.outputs.base_ref }}
@@ -272,35 +349,165 @@ jobs:
         PREP_SKIP_REASON: ${{ steps.base_prep.outputs.skip_reason }}
         BENCH_MODE: ${{ steps.refs.outputs.mode }}
         TIME_THRESHOLD: ${{ steps.refs.outputs.time_threshold }}
+        CODEGEN_TIME_THRESHOLD: ${{ steps.refs.outputs.codegen_time_threshold }}
         FAIL_ON_REG: ${{ steps.refs.outputs.fail_on_regression }}
       run: |
         set -euo pipefail
+        mkdir -p "$GITHUB_WORKSPACE/artifacts"
+        jq -n \
+          --arg slice "$SLICE" \
+          --arg effective_slice "$EFFECTIVE_SLICE" \
+          --arg head_ref "$HEAD_REF" \
+          --arg head_sha "$HEAD_SHA" \
+          --arg base_ref "$BASE_REF" \
+          --arg base_sha "$BASE_SHA" \
+          --arg base_ready "$BASE_READY" \
+          --arg base_skip_reason "${PREP_SKIP_REASON:-${REF_SKIP_REASON:-}}" \
+          --arg mode "$BENCH_MODE" \
+          --arg time_threshold "$TIME_THRESHOLD" \
+          --arg codegen_time_threshold "$CODEGEN_TIME_THRESHOLD" \
+          --arg fail_on_regression "$FAIL_ON_REG" \
+          '{
+            slice: $slice,
+            effective_slice: $effective_slice,
+            head_ref: $head_ref,
+            head_sha: $head_sha,
+            base_ref: $base_ref,
+            base_sha: $base_sha,
+            base_ready: $base_ready,
+            base_skip_reason: $base_skip_reason,
+            mode: $mode,
+            time_threshold: $time_threshold,
+            codegen_time_threshold: $codegen_time_threshold,
+            fail_on_regression: $fail_on_regression
+          }' > "$GITHUB_WORKSPACE/artifacts/meta.json"
+
+    - name: Upload slice artifacts
+      if: always() && steps.plan.outputs.should_run == 'true'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: bench-slice-${{ matrix.slice }}
+        path: artifacts/
+        retention-days: 1
+
+    - name: Clean up base worktree
+      if: always() && steps.base_prep.outputs.dir != ''
+      shell: bash
+      env:
+        BASE_DIR: ${{ steps.base_prep.outputs.dir }}
+      run: git worktree remove --force "$BASE_DIR" || true
+
+  report:
+    name: Benchmark Report & Gate
+    needs: [ benchmark ]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+
+    steps:
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      with:
+        fetch-depth: 1
+        persist-credentials: false
+
+    - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5.4.0
+      with:
+        dotnet-version: |
+          10.0.x
+          11.0.x
+        global-json-file: global.json
+        check-latest: false
+
+    - name: Download slice artifacts
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        pattern: bench-slice-*
+        path: artifacts/slices
+        merge-multiple: false
+
+    - name: Merge & compare base vs. head slices
+      id: compare
+      shell: bash
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+      run: |
+        set -euo pipefail
+        shopt -s nullglob
+        SLICE_DIRS=(artifacts/slices/bench-slice-*)
+        if [[ ${#SLICE_DIRS[@]} -eq 0 ]]; then
+          echo "::error::No benchmark slice artifacts were downloaded."
+          exit 1
+        fi
+
+        META_FILE=""
+        for d in "${SLICE_DIRS[@]}"; do
+          if [[ -f "$d/meta.json" ]]; then
+            META_FILE="$d/meta.json"
+            break
+          fi
+        done
+
+        if [[ -z "$META_FILE" ]]; then
+          echo "::error::Slice metadata file (meta.json) was not found."
+          exit 1
+        fi
+
+        HEAD_REF="$(jq -r '.head_ref // ""' "$META_FILE")"
+        HEAD_SHA="$(jq -r '.head_sha // ""' "$META_FILE")"
+        BASE_REF="$(jq -r '.base_ref // ""' "$META_FILE")"
+        BASE_SHA="$(jq -r '.base_sha // ""' "$META_FILE")"
+        BASE_SKIP_REASON="$(jq -r '.base_skip_reason // ""' "$META_FILE")"
+        BENCH_MODE="$(jq -r '.mode // "pr"' "$META_FILE")"
+        TIME_THRESHOLD="$(jq -r '.time_threshold // "15"' "$META_FILE")"
+        CODEGEN_TIME_THRESHOLD="$(jq -r '.codegen_time_threshold // "35"' "$META_FILE")"
+        FAIL_ON_REG="$(jq -r '.fail_on_regression // "true"' "$META_FILE")"
+
         CMP_ARGS=(
-          "--head" "$GITHUB_WORKSPACE/artifacts/bench-head"
           "--head-ref" "$HEAD_REF"
           "--head-sha" "$HEAD_SHA"
           "--mode" "$BENCH_MODE"
           "--time-threshold" "$TIME_THRESHOLD"
+          "--codegen-time-threshold" "$CODEGEN_TIME_THRESHOLD"
           "--warn-threshold" "7"
           "--alloc-threshold" "5"
           "--size-threshold" "5"
           "--markdown-out" "$GITHUB_WORKSPACE/artifacts/benchmark-report.md"
         )
+
+        HAS_HEAD=false
+        HAS_BASE=false
+        for d in "${SLICE_DIRS[@]}"; do
+          if [[ -d "$d/bench-head" ]]; then
+            CMP_ARGS+=("--head" "$GITHUB_WORKSPACE/$d/bench-head")
+            HAS_HEAD=true
+          fi
+          if [[ -d "$d/bench-base" ]]; then
+            CMP_ARGS+=("--base" "$GITHUB_WORKSPACE/$d/bench-base")
+            HAS_BASE=true
+          fi
+        done
+
+        if [[ "$HAS_HEAD" != "true" ]]; then
+          echo "::error::No head benchmark results were produced."
+          exit 1
+        fi
+
         if [[ -n "$BASE_REF" ]]; then
           CMP_ARGS+=("--base-ref" "$BASE_REF")
         fi
         if [[ -n "$BASE_SHA" ]]; then
           CMP_ARGS+=("--base-sha" "$BASE_SHA")
         fi
-        if [[ "$BASE_READY" == "true" ]]; then
-          CMP_ARGS+=("--base" "$GITHUB_WORKSPACE/artifacts/bench-base")
-        else
-          SKIP_REASON="${PREP_SKIP_REASON:-${REF_SKIP_REASON:-baseline was not executed}}"
-          CMP_ARGS+=("--base-skip-reason" "$SKIP_REASON")
+        if [[ "$HAS_BASE" != "true" ]]; then
+          CMP_ARGS+=("--base-skip-reason" "${BASE_SKIP_REASON:-baseline was not executed}")
         fi
+
         if [[ "$FAIL_ON_REG" == "true" ]]; then
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            CMP_ARGS+=("--fail-on-deterministic-regression")
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            CMP_ARGS+=("--fail-on-pr-gate")
           else
             CMP_ARGS+=("--fail-on-regression")
           fi
@@ -315,7 +522,10 @@ jobs:
           cat "$GITHUB_WORKSPACE/artifacts/benchmark-report.md" >> "$GITHUB_STEP_SUMMARY"
         fi
 
-        echo "exit_code=$CMP_EXIT" >> "$GITHUB_OUTPUT"
+        {
+          echo "exit_code=$CMP_EXIT"
+          echo "mode=$BENCH_MODE"
+        } >> "$GITHUB_OUTPUT"
 
     - name: Post or update sticky PR benchmark comment
       if: >-
@@ -338,26 +548,24 @@ jobs:
           gh api --method POST "repos/${REPO}/issues/${PR_NUMBER}/comments" -F "body=@artifacts/benchmark-report.md" >/dev/null
         fi
 
-    - name: Upload benchmark artifacts
+    - name: Upload combined benchmark artifacts
       if: always()
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        name: benchmark-results-${{ steps.refs.outputs.mode }}
+        name: benchmark-results-${{ steps.compare.outputs.mode || 'pr' }}
         path: artifacts/
         retention-days: 30
 
-    - name: Clean up base worktree
-      if: always() && steps.base_prep.outputs.dir != ''
+    - name: Enforce benchmark & regression gates
+      if: needs.benchmark.result != 'success' || steps.compare.outputs.exit_code != '0'
       shell: bash
       env:
-        BASE_DIR: ${{ steps.base_prep.outputs.dir }}
-      run: git worktree remove --force "$BASE_DIR" || true
-
-    - name: Enforce regression gate
-      if: steps.compare.outputs.exit_code != '0'
-      shell: bash
-      env:
+        BENCH_RESULT: ${{ needs.benchmark.result }}
         CMP_EXIT: ${{ steps.compare.outputs.exit_code }}
       run: |
+        if [[ "$BENCH_RESULT" != "success" ]]; then
+          echo "::error::One or more benchmark slice jobs failed (result=$BENCH_RESULT)."
+          exit 1
+        fi
         echo "::error::Performance regression(s) detected. Inspect the Benchmarks Job Summary or uploaded artifact for full details."
-        exit "$CMP_EXIT"
+        exit "${CMP_EXIT:-1}"

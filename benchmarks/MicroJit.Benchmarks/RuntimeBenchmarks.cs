@@ -86,7 +86,7 @@ public class RuntimeScalarAndLoopBenchmarks
     }
 
     [Benchmark(OperationsPerInvoke = LeafBatchOps)]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public double Run_PricingExpr_DirectF64()
     {
         using var session = _pricingMod.CreateSession("price");
@@ -107,17 +107,17 @@ public class RuntimeScalarAndLoopBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public long Run_CountedLoop_N2000()
         => _loopHandle.InvokeI64(2000, 17, 29);
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public long Run_CallGraph_N1000()
         => _callGraphHandle.InvokeI64(1000, 13, 7);
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public int Run_Mandelbrot_Grid32()
         => _mandelbrotHandle.InvokeI32(32, 64);
 
@@ -231,12 +231,12 @@ public class RuntimeBufferAndSimdBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public long Run_BufferChecksum_4KB()
         => _checksumHandle.InvokeWithReadOnlyBytes(_checksumBuf, 1024);
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public long Run_RegexIsoDate_50KB()
         => _regexHandle.InvokeWithReadOnlyChars(_logCorpus);
 
@@ -249,7 +249,7 @@ public class RuntimeBufferAndSimdBenchmarks
         => _templateHandle.InvokeWithBytes(MemoryMarshal.AsBytes(_templateOutChars.AsSpan()), 50, 1000);
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public double Run_InvokeBatch_F64_4096()
     {
         _batchHandle.InvokeBatch(_batchX, _batchY, _batchZ, _batchOut);
@@ -302,7 +302,7 @@ public class InterpreterBenchmarks
     }
 
     [Benchmark]
-    [BenchmarkCategory("pr")]
+    [BenchmarkCategory("pr", "pr-runtime")]
     public long Run_Interpreter_CountedLoop_N2000()
         => _loopHandle.InvokeI64(2000, 17, 29);
 

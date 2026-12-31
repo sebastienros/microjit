@@ -68,30 +68,33 @@ Publishing `samples/MicroJit.NativeAotSmoke` with `dotnet publish -c Release -r 
 
 ## 6. Authoritative BenchmarkDotNet Suite & PR Regression Gate
 
-`benchmarks/MicroJit.Benchmarks` provides an authoritative **BenchmarkDotNet** suite covering compilation latency, managed allocations, emitted code size (x64, ARM64, WebAssembly 2.0), steady-state native execution, SIMD scanning/batching, IR interpreter optimization, and tiered compilation startup across all six optimization presets (`O0`–`Oz`). Every runtime benchmark verifies exact parity against unoptimized `IrInterpreter` during `[GlobalSetup]`.
+`benchmarks/MicroJit.Benchmarks` provides an authoritative **BenchmarkDotNet** suite covering pure syscall-free code generation (x64, ARM64, WebAssembly 2.0, IR optimization, and expression-tree lowering), end-to-end native compilation, managed allocations, emitted code size, steady-state native execution, SIMD scanning/batching, IR interpreter optimization, CLR interop, and tiered compilation startup across all six optimization presets (`O0`–`Oz`) — including an 845-op, ~46-block `LargeCfg` stress workload to catch superlinear compiler regressions. Every runtime benchmark verifies exact parity against unoptimized `IrInterpreter` during `[GlobalSetup]`.
 
 ```bash
-# Curated PR regression gate (~60-90s/commit + deterministic x64/ARM64/Wasm codesize.json)
+# Curated PR regression gate (all slices, or split by --slice codegen / --slice runtime)
 dotnet run -c Release --project benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj -- --pr
+dotnet run -c Release --project benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj -- --pr --slice codegen
+dotnet run -c Release --project benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj -- --pr --slice runtime
 
 # Full authoritative suite across all 6 presets (O0, O1, O2, O3, Os, Oz)
 dotnet run -c Release --project benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj -- --full
 
-# Filter to a specific workload or category (compile, runtime, simd, wasm, tiering, interpreter)
-dotnet run -c Release --project benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj -- --filter "*CountedLoop*"
-dotnet run -c Release --project benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj -- --anyCategories compile
+# Filter to a specific workload or category (codegen, pure-codegen, compile, x64, arm64, wasm, ir, runtime, simd, tiering, interpreter, interop)
+dotnet run -c Release --project benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj -- --filter "*LargeCfg*"
+dotnet run -c Release --project benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj -- --anyCategories pure-codegen
 
 # Fast Dry-job parity & smoke verification
 dotnet run -c Release --project benchmarks/MicroJit.Benchmarks/MicroJit.Benchmarks.csproj -- --smoke
 
 # Compare two BenchmarkDotNet artifact directories locally (base vs. head)
-dotnet run .github/scripts/compare-benchmarks.cs -- --base ./artifacts/base --head ./artifacts/head --markdown-out ./artifacts/report.md --fail-on-regression
+dotnet run .github/scripts/compare-benchmarks.cs -- --base ./artifacts/base --head ./artifacts/head --markdown-out ./artifacts/report.md --fail-on-pr-gate
 ```
 
-On pull requests touching `src/MicroJit/` or `benchmarks/`, `.github/workflows/benchmarks.yml` executes the **base** and **PR head** commits back-to-back on the same runner to eliminate cross-VM hardware drift, then gates on:
-- **Timing regressions**: Median slowdown ≥ 15% with two-sided Mann-Whitney U `p ≤ 0.01` and Δ ≥ 1.5 ns (with non-failing warnings for ≥ 7%, `p ≤ 0.05`).
-- **Managed allocation regressions** *(deterministic)*: Any `0 B → > 0 B` regression on zero-alloc hot paths, or ≥ +5% (and ≥ +32 B).
-- **Emitted code size regressions** *(deterministic)*: ≥ +5% (and ≥ +16 B) across x86-64, ARM64, or WebAssembly 2.0 in `codesize.json`.
+On pull requests touching `src/MicroJit/` or `benchmarks/`, `.github/workflows/benchmarks.yml` runs the `codegen` and `runtime` slices **in parallel** — within each slice, the **base** and **PR head** commits execute back-to-back on the same runner to eliminate cross-VM hardware drift — then merges both slices into a single sticky PR report and gates on:
+- **Managed allocation regressions** *(PR blocking, deterministic)*: Any `0 B → > 0 B` regression on zero-alloc hot paths, or ≥ +5% (and ≥ +32 B).
+- **Emitted code size regressions** *(PR blocking, deterministic)*: ≥ +5% (and ≥ +16 B) across x86-64, ARM64, or WebAssembly 2.0 in `codesize.json`.
+- **Pure-codegen timing regressions** *(PR blocking)*: Median slowdown ≥ +35% (`p ≤ 0.01`, Δ ≥ 500 ns) on syscall-free codegen suites (`EmitX64*`, `EmitArm64*`, `EmitWasm*`, `OptimizeIr*`, `LowerExpr*`), isolating algorithmic compiler regressions without `mmap`/`munmap` jitter.
+- **General timing regressions & warnings** *(advisory on PRs; blocking on manual `--fail-on-regression` runs)*: Median slowdown ≥ +15% with two-sided Mann-Whitney U `p ≤ 0.01` and Δ ≥ 1.5 ns (with warnings for ≥ +7%, `p ≤ 0.05`).
 
 ## Running the Ecosystem Sample Benchmarks
 
