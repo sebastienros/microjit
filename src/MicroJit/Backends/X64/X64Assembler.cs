@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 
 namespace MicroJit.Backends.X64;
@@ -66,7 +67,7 @@ internal enum X64Cond : byte
 /// Minimal, self-contained pure C# x86-64 machine-code assembler emitting into a managed byte buffer.
 /// Handles REX prefixes, SIB bytes for RSP/R12, disp8 for RBP/R13, and label relocations automatically.
 /// </summary>
-internal sealed class X64Assembler
+internal sealed class X64Assembler : IDisposable
 {
     private struct LabelEntry
     {
@@ -74,15 +75,49 @@ internal sealed class X64Assembler
         public bool Referenced;
     }
 
+    private readonly struct Rel32Fixup
+    {
+        public readonly int PatchOffset;
+        public readonly int LabelId;
+        public readonly int RelOriginOffset;
+
+        public Rel32Fixup(int patchOffset, int labelId, int relOriginOffset)
+        {
+            PatchOffset = patchOffset;
+            LabelId = labelId;
+            RelOriginOffset = relOriginOffset;
+        }
+    }
+
     private byte[] _buf;
     private int _pos;
 
-    private readonly List<LabelEntry> _labels = new();
-    private readonly List<(int PatchOffset, int LabelId, int RelOriginOffset)> _rel32Fixups = new();
+    private LabelEntry[] _labels;
+    private int _labelCount;
+    private Rel32Fixup[] _rel32Fixups;
+    private int _fixupCount;
 
     public X64Assembler(int initialCapacity = 1024)
     {
         _buf = new byte[Math.Max(64, initialCapacity)];
+        _labels = ArrayPool<LabelEntry>.Shared.Rent(32);
+        _rel32Fixups = ArrayPool<Rel32Fixup>.Shared.Rent(64);
+    }
+
+    public void Dispose()
+    {
+        if (_labels.Length > 0)
+        {
+            ArrayPool<LabelEntry>.Shared.Return(_labels, clearArray: false);
+            _labels = Array.Empty<LabelEntry>();
+            _labelCount = 0;
+        }
+        if (_rel32Fixups.Length > 0)
+        {
+            ArrayPool<Rel32Fixup>.Shared.Return(_rel32Fixups, clearArray: false);
+            _rel32Fixups = Array.Empty<Rel32Fixup>();
+            _fixupCount = 0;
+        }
     }
 
     public byte[] Buffer => _buf;
@@ -119,43 +154,51 @@ internal sealed class X64Assembler
 
     public int CreateLabel()
     {
-        int id = _labels.Count;
-        _labels.Add(new LabelEntry { Offset = -1, Referenced = false });
+        int id = _labelCount++;
+        if (id == _labels.Length)
+        {
+            var next = ArrayPool<LabelEntry>.Shared.Rent(_labels.Length * 2);
+            Array.Copy(_labels, next, id);
+            ArrayPool<LabelEntry>.Shared.Return(_labels, clearArray: false);
+            _labels = next;
+        }
+        _labels[id] = new LabelEntry { Offset = -1, Referenced = false };
         return id;
     }
 
     public void BindLabel(int labelId)
     {
-        var entry = _labels[labelId];
-        entry.Offset = _pos;
-        _labels[labelId] = entry;
+        _labels[labelId].Offset = _pos;
     }
 
     public bool IsLabelReferenced(int labelId) => _labels[labelId].Referenced;
 
     private void AddRel32Fixup(int patchOff, int labelId, int originOff)
     {
-        var entry = _labels[labelId];
-        if (!entry.Referenced)
+        _labels[labelId].Referenced = true;
+        int idx = _fixupCount++;
+        if (idx == _rel32Fixups.Length)
         {
-            entry.Referenced = true;
-            _labels[labelId] = entry;
+            var next = ArrayPool<Rel32Fixup>.Shared.Rent(_rel32Fixups.Length * 2);
+            Array.Copy(_rel32Fixups, next, idx);
+            ArrayPool<Rel32Fixup>.Shared.Return(_rel32Fixups, clearArray: false);
+            _rel32Fixups = next;
         }
-        _rel32Fixups.Add((patchOff, labelId, originOff));
+        _rel32Fixups[idx] = new Rel32Fixup(patchOff, labelId, originOff);
     }
 
     public void PatchAllLabels()
     {
-        for (int i = 0; i < _rel32Fixups.Count; i++)
+        for (int i = 0; i < _fixupCount; i++)
         {
-            var (patchOff, labelId, originOff) = _rel32Fixups[i];
-            int target = _labels[labelId].Offset;
+            ref readonly var fix = ref _rel32Fixups[i];
+            int target = _labels[fix.LabelId].Offset;
             if (target < 0)
-                throw new InvalidOperationException($"Unbound x64 label {labelId}.");
-            int rel = target - originOff;
-            BinaryPrimitives.WriteInt32LittleEndian(_buf.AsSpan(patchOff, 4), rel);
+                throw new InvalidOperationException($"Unbound x64 label {fix.LabelId}.");
+            int rel = target - fix.RelOriginOffset;
+            BinaryPrimitives.WriteInt32LittleEndian(_buf.AsSpan(fix.PatchOffset, 4), rel);
         }
-        _rel32Fixups.Clear();
+        _fixupCount = 0;
     }
 
     // --- REX & ModRM helpers ---

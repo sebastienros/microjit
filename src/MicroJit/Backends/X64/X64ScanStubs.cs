@@ -56,7 +56,7 @@ internal static class X64ScanStubs
     {
         bool isWindows = forceWindowsAbi ?? OperatingSystem.IsWindows();
         bool useAvx2 = forceAvx2 ?? X64CpuFeatures.HasAvx2;
-        var asm = new X64Assembler();
+        using var asm = new X64Assembler();
 
         // Embedded 64-byte PC-relative constant block for VEX-128 / AVX2-256 bitmap scan stubs:
         //   +0 : [1, 2, 4, 8, 16, 32, 64, 128, 0..0] (bitMaskLut)

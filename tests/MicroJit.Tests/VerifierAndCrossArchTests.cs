@@ -664,4 +664,114 @@ public sealed class VerifierAndCrossArchTests
         Assert.Equal("helper0", new HelperId(0).ToString());
         Assert.Equal("fn0", new FuncId(0).ToString());
     }
+
+    [Fact]
+    public void Verifier_LargeCfgDominance_AcceptsValidAndRejectsInvalidAcrossMoreThan64Blocks()
+    {
+        // Case 1: Valid >80-block CFG with branches, switch, loop, cross-block dominating SSA uses, and unreachable use
+        {
+            var mb = new IrModuleBuilder();
+            var fn = mb.DefineFunction("large_valid", IrType.I32, IrType.I32);
+            var locAcc = fn.DeclareLocalI32();
+            fn.StoreLocal(locAcc, fn.ArgI32(0));
+
+            var lblLoop = fn.DefineLabel();
+            var lblExit = fn.DefineLabel();
+            var lblDead = fn.DefineLabel();
+            fn.MarkLabel(lblLoop);
+
+            // Defined in loop header (dominates all blocks inside the loop)
+            var hdrVal = fn.Add(fn.LoadLocal(locAcc), fn.ConstI32(1));
+            for (int b = 0; b < 35; b++)
+            {
+                var cur = fn.LoadLocal(locAcc);
+                fn.If(fn.LtS(cur, fn.ConstI32(-10000 - b)), () =>
+                {
+                    fn.StoreLocal(locAcc, fn.Add(hdrVal, fn.ConstI32(b)));
+                    fn.Jump(lblExit);
+                });
+                fn.StoreLocal(locAcc, fn.Xor(fn.Add(cur, hdrVal), fn.ConstI32(b + 3)));
+            }
+
+            // Add a Switch block to exercise deduplicated switch edges in ComputeLargeDomTimestamps
+            var s0 = fn.DefineLabel();
+            var s1 = fn.DefineLabel();
+            var sEnd = fn.DefineLabel();
+            fn.Switch(fn.And(hdrVal, fn.ConstI32(3)), sEnd, s0, s0, s1);
+            fn.MarkLabel(s0);
+            fn.StoreLocal(locAcc, fn.Add(fn.LoadLocal(locAcc), hdrVal));
+            fn.Jump(sEnd);
+            fn.MarkLabel(s1);
+            fn.StoreLocal(locAcc, fn.Sub(fn.LoadLocal(locAcc), hdrVal));
+            fn.MarkLabel(sEnd);
+
+            fn.If(fn.LtS(fn.LoadLocal(locAcc), fn.ConstI32(0)), () => fn.Jump(lblLoop));
+            fn.Jump(lblExit);
+
+            // Unreachable block using hdrVal defined earlier (vacuously dominated)
+            fn.MarkLabel(lblDead);
+            fn.Return(fn.Add(hdrVal, fn.ConstI32(99)));
+
+            fn.MarkLabel(lblExit);
+            fn.Return(fn.LoadLocal(locAcc));
+
+            var mod = mb.Build(verify: true);
+            using var interp = JitCompiler.Compile(mod, new CompilationOptions { Backend = JitBackendKind.Interpreter, Optimization = OptimizationOptions.O0 });
+            using var o1 = JitCompiler.Compile(mod, new CompilationOptions { Backend = JitBackendKind.NativeJit, Optimization = OptimizationOptions.O1 });
+            using var o2 = JitCompiler.Compile(mod, new CompilationOptions { Backend = JitBackendKind.NativeJit, Optimization = OptimizationOptions.O2 });
+            var optMod = JitCompiler.OptimizeIr(mod, OptimizationOptions.O2);
+            IrVerifier.Verify(optMod);
+
+            using var hInterp = interp.CreateHandle("large_valid");
+            using var hO1 = o1.CreateHandle("large_valid");
+            using var hO2 = o2.CreateHandle("large_valid");
+
+            foreach (int input in new[] { 0, 1, 7, 42, -5 })
+            {
+                int expected = hInterp.InvokeI32(input);
+                Assert.Equal(expected, hO1.InvokeI32(input));
+                Assert.Equal(expected, hO2.InvokeI32(input));
+            }
+        }
+
+        // Case 2: Invalid >80-block CFG where a value defined inside a branch does NOT dominate a merge use
+        {
+            var mb = new IrModuleBuilder();
+            var fn = mb.DefineFunction("large_bad_merge", IrType.I32, IrType.I32);
+            var loc = fn.DeclareLocalI32();
+            fn.StoreLocal(loc, fn.ArgI32(0));
+            for (int b = 0; b < 35; b++)
+            {
+                fn.If(fn.Eq(fn.LoadLocal(loc), fn.ConstI32(b)), () =>
+                    fn.StoreLocal(loc, fn.Add(fn.LoadLocal(loc), fn.ConstI32(1))));
+            }
+            var lblSkip = fn.DefineLabel();
+            fn.BranchIfTrue(fn.ArgI32(0), lblSkip);
+            var branchDef = fn.Add(fn.LoadLocal(loc), fn.ConstI32(123));
+            fn.MarkLabel(lblSkip);
+            fn.Return(branchDef);
+
+            Assert.Throws<IrVerificationException>(() => mb.Build(verify: true));
+        }
+
+        // Case 3: Invalid >80-block CFG where a value defined in an unreachable block is used in a reachable block
+        {
+            var mb = new IrModuleBuilder();
+            var fn = mb.DefineFunction("large_bad_unreach_def", IrType.I32, IrType.I32);
+            var loc = fn.DeclareLocalI32();
+            fn.StoreLocal(loc, fn.ArgI32(0));
+            for (int b = 0; b < 35; b++)
+            {
+                fn.If(fn.Eq(fn.LoadLocal(loc), fn.ConstI32(b)), () =>
+                    fn.StoreLocal(loc, fn.Add(fn.LoadLocal(loc), fn.ConstI32(1))));
+            }
+            var lblAfterDead = fn.DefineLabel();
+            fn.Jump(lblAfterDead);
+            var deadDef = fn.Add(fn.ArgI32(0), fn.ConstI32(7));
+            fn.MarkLabel(lblAfterDead);
+            fn.Return(deadDef);
+
+            Assert.Throws<IrVerificationException>(() => mb.Build(verify: true));
+        }
+    }
 }

@@ -363,7 +363,7 @@ internal static class DirectF64AbiAnalyzer
 
     /// <summary>
     /// Fast single-pass check determining whether <paramref name="fn"/> contains at least one backward-edge loop
-    /// or self-tail-call loop (used by tiered compilation to select <see cref="TieringOptions.LoopInitialTier"/>).
+    /// or self-recursive call (used by tiered compilation to select <see cref="TieringOptions.LoopInitialTier"/>).
     /// </summary>
     public static bool HasBackwardLoopOrSelfTailCall(IrFunction fn)
     {
@@ -403,6 +403,7 @@ internal static class DirectF64AbiAnalyzer
                     }
                     break;
                 }
+                case IrOp.CallLocal:
                 case IrOp.TailCallLocal:
                     if (ins.Aux == fn.Id)
                         return true;
