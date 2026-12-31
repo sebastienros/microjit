@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Immutable;
 using System.Numerics;
@@ -19,6 +20,7 @@ namespace MicroJit.Ir;
 internal static class IrOptimizer
 {
     private const int MaxInlineExpansionSites = 64;
+    private static readonly IrInstruction NopInstr = new() { Op = IrOp.Nop, ResultType = IrType.Void, Dest = -1 };
 
     public static IrModule OptimizeModule(IrModule module, OptimizationOptions options)
     {
@@ -29,18 +31,10 @@ internal static class IrOptimizer
         bool allowInline = !options.StrictRecursionDepth && (options.MaxInlineInstructions > 0 || options.InlineSingleCaller);
         int[]? callCounts = null;
         bool[]? nonRecursive = null;
-        int[] order;
+        int[]? order = null;
 
         if (allowInline && fnCount > 1)
-        {
             AnalyzeCallGraph(module, out callCounts, out nonRecursive, out order);
-        }
-        else
-        {
-            order = new int[fnCount];
-            for (int i = 0; i < fnCount; i++)
-                order[i] = i;
-        }
 
         var working = new IrFunction[fnCount];
         for (int i = 0; i < fnCount; i++)
@@ -49,7 +43,7 @@ internal static class IrOptimizer
         bool anyChanged = false;
         for (int k = 0; k < fnCount; k++)
         {
-            int f = order[k];
+            int f = order is not null ? order[k] : k;
             var orig = working[f];
             var optFn = OptimizeFunctionCore(module, working, orig, options, callCounts, nonRecursive);
             if (!ReferenceEquals(optFn, orig))
@@ -63,7 +57,7 @@ internal static class IrOptimizer
             return module;
 
         return new IrModule(
-            ImmutableArray.Create(working),
+            System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(working),
             module.ConstData,
             module.ExpectedHelpers);
     }
@@ -88,105 +82,218 @@ internal static class IrOptimizer
         return OptimizeFunctionCore(module, funcs, orig, options, callCounts, nonRecursive);
     }
 
+    internal static IrModule OptimizeModuleWithoutRpo(IrModule module, OptimizationOptions options)
+    {
+        if (!options.HasAnyIrOptimizations || module.Functions.Length == 0)
+            return module;
+
+        int fnCount = module.Functions.Length;
+        var working = new IrFunction[fnCount];
+        for (int i = 0; i < fnCount; i++)
+            working[i] = module.Functions[i];
+
+        bool anyChanged = false;
+        for (int f = 0; f < fnCount; f++)
+        {
+            var orig = working[f];
+            var optFn = OptimizeFunctionCore(module, working, orig, options, callCounts: null, nonRecursive: null, allowRpoCanonicalization: false);
+            if (!ReferenceEquals(optFn, orig))
+            {
+                working[f] = optFn;
+                anyChanged = true;
+            }
+        }
+
+        return anyChanged
+            ? new IrModule(System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(working), module.ConstData, module.ExpectedHelpers)
+            : module;
+    }
+
     private static IrFunction OptimizeFunctionCore(
         IrModule module,
         IrFunction[] currentFuncs,
         IrFunction fn,
         OptimizationOptions opt,
         int[]? callCounts,
-        bool[]? nonRecursive)
+        bool[]? nonRecursive,
+        bool allowRpoCanonicalization = true)
     {
         int maxInsns = opt.MaxIrOptimizerInstructions;
         if (maxInsns > 0 && fn.Instructions.Length > maxInsns)
             return fn;
 
-        var state = new MutableFunction(fn);
-        bool changed = false;
+        using var state = new MutableFunction(fn);
+        CfgInfo cachedCfg = default;
+        bool hasCfg = false;
 
-        // 1. Non-recursive CallLocal inlining
-        if (!opt.StrictRecursionDepth
-            && currentFuncs.Length > 1
-            && (opt.MaxInlineInstructions > 0 || opt.InlineSingleCaller)
-            && nonRecursive is not null
-            && callCounts is not null)
+        try
         {
-            if (TryInlineCallLocals(state, currentFuncs, opt, callCounts, nonRecursive))
+            bool changed = false;
+
+            void EnsureCfg(bool needDominators)
+            {
+                if (!hasCfg || (needDominators && !cachedCfg.HasDominators))
+                {
+                    if (hasCfg) cachedCfg.Dispose();
+                    cachedCfg = BuildCfg(state, needDominators);
+                    hasCfg = true;
+                }
+            }
+
+            void InvalidateCfg()
+            {
+                if (hasCfg)
+                {
+                    cachedCfg.Dispose();
+                    hasCfg = false;
+                }
+            }
+
+            // 1. Non-recursive CallLocal inlining
+            if (!opt.StrictRecursionDepth
+                && currentFuncs.Length > 1
+                && (opt.MaxInlineInstructions > 0 || opt.InlineSingleCaller)
+                && nonRecursive is not null
+                && callCounts is not null)
+            {
+                if (TryInlineCallLocals(state, currentFuncs, opt, callCounts, nonRecursive))
+                    changed = true;
+            }
+
+            // Respect anti-DoS ceiling after inlining before heavy passes
+            int postInlineLimit = maxInsns > 0 ? Math.Max(maxInsns, 4096) : int.MaxValue;
+            if (state.InstrCount > postInlineLimit)
+                return changed ? Compact(state) : fn;
+
+            // 1b. Canonicalize out-of-order CFGs (where a dominating block appears linearly after a dominated block)
+            // into reverse post-order so dominance implies linear order and downstream passes optimize jump-to-bottom CFGs.
+            if (allowRpoCanonicalization
+                && state.LabelCount > 0
+                && (opt.EnableLocalForwarding || opt.EnableValueNumberingAndLoadCse || opt.EnableLoopInvariantCodeMotion || opt.MaxLoopUnrollFactor > 1)
+                && HasAnyBackwardEdge(state))
+            {
+                EnsureCfg(needDominators: true);
+                if (TryCanonicalizeOutOfOrderCfg(state, ref cachedCfg))
+                {
+                    changed = true;
+                    InvalidateCfg();
+                }
+            }
+
+            // 2. Round 1: Local forwarding -> ConstFold/Algebraic -> If-Conversion -> Local forwarding -> CFG/DCE
+            if (opt.EnableLocalForwarding && RunLocalForwarding(state, ref cachedCfg, ref hasCfg))
                 changed = true;
-        }
 
-        // Respect anti-DoS ceiling after inlining before heavy passes
-        int postInlineLimit = maxInsns > 0 ? Math.Max(maxInsns, 4096) : int.MaxValue;
-        if (state.Instrs.Count > postInlineLimit)
-            return changed ? Compact(state) : fn;
-
-        // 2. Round 1: Local forwarding -> ConstFold/Algebraic -> If-Conversion -> Local forwarding -> CFG/DCE
-        if (opt.EnableLocalForwarding && RunLocalForwarding(state))
-            changed = true;
-
-        if ((opt.EnableConstantFoldingAndAlgebraic || opt.AllowFpContraction)
-            && RunConstFoldAndAlgebraic(state, module, opt))
-            changed = true;
-
-        if (opt.EnableIfConversion && RunIfConversion(state))
-        {
-            changed = true;
-            if (opt.EnableLocalForwarding)
-                RunLocalForwarding(state);
-        }
-
-        if (opt.EnableDeadCodeAndCfgCleanup && RunDceAndCfgCleanup(state))
-            changed = true;
-
-        // 3. Global Dominator GVN + Safe Load CSE
-        if (opt.EnableValueNumberingAndLoadCse && RunGvnAndLoadCse(state))
-        {
-            changed = true;
             if (opt.EnableConstantFoldingAndAlgebraic || opt.AllowFpContraction)
-                RunConstFoldAndAlgebraic(state, module, opt);
-        }
+            {
+                if (RunConstFoldAndAlgebraic(state, module, opt, out bool cfCfgChanged))
+                {
+                    changed = true;
+                    if (cfCfgChanged) InvalidateCfg();
+                }
+            }
 
-        // 4. Loop-Invariant Code Motion (LICM)
-        if (opt.EnableLoopInvariantCodeMotion && RunLicm(state))
-            changed = true;
-
-        // 5. Counted Loop Unrolling (+ sound CheckFuel coalescing at O3)
-        if (opt.MaxLoopUnrollFactor > 1 && state.Instrs.Count <= postInlineLimit)
-        {
-            if (RunLoopUnrolling(state, opt))
+            if (opt.EnableIfConversion && RunIfConversion(state))
             {
                 changed = true;
+                InvalidateCfg();
                 if (opt.EnableLocalForwarding)
-                    RunLocalForwarding(state);
-                if (opt.EnableConstantFoldingAndAlgebraic || opt.AllowFpContraction)
-                    RunConstFoldAndAlgebraic(state, module, opt);
-                if (opt.EnableValueNumberingAndLoadCse)
-                    RunGvnAndLoadCse(state);
+                    RunLocalForwarding(state, ref cachedCfg, ref hasCfg);
             }
+
+            bool dirtySinceDce = true;
+            if (opt.EnableDeadCodeAndCfgCleanup)
+            {
+                if (RunDceAndCfgCleanup(state, ref cachedCfg, ref hasCfg))
+                    changed = true;
+                dirtySinceDce = false;
+            }
+
+            // 3. Global Dominator GVN + Safe Load CSE
+            if (opt.EnableValueNumberingAndLoadCse && state.InstrCount >= 2)
+            {
+                EnsureCfg(needDominators: true);
+                if (RunGvnAndLoadCse(state, ref cachedCfg))
+                {
+                    changed = true;
+                    dirtySinceDce = true;
+                    if (opt.EnableConstantFoldingAndAlgebraic || opt.AllowFpContraction)
+                    {
+                        if (RunConstFoldAndAlgebraic(state, module, opt, out bool postGvnCfgChanged) && postGvnCfgChanged)
+                            InvalidateCfg();
+                    }
+                }
+            }
+
+            // 4. Loop-Invariant Code Motion (LICM)
+            if (opt.EnableLoopInvariantCodeMotion && state.LabelCount > 0 && state.InstrCount >= 4 && HasAnyBackwardEdge(state))
+            {
+                EnsureCfg(needDominators: true);
+                if (RunLicm(state, ref cachedCfg))
+                {
+                    changed = true;
+                    dirtySinceDce = true;
+                    InvalidateCfg();
+                }
+            }
+
+            // 5. Counted Loop Unrolling (+ sound CheckFuel coalescing at O3)
+            if (opt.MaxLoopUnrollFactor > 1 && state.InstrCount <= postInlineLimit && state.LabelCount > 0 && state.LocalCount > 0 && HasAnyBackwardEdge(state))
+            {
+                EnsureCfg(needDominators: true);
+                if (RunLoopUnrolling(state, opt, ref cachedCfg))
+                {
+                    changed = true;
+                    dirtySinceDce = true;
+                    InvalidateCfg();
+                    if (opt.EnableLocalForwarding)
+                        RunLocalForwarding(state, ref cachedCfg, ref hasCfg);
+                    if (opt.EnableConstantFoldingAndAlgebraic || opt.AllowFpContraction)
+                    {
+                        if (RunConstFoldAndAlgebraic(state, module, opt, out bool postUnrollCfgChanged) && postUnrollCfgChanged)
+                            InvalidateCfg();
+                    }
+                    if (opt.EnableValueNumberingAndLoadCse && state.InstrCount >= 2)
+                    {
+                        EnsureCfg(needDominators: true);
+                        RunGvnAndLoadCse(state, ref cachedCfg);
+                    }
+                }
+            }
+
+            // 6. Final cleanup & dense compaction (skip redundant cleanup pass if nothing changed since Round 1 DCE)
+            if (opt.EnableDeadCodeAndCfgCleanup && dirtySinceDce && RunDceAndCfgCleanup(state, ref cachedCfg, ref hasCfg))
+                changed = true;
+
+            return changed ? Compact(state) : fn;
         }
-
-        // 6. Final cleanup & dense compaction
-        if (opt.EnableDeadCodeAndCfgCleanup && RunDceAndCfgCleanup(state))
-            changed = true;
-
-        return changed ? Compact(state) : fn;
+        finally
+        {
+            if (hasCfg)
+                cachedCfg.Dispose();
+        }
     }
 
     // =========================================================================
-    // Mutable Working Representation
+    // Mutable Working Representation (ArrayPool-backed)
     // =========================================================================
 
-    private sealed class MutableFunction
+    private sealed class MutableFunction : IDisposable
     {
         public readonly int Id;
         public readonly string Name;
         public readonly IrFunctionSignature Signature;
         public readonly bool IsVoidReturn;
-        public List<IrType> Locals;
-        public List<IrInstruction> Instrs;
-        public List<IrType> ValueTypes;
+        public IrType[] Locals;
+        public int LocalCount;
+        public IrInstruction[] Instrs;
+        public int InstrCount;
+        public IrType[] ValueTypes;
+        public int ValueCount;
         public int LabelCount;
-        public List<IrSwitchTable> SwitchTables;
-        public List<IrCallArgs> CallArgs;
+        public List<IrSwitchTable>? SwitchTables;
+        public List<IrCallArgs>? CallArgs;
+        private bool _disposed;
 
         public MutableFunction(IrFunction fn)
         {
@@ -194,43 +301,146 @@ internal static class IrOptimizer
             Name = fn.Name;
             Signature = fn.Signature;
             IsVoidReturn = fn.Signature.ReturnType == IrType.Void;
-            Locals = new List<IrType>(fn.Locals);
-            Instrs = new List<IrInstruction>(fn.Instructions);
-            ValueTypes = new List<IrType>(fn.ValueTypes);
-            LabelCount = fn.LabelCount;
-            SwitchTables = new List<IrSwitchTable>(fn.SwitchTables.Length);
-            for (int i = 0; i < fn.SwitchTables.Length; i++)
+
+            LocalCount = fn.Locals.Length;
+            if (LocalCount > 0)
             {
-                var st = fn.SwitchTables[i];
-                var targetsCopy = new int[st.TargetLabels.Length];
-                Array.Copy(st.TargetLabels, targetsCopy, targetsCopy.Length);
-                SwitchTables.Add(new IrSwitchTable(st.DefaultLabel, targetsCopy));
+                Locals = ArrayPool<IrType>.Shared.Rent(LocalCount);
+                Array.Copy(fn.Locals, Locals, LocalCount);
             }
-            CallArgs = new List<IrCallArgs>(fn.CallArgs.Length);
-            for (int i = 0; i < fn.CallArgs.Length; i++)
+            else
             {
-                var ca = fn.CallArgs[i];
-                var argsCopy = new int[ca.ArgValueIds.Length];
-                Array.Copy(ca.ArgValueIds, argsCopy, argsCopy.Length);
-                CallArgs.Add(new IrCallArgs(argsCopy));
+                Locals = Array.Empty<IrType>();
+            }
+
+            InstrCount = fn.Instructions.Length;
+            if (InstrCount > 0)
+            {
+                Instrs = ArrayPool<IrInstruction>.Shared.Rent(InstrCount);
+                Array.Copy(fn.Instructions, Instrs, InstrCount);
+            }
+            else
+            {
+                Instrs = Array.Empty<IrInstruction>();
+            }
+
+            ValueCount = fn.ValueTypes.Length;
+            if (ValueCount > 0)
+            {
+                ValueTypes = ArrayPool<IrType>.Shared.Rent(ValueCount);
+                Array.Copy(fn.ValueTypes, ValueTypes, ValueCount);
+            }
+            else
+            {
+                ValueTypes = Array.Empty<IrType>();
+            }
+
+            LabelCount = fn.LabelCount;
+
+            if (fn.SwitchTables.Length > 0)
+            {
+                SwitchTables = new List<IrSwitchTable>(fn.SwitchTables.Length);
+                for (int i = 0; i < fn.SwitchTables.Length; i++)
+                {
+                    var st = fn.SwitchTables[i];
+                    var targetsCopy = new int[st.TargetLabels.Length];
+                    Array.Copy(st.TargetLabels, targetsCopy, targetsCopy.Length);
+                    SwitchTables.Add(new IrSwitchTable(st.DefaultLabel, targetsCopy));
+                }
+            }
+
+            if (fn.CallArgs.Length > 0)
+            {
+                CallArgs = new List<IrCallArgs>(fn.CallArgs.Length);
+                for (int i = 0; i < fn.CallArgs.Length; i++)
+                {
+                    var ca = fn.CallArgs[i];
+                    var argsCopy = new int[ca.ArgValueIds.Length];
+                    Array.Copy(ca.ArgValueIds, argsCopy, argsCopy.Length);
+                    CallArgs.Add(new IrCallArgs(argsCopy));
+                }
             }
         }
 
+        public List<IrSwitchTable> EnsureSwitchTables() => SwitchTables ??= new List<IrSwitchTable>(4);
+        public List<IrCallArgs> EnsureCallArgs() => CallArgs ??= new List<IrCallArgs>(4);
+
         public int AllocValue(IrType type)
         {
-            int id = ValueTypes.Count;
-            ValueTypes.Add(type);
+            if (ValueCount == ValueTypes.Length)
+            {
+                var next = ArrayPool<IrType>.Shared.Rent(Math.Max(ValueTypes.Length * 2, 32));
+                if (ValueCount > 0) Array.Copy(ValueTypes, next, ValueCount);
+                if (ValueTypes.Length > 0) ArrayPool<IrType>.Shared.Return(ValueTypes, clearArray: false);
+                ValueTypes = next;
+            }
+            int id = ValueCount++;
+            ValueTypes[id] = type;
             return id;
         }
 
         public int AllocLocal(IrType type)
         {
-            int id = Locals.Count;
-            Locals.Add(type);
+            if (LocalCount == Locals.Length)
+            {
+                var next = ArrayPool<IrType>.Shared.Rent(Math.Max(Locals.Length * 2, 16));
+                if (LocalCount > 0) Array.Copy(Locals, next, LocalCount);
+                if (Locals.Length > 0) ArrayPool<IrType>.Shared.Return(Locals, clearArray: false);
+                Locals = next;
+            }
+            int id = LocalCount++;
+            Locals[id] = type;
             return id;
         }
 
         public int AllocLabel() => LabelCount++;
+
+        public void ReplaceInstrs(IrInstruction[] newBuf, int newCount)
+        {
+            if (Instrs.Length > 0 && !ReferenceEquals(Instrs, newBuf))
+                ArrayPool<IrInstruction>.Shared.Return(Instrs, clearArray: false);
+            Instrs = newBuf;
+            InstrCount = newCount;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            if (Instrs.Length > 0) { ArrayPool<IrInstruction>.Shared.Return(Instrs, clearArray: false); Instrs = Array.Empty<IrInstruction>(); }
+            if (ValueTypes.Length > 0) { ArrayPool<IrType>.Shared.Return(ValueTypes, clearArray: false); ValueTypes = Array.Empty<IrType>(); }
+            if (Locals.Length > 0) { ArrayPool<IrType>.Shared.Return(Locals, clearArray: false); Locals = Array.Empty<IrType>(); }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void AppendInstr(ref IrInstruction[] buf, ref int count, in IrInstruction ins)
+    {
+        if (count == buf.Length)
+            GrowInstrBuf(ref buf, count);
+        buf[count++] = ins;
+    }
+
+    private static void GrowInstrBuf(ref IrInstruction[] buf, int count)
+    {
+        var next = ArrayPool<IrInstruction>.Shared.Rent(Math.Max(buf.Length * 2, 32));
+        if (count > 0)
+            Array.Copy(buf, next, count);
+        if (buf.Length > 0)
+            ArrayPool<IrInstruction>.Shared.Return(buf, clearArray: false);
+        buf = next;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int NextPowerOfTwo(int v)
+    {
+        uint u = (uint)(v - 1);
+        u |= u >> 1;
+        u |= u >> 2;
+        u |= u >> 4;
+        u |= u >> 8;
+        u |= u >> 16;
+        return (int)(u + 1);
     }
 
     // =========================================================================
@@ -377,7 +587,7 @@ internal static class IrOptimizer
     private static bool CanTrapOrHaveSideEffect(IrOp op)
         => !CanDeleteIfUnused(op) && op != IrOp.Nop && op != IrOp.Label;
 
-    private static IrInstruction RewriteOperands(in IrInstruction ins, int[] alias, bool isVoidReturn, List<IrCallArgs> callArgs)
+    private static IrInstruction RewriteOperands(in IrInstruction ins, int[] alias, int aliasLen, bool isVoidReturn, List<IrCallArgs>? callArgs)
     {
         int mask = GetSsaOperandMask(ins.Op, isVoidReturn);
         int s0 = ins.Src0;
@@ -385,31 +595,31 @@ internal static class IrOptimizer
         int s2 = ins.Src2;
         bool changed = false;
 
-        if ((mask & 1) != 0 && (uint)s0 < (uint)alias.Length)
+        if ((mask & 1) != 0 && (uint)s0 < (uint)aliasLen)
         {
-            int r = ResolveAlias(alias, s0);
+            int r = ResolveAlias(alias, aliasLen, s0);
             if (r != s0) { s0 = r; changed = true; }
         }
-        if ((mask & 2) != 0 && (uint)s1 < (uint)alias.Length)
+        if ((mask & 2) != 0 && (uint)s1 < (uint)aliasLen)
         {
-            int r = ResolveAlias(alias, s1);
+            int r = ResolveAlias(alias, aliasLen, s1);
             if (r != s1) { s1 = r; changed = true; }
         }
-        if ((mask & 4) != 0 && (uint)s2 < (uint)alias.Length)
+        if ((mask & 4) != 0 && (uint)s2 < (uint)aliasLen)
         {
-            int r = ResolveAlias(alias, s2);
+            int r = ResolveAlias(alias, aliasLen, s2);
             if (r != s2) { s2 = r; changed = true; }
         }
 
-        if (ins.Op is IrOp.CallLocal or IrOp.TailCallLocal or IrOp.CallHelper)
+        if (callArgs is not null && ins.Op is IrOp.CallLocal or IrOp.TailCallLocal or IrOp.CallHelper)
         {
             var args = callArgs[ins.Src0].ArgValueIds;
             for (int a = 0; a < args.Length; a++)
             {
                 int orig = args[a];
-                if ((uint)orig < (uint)alias.Length)
+                if ((uint)orig < (uint)aliasLen)
                 {
-                    int r = ResolveAlias(alias, orig);
+                    int r = ResolveAlias(alias, aliasLen, orig);
                     if (r != orig) args[a] = r;
                 }
             }
@@ -432,14 +642,14 @@ internal static class IrOptimizer
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int ResolveAlias(int[] alias, int v)
+    private static int ResolveAlias(int[] alias, int aliasLen, int v)
     {
         int cur = v;
-        while ((uint)cur < (uint)alias.Length && alias[cur] != cur)
+        while ((uint)cur < (uint)aliasLen && alias[cur] != cur)
             cur = alias[cur];
         // Path compression
         int p = v;
-        while ((uint)p < (uint)alias.Length && alias[p] != cur)
+        while ((uint)p < (uint)aliasLen && alias[p] != cur)
         {
             int next = alias[p];
             alias[p] = cur;
@@ -448,23 +658,25 @@ internal static class IrOptimizer
         return cur;
     }
 
-    private static void ApplyAliases(MutableFunction fn, int[] alias)
+    private static void ApplyAliases(MutableFunction fn, int[] alias, int aliasLen)
     {
         var instrs = fn.Instrs;
-        for (int i = 0; i < instrs.Count; i++)
+        int n = fn.InstrCount;
+        var callArgs = fn.CallArgs;
+        bool isVoid = fn.IsVoidReturn;
+        for (int i = 0; i < n; i++)
         {
-            var ins = instrs[i];
+            ref var ins = ref instrs[i];
             if (ins.Op == IrOp.Nop) continue;
-            instrs[i] = RewriteOperands(in ins, alias, fn.IsVoidReturn, fn.CallArgs);
+            ins = RewriteOperands(in ins, alias, aliasLen, isVoid, callArgs);
         }
     }
 
-    private static int[] CreateIdentityAlias(int count)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void FillIdentityAlias(int[] arr, int count)
     {
-        var arr = new int[count];
         for (int i = 0; i < count; i++)
             arr[i] = i;
-        return arr;
     }
 
     // =========================================================================
@@ -581,9 +793,11 @@ internal static class IrOptimizer
 
         // Quick scan to see if any eligible CallLocal exists
         bool anyCandidate = false;
-        for (int i = 0; i < caller.Instrs.Count; i++)
+        int origCount = caller.InstrCount;
+        var origInstrs = caller.Instrs;
+        for (int i = 0; i < origCount; i++)
         {
-            var ins = caller.Instrs[i];
+            ref readonly var ins = ref origInstrs[i];
             if (ins.Op == IrOp.CallLocal && IsCalleeInlineable(caller.Id, funcs[ins.Aux], maxInline, opt.InlineSingleCaller, singleCallerCap, callCounts, nonRecursive))
             {
                 anyCandidate = true;
@@ -594,36 +808,48 @@ internal static class IrOptimizer
         if (!anyCandidate)
             return false;
 
-        var newInstrs = new List<IrInstruction>(caller.Instrs.Count + 64);
+        var newInstrs = ArrayPool<IrInstruction>.Shared.Rent(origCount + 64);
+        int newCount = 0;
         var alias = new Dictionary<int, int>();
         int inlinedCount = 0;
 
-        for (int i = 0; i < caller.Instrs.Count; i++)
+        try
         {
-            var ins = caller.Instrs[i];
-            if (alias.Count > 0)
-                ins = RewriteWithMap(in ins, alias, caller.IsVoidReturn, caller.CallArgs);
-
-            if (ins.Op == IrOp.CallLocal
-                && inlinedCount < MaxInlineExpansionSites
-                && newInstrs.Count + funcs[ins.Aux].Instructions.Length <= callerBudget
-                && IsCalleeInlineable(caller.Id, funcs[ins.Aux], maxInline, opt.InlineSingleCaller, singleCallerCap, callCounts, nonRecursive))
+            for (int i = 0; i < origCount; i++)
             {
-                var callee = funcs[ins.Aux];
-                var argIds = caller.CallArgs[ins.Src0].ArgValueIds;
-                InlineCallee(caller, callee, argIds, ins.Dest, newInstrs, alias);
-                inlinedCount++;
-                continue;
+                var ins = origInstrs[i];
+                if (alias.Count > 0)
+                    ins = RewriteWithMap(in ins, alias, caller.IsVoidReturn, caller.CallArgs);
+
+                if (ins.Op == IrOp.CallLocal
+                    && inlinedCount < MaxInlineExpansionSites
+                    && newCount + funcs[ins.Aux].Instructions.Length <= callerBudget
+                    && IsCalleeInlineable(caller.Id, funcs[ins.Aux], maxInline, opt.InlineSingleCaller, singleCallerCap, callCounts, nonRecursive))
+                {
+                    var callee = funcs[ins.Aux];
+                    var argIds = caller.CallArgs![ins.Src0].ArgValueIds;
+                    InlineCallee(caller, callee, argIds, ins.Dest, ref newInstrs, ref newCount, alias);
+                    inlinedCount++;
+                    continue;
+                }
+
+                AppendInstr(ref newInstrs, ref newCount, in ins);
             }
 
-            newInstrs.Add(ins);
+            if (inlinedCount == 0)
+            {
+                ArrayPool<IrInstruction>.Shared.Return(newInstrs, clearArray: false);
+                return false;
+            }
+
+            caller.ReplaceInstrs(newInstrs, newCount);
+            return true;
         }
-
-        if (inlinedCount == 0)
-            return false;
-
-        caller.Instrs = newInstrs;
-        return true;
+        catch
+        {
+            ArrayPool<IrInstruction>.Shared.Return(newInstrs, clearArray: false);
+            throw;
+        }
     }
 
     private static bool IsCalleeInlineable(
@@ -658,7 +884,8 @@ internal static class IrOptimizer
         IrFunction callee,
         int[] callerArgIds,
         int callDestValId,
-        List<IrInstruction> output,
+        ref IrInstruction[] output,
+        ref int outCount,
         Dictionary<int, int> callerAlias)
     {
         var cInstrs = callee.Instructions;
@@ -672,20 +899,20 @@ internal static class IrOptimizer
         bool singleEndReturn = returnCount == 1 && cInstrs[cInstrs.Length - 1].Op == IrOp.Return;
 
         // Allocate remapped locals & zero-initialize them so loop-inlined callees always see fresh 0-initialized locals!
-        int localBase = caller.Locals.Count;
+        int localBase = caller.LocalCount;
         for (int l = 0; l < callee.Locals.Length; l++)
         {
             var lt = callee.Locals[l];
             int mappedLoc = caller.AllocLocal(lt);
             int zeroVal = caller.AllocValue(lt);
-            output.Add(new IrInstruction
+            AppendInstr(ref output, ref outCount, new IrInstruction
             {
                 Op = ZeroConstOpFor(lt),
                 ResultType = lt,
                 Dest = zeroVal,
                 Imm = 0,
             });
-            output.Add(new IrInstruction
+            AppendInstr(ref output, ref outCount, new IrInstruction
             {
                 Op = IrOp.StoreLocal,
                 ResultType = IrType.Void,
@@ -710,145 +937,159 @@ internal static class IrOptimizer
         }
 
         // Remap callee SwitchTables
-        int switchBase = caller.SwitchTables.Count;
-        for (int s = 0; s < callee.SwitchTables.Length; s++)
+        int switchBase = caller.SwitchTables?.Count ?? 0;
+        if (callee.SwitchTables.Length > 0)
         {
-            var st = callee.SwitchTables[s];
-            var remappedTargets = new int[st.TargetLabels.Length];
-            for (int t = 0; t < remappedTargets.Length; t++)
-                remappedTargets[t] = st.TargetLabels[t] + labelBase;
-            caller.SwitchTables.Add(new IrSwitchTable(st.DefaultLabel + labelBase, remappedTargets));
+            var callerSwitches = caller.EnsureSwitchTables();
+            for (int s = 0; s < callee.SwitchTables.Length; s++)
+            {
+                var st = callee.SwitchTables[s];
+                var remappedTargets = new int[st.TargetLabels.Length];
+                for (int t = 0; t < remappedTargets.Length; t++)
+                    remappedTargets[t] = st.TargetLabels[t] + labelBase;
+                callerSwitches.Add(new IrSwitchTable(st.DefaultLabel + labelBase, remappedTargets));
+            }
         }
 
         // Map callee SSA value IDs -> caller SSA value IDs
-        var valMap = new int[callee.ValueTypes.Length];
-        Array.Fill(valMap, -1);
+        int calleeValCount = callee.ValueTypes.Length;
+        var valMap = calleeValCount > 0 ? ArrayPool<int>.Shared.Rent(calleeValCount) : Array.Empty<int>();
+        if (calleeValCount > 0) valMap.AsSpan(0, calleeValCount).Fill(-1);
 
-        bool calleeIsVoid = !calleeHasReturnVal;
-
-        for (int i = 0; i < cInstrs.Length; i++)
+        try
         {
-            ref readonly var ci = ref cInstrs[i];
+            bool calleeIsVoid = !calleeHasReturnVal;
 
-            if (ci.Op == IrOp.Arg)
+            for (int i = 0; i < cInstrs.Length; i++)
             {
-                // Bind callee Arg directly to the caller's argument SSA value!
-                valMap[ci.Dest] = callerArgIds[ci.Src0];
-                continue;
-            }
+                ref readonly var ci = ref cInstrs[i];
 
-            if (ci.Op == IrOp.Return)
-            {
-                int mappedRetVal = calleeHasReturnVal ? valMap[ci.Src0] : -1;
-                if (singleEndReturn)
+                if (ci.Op == IrOp.Arg)
                 {
-                    if (calleeHasReturnVal && callDestValId >= 0)
-                        callerAlias[callDestValId] = mappedRetVal;
+                    // Bind callee Arg directly to the caller's argument SSA value!
+                    valMap[ci.Dest] = callerArgIds[ci.Src0];
+                    continue;
                 }
-                else
+
+                if (ci.Op == IrOp.Return)
                 {
-                    if (retLocal >= 0)
+                    int mappedRetVal = calleeHasReturnVal ? valMap[ci.Src0] : -1;
+                    if (singleEndReturn)
                     {
-                        output.Add(new IrInstruction
+                        if (calleeHasReturnVal && callDestValId >= 0)
+                            callerAlias[callDestValId] = mappedRetVal;
+                    }
+                    else
+                    {
+                        if (retLocal >= 0)
                         {
-                            Op = IrOp.StoreLocal,
+                            AppendInstr(ref output, ref outCount, new IrInstruction
+                            {
+                                Op = IrOp.StoreLocal,
+                                ResultType = IrType.Void,
+                                Dest = -1,
+                                Src0 = retLocal,
+                                Src1 = mappedRetVal,
+                            });
+                        }
+                        AppendInstr(ref output, ref outCount, new IrInstruction
+                        {
+                            Op = IrOp.Jump,
                             ResultType = IrType.Void,
                             Dest = -1,
-                            Src0 = retLocal,
-                            Src1 = mappedRetVal,
+                            Src0 = exitLabel,
                         });
                     }
-                    output.Add(new IrInstruction
+                    continue;
+                }
+
+                int newDest = -1;
+                if (ci.Dest >= 0)
+                {
+                    newDest = caller.AllocValue(ci.ResultType);
+                    valMap[ci.Dest] = newDest;
+                }
+
+                int mask = GetSsaOperandMask(ci.Op, calleeIsVoid);
+                int s0 = (mask & 1) != 0 ? valMap[ci.Src0] : ci.Src0;
+                int s1 = (mask & 2) != 0 ? valMap[ci.Src1] : ci.Src1;
+                int s2 = (mask & 4) != 0 ? valMap[ci.Src2] : ci.Src2;
+                int aux = ci.Aux;
+
+                switch (ci.Op)
+                {
+                    case IrOp.LoadLocal:
+                    case IrOp.StoreLocal:
+                        s0 += localBase;
+                        break;
+                    case IrOp.Label:
+                    case IrOp.Jump:
+                        s0 += labelBase;
+                        break;
+                    case IrOp.BranchIfTrue:
+                    case IrOp.BranchIfFalse:
+                        s1 += labelBase;
+                        break;
+                    case IrOp.Switch:
+                        aux += switchBase;
+                        break;
+                    case IrOp.CallLocal:
+                    case IrOp.CallHelper:
                     {
-                        Op = IrOp.Jump,
-                        ResultType = IrType.Void,
-                        Dest = -1,
-                        Src0 = exitLabel,
-                    });
+                        var cArgs = callee.CallArgs[ci.Src0].ArgValueIds;
+                        var mappedArgs = new int[cArgs.Length];
+                        for (int a = 0; a < cArgs.Length; a++)
+                            mappedArgs[a] = valMap[cArgs[a]];
+                        var callerCallArgs = caller.EnsureCallArgs();
+                        s0 = callerCallArgs.Count;
+                        callerCallArgs.Add(new IrCallArgs(mappedArgs));
+                        break;
+                    }
                 }
-                continue;
-            }
 
-            int newDest = -1;
-            if (ci.Dest >= 0)
-            {
-                newDest = caller.AllocValue(ci.ResultType);
-                valMap[ci.Dest] = newDest;
-            }
-
-            int mask = GetSsaOperandMask(ci.Op, calleeIsVoid);
-            int s0 = (mask & 1) != 0 ? valMap[ci.Src0] : ci.Src0;
-            int s1 = (mask & 2) != 0 ? valMap[ci.Src1] : ci.Src1;
-            int s2 = (mask & 4) != 0 ? valMap[ci.Src2] : ci.Src2;
-            int aux = ci.Aux;
-
-            switch (ci.Op)
-            {
-                case IrOp.LoadLocal:
-                case IrOp.StoreLocal:
-                    s0 += localBase;
-                    break;
-                case IrOp.Label:
-                case IrOp.Jump:
-                    s0 += labelBase;
-                    break;
-                case IrOp.BranchIfTrue:
-                case IrOp.BranchIfFalse:
-                    s1 += labelBase;
-                    break;
-                case IrOp.Switch:
-                    aux += switchBase;
-                    break;
-                case IrOp.CallLocal:
-                case IrOp.CallHelper:
+                AppendInstr(ref output, ref outCount, new IrInstruction
                 {
-                    var cArgs = callee.CallArgs[ci.Src0].ArgValueIds;
-                    var mappedArgs = new int[cArgs.Length];
-                    for (int a = 0; a < cArgs.Length; a++)
-                        mappedArgs[a] = valMap[cArgs[a]];
-                    s0 = caller.CallArgs.Count;
-                    caller.CallArgs.Add(new IrCallArgs(mappedArgs));
-                    break;
-                }
-            }
-
-            output.Add(new IrInstruction
-            {
-                Op = ci.Op,
-                ResultType = ci.ResultType,
-                Dest = newDest,
-                Src0 = s0,
-                Src1 = s1,
-                Src2 = s2,
-                Aux = aux,
-                Imm = ci.Imm,
-            });
-        }
-
-        if (!singleEndReturn)
-        {
-            output.Add(new IrInstruction
-            {
-                Op = IrOp.Label,
-                ResultType = IrType.Void,
-                Dest = -1,
-                Src0 = exitLabel,
-            });
-
-            if (retLocal >= 0 && callDestValId >= 0)
-            {
-                output.Add(new IrInstruction
-                {
-                    Op = IrOp.LoadLocal,
-                    ResultType = callee.Signature.ReturnType,
-                    Dest = callDestValId,
-                    Src0 = retLocal,
+                    Op = ci.Op,
+                    ResultType = ci.ResultType,
+                    Dest = newDest,
+                    Src0 = s0,
+                    Src1 = s1,
+                    Src2 = s2,
+                    Aux = aux,
+                    Imm = ci.Imm,
                 });
             }
+
+            if (!singleEndReturn)
+            {
+                AppendInstr(ref output, ref outCount, new IrInstruction
+                {
+                    Op = IrOp.Label,
+                    ResultType = IrType.Void,
+                    Dest = -1,
+                    Src0 = exitLabel,
+                });
+
+                if (retLocal >= 0 && callDestValId >= 0)
+                {
+                    AppendInstr(ref output, ref outCount, new IrInstruction
+                    {
+                        Op = IrOp.LoadLocal,
+                        ResultType = callee.Signature.ReturnType,
+                        Dest = callDestValId,
+                        Src0 = retLocal,
+                    });
+                }
+            }
+        }
+        finally
+        {
+            if (valMap.Length > 0)
+                ArrayPool<int>.Shared.Return(valMap, clearArray: false);
         }
     }
 
-    private static IrInstruction RewriteWithMap(in IrInstruction ins, Dictionary<int, int> map, bool isVoidReturn, List<IrCallArgs> callArgs)
+    private static IrInstruction RewriteWithMap(in IrInstruction ins, Dictionary<int, int> map, bool isVoidReturn, List<IrCallArgs>? callArgs)
     {
         int Resolve(int v)
         {
@@ -862,7 +1103,7 @@ internal static class IrOptimizer
         int s1 = (mask & 2) != 0 ? Resolve(ins.Src1) : ins.Src1;
         int s2 = (mask & 4) != 0 ? Resolve(ins.Src2) : ins.Src2;
 
-        if (ins.Op is IrOp.CallLocal or IrOp.TailCallLocal or IrOp.CallHelper)
+        if (callArgs is not null && ins.Op is IrOp.CallLocal or IrOp.TailCallLocal or IrOp.CallHelper)
         {
             var args = callArgs[ins.Src0].ArgValueIds;
             for (int a = 0; a < args.Length; a++)
@@ -889,444 +1130,613 @@ internal static class IrOptimizer
     // Pass 2: Local-to-SSA Promotion & Intra-Block Store-to-Load Forwarding
     // =========================================================================
 
-    private static bool RunLocalForwarding(MutableFunction fn)
+    private static bool RunLocalForwarding(MutableFunction fn, ref CfgInfo cachedCfg, ref bool hasCfg)
     {
-        int localCount = fn.Locals.Count;
+        int localCount = fn.LocalCount;
         if (localCount == 0)
             return false;
 
         var instrs = fn.Instrs;
-        int n = instrs.Count;
+        int n = fn.InstrCount;
+        int valCount = fn.ValueCount;
         bool changed = false;
 
-        // Pass 2a: Count stores & loads per local
-        var storeCount = new int[localCount];
-        var loadCount = new int[localCount];
-        var singleStoreIdx = new int[localCount];
-        Array.Fill(singleStoreIdx, -1);
+        int[]? rentedInts = localCount > 64 ? ArrayPool<int>.Shared.Rent(localCount * 5) : null;
+        Span<int> storeCount = rentedInts is not null ? rentedInts.AsSpan(0, localCount) : stackalloc int[localCount];
+        Span<int> loadCount = rentedInts is not null ? rentedInts.AsSpan(localCount, localCount) : stackalloc int[localCount];
+        Span<int> singleStoreIdx = rentedInts is not null ? rentedInts.AsSpan(localCount * 2, localCount) : stackalloc int[localCount];
+        Span<int> knownVal = rentedInts is not null ? rentedInts.AsSpan(localCount * 3, localCount) : stackalloc int[localCount];
+        Span<int> pendingStore = rentedInts is not null ? rentedInts.AsSpan(localCount * 4, localCount) : stackalloc int[localCount];
 
-        for (int i = 0; i < n; i++)
+        int[]? alias = null;
+        bool[]? rentedCanPromote = null;
+        int[]? rentedPromotedVal = null;
+
+        try
         {
-            var ins = instrs[i];
-            if (ins.Op == IrOp.StoreLocal)
+            storeCount.Clear();
+            loadCount.Clear();
+            singleStoreIdx.Fill(-1);
+
+            for (int i = 0; i < n; i++)
             {
-                int loc = ins.Src0;
-                storeCount[loc]++;
-                singleStoreIdx[loc] = i;
+                ref readonly var ins = ref instrs[i];
+                if (ins.Op == IrOp.StoreLocal)
+                {
+                    int loc = ins.Src0;
+                    storeCount[loc]++;
+                    singleStoreIdx[loc] = i;
+                }
+                else if (ins.Op == IrOp.LoadLocal)
+                {
+                    loadCount[ins.Src0]++;
+                }
             }
-            else if (ins.Op == IrOp.LoadLocal)
+
+            // Check if any single-store local needs dominance analysis
+            bool hasSingleStoreWithLoads = false;
+            bool hasZeroStoreWithLoads = false;
+            for (int loc = 0; loc < localCount; loc++)
             {
-                loadCount[ins.Src0]++;
+                if (loadCount[loc] > 0)
+                {
+                    if (storeCount[loc] == 1) hasSingleStoreWithLoads = true;
+                    else if (storeCount[loc] == 0) hasZeroStoreWithLoads = true;
+                }
             }
-        }
 
-        // Check if any single-store local needs dominance analysis
-        bool hasSingleStoreWithLoads = false;
-        for (int loc = 0; loc < localCount; loc++)
-        {
-            if (storeCount[loc] == 1 && loadCount[loc] > 0)
+            bool anyAlias = false;
+
+            if (hasSingleStoreWithLoads)
             {
-                hasSingleStoreWithLoads = true;
-                break;
-            }
-        }
+                if (!hasCfg || !cachedCfg.HasDominators)
+                {
+                    if (hasCfg) cachedCfg.Dispose();
+                    cachedCfg = BuildCfg(fn, needDominators: true);
+                    hasCfg = true;
+                }
 
-        CfgInfo? cfg = hasSingleStoreWithLoads ? BuildCfg(fn) : null;
-        var alias = CreateIdentityAlias(fn.ValueTypes.Count);
-        bool anyAlias = false;
+                rentedCanPromote = localCount > 64 ? ArrayPool<bool>.Shared.Rent(localCount) : null;
+                Span<bool> canPromote = rentedCanPromote is not null ? rentedCanPromote.AsSpan(0, localCount) : stackalloc bool[localCount];
+                canPromote.Clear();
 
-        // Determine which single-store locals dominate all their loads
-        var promotedVal = new int[localCount];
-        Array.Fill(promotedVal, -1);
-        for (int loc = 0; loc < localCount; loc++)
-        {
-            if (storeCount[loc] == 1 && loadCount[loc] > 0)
-            {
-                int sIdx = singleStoreIdx[loc];
-                int sBlock = cfg!.InstrToBlock[sIdx];
-                if (!cfg.Reachable[sBlock])
-                    continue;
+                rentedPromotedVal = localCount > 64 ? ArrayPool<int>.Shared.Rent(localCount) : null;
+                Span<int> promotedVal = rentedPromotedVal is not null ? rentedPromotedVal.AsSpan(0, localCount) : stackalloc int[localCount];
+                promotedVal.Fill(-1);
 
-                bool dominatesAll = true;
+                for (int loc = 0; loc < localCount; loc++)
+                {
+                    if (storeCount[loc] == 1 && loadCount[loc] > 0)
+                    {
+                        int sBlock = cachedCfg.InstrToBlock[singleStoreIdx[loc]];
+                        if (cachedCfg.Reachable[sBlock])
+                            canPromote[loc] = true;
+                    }
+                }
+
                 for (int i = 0; i < n; i++)
                 {
-                    if (instrs[i].Op == IrOp.LoadLocal && instrs[i].Src0 == loc)
+                    ref readonly var ins = ref instrs[i];
+                    if (ins.Op == IrOp.LoadLocal)
                     {
-                        int lBlock = cfg.InstrToBlock[i];
-                        if (!cfg.Reachable[lBlock])
-                            continue;
-                        if (sBlock == lBlock)
+                        int loc = ins.Src0;
+                        if (canPromote[loc])
                         {
-                            if (sIdx >= i) { dominatesAll = false; break; }
-                        }
-                        else if (!cfg.Dominates(sBlock, lBlock))
-                        {
-                            dominatesAll = false;
-                            break;
+                            int sIdx = singleStoreIdx[loc];
+                            // Require linear def-before-use for all loads (including unreachable ones when DCE is disabled)
+                            if (sIdx >= i)
+                            {
+                                canPromote[loc] = false;
+                            }
+                            else
+                            {
+                                int sBlock = cachedCfg.InstrToBlock[sIdx];
+                                int lBlock = cachedCfg.InstrToBlock[i];
+                                if (sBlock != lBlock && cachedCfg.Reachable[lBlock] && !cachedCfg.Dominates(sBlock, lBlock))
+                                    canPromote[loc] = false;
+                            }
                         }
                     }
                 }
 
-                if (dominatesAll)
+                bool anyPromoted = false;
+                for (int loc = 0; loc < localCount; loc++)
                 {
-                    promotedVal[loc] = instrs[sIdx].Src1;
-                    instrs[sIdx] = default; // Nop
-                    changed = true;
-                }
-            }
-        }
-
-        // Replace 0-store loads with Const(0) and promoted single-store loads with their SSA value
-        for (int i = 0; i < n; i++)
-        {
-            var ins = instrs[i];
-            if (ins.Op == IrOp.LoadLocal)
-            {
-                int loc = ins.Src0;
-                if (storeCount[loc] == 0)
-                {
-                    var lt = fn.Locals[loc];
-                    instrs[i] = new IrInstruction
+                    if (canPromote[loc])
                     {
-                        Op = ZeroConstOpFor(lt),
-                        ResultType = lt,
-                        Dest = ins.Dest,
-                        Imm = 0,
-                    };
-                    changed = true;
+                        int sIdx = singleStoreIdx[loc];
+                        promotedVal[loc] = instrs[sIdx].Src1;
+                        instrs[sIdx] = NopInstr;
+                        anyPromoted = true;
+                        changed = true;
+                    }
                 }
-                else if (promotedVal[loc] >= 0)
+
+                if (anyPromoted || hasZeroStoreWithLoads)
                 {
-                    alias[ins.Dest] = ResolveAlias(alias, promotedVal[loc]);
-                    instrs[i] = default; // Nop
-                    anyAlias = true;
-                    changed = true;
+                    for (int i = 0; i < n; i++)
+                    {
+                        ref var ins = ref instrs[i];
+                        if (ins.Op == IrOp.LoadLocal)
+                        {
+                            int loc = ins.Src0;
+                            if (storeCount[loc] == 0)
+                            {
+                                var lt = fn.Locals[loc];
+                                ins = new IrInstruction
+                                {
+                                    Op = ZeroConstOpFor(lt),
+                                    ResultType = lt,
+                                    Dest = ins.Dest,
+                                    Imm = 0,
+                                };
+                                changed = true;
+                            }
+                            else if (promotedVal[loc] >= 0)
+                            {
+                                if (alias is null)
+                                {
+                                    alias = ArrayPool<int>.Shared.Rent(valCount);
+                                    FillIdentityAlias(alias, valCount);
+                                }
+                                alias[ins.Dest] = ResolveAlias(alias, valCount, promotedVal[loc]);
+                                ins = NopInstr;
+                                anyAlias = true;
+                                changed = true;
+                            }
+                        }
+                    }
                 }
             }
-        }
-
-        if (anyAlias)
-        {
-            ApplyAliases(fn, alias);
-            anyAlias = false;
-            alias = CreateIdentityAlias(fn.ValueTypes.Count);
-        }
-
-        // Pass 2b: Intra-block store-to-load forwarding & dead overwritten store elimination
-        var knownVal = new int[localCount];
-        var pendingStore = new int[localCount];
-        Array.Fill(knownVal, -1);
-        Array.Fill(pendingStore, -1);
-
-        for (int i = 0; i < n; i++)
-        {
-            var ins = instrs[i];
-            if (ins.Op == IrOp.Nop)
-                continue;
-
-            if (ins.Op == IrOp.Label)
+            else if (hasZeroStoreWithLoads)
             {
-                Array.Fill(knownVal, -1);
-                Array.Fill(pendingStore, -1);
-                continue;
+                for (int i = 0; i < n; i++)
+                {
+                    ref var ins = ref instrs[i];
+                    if (ins.Op == IrOp.LoadLocal && storeCount[ins.Src0] == 0)
+                    {
+                        var lt = fn.Locals[ins.Src0];
+                        ins = new IrInstruction
+                        {
+                            Op = ZeroConstOpFor(lt),
+                            ResultType = lt,
+                            Dest = ins.Dest,
+                            Imm = 0,
+                        };
+                        changed = true;
+                    }
+                }
             }
 
-            if (ins.Op == IrOp.StoreLocal)
+            if (anyAlias)
             {
-                int loc = ins.Src0;
-                int val = ResolveAlias(alias, ins.Src1);
-                if (knownVal[loc] == val)
+                ApplyAliases(fn, alias!, valCount);
+                anyAlias = false;
+                FillIdentityAlias(alias!, valCount);
+            }
+
+            // Pass 2b: Intra-block store-to-load forwarding & dead overwritten store elimination
+            knownVal.Fill(-1);
+            pendingStore.Fill(-1);
+
+            for (int i = 0; i < n; i++)
+            {
+                ref var ins = ref instrs[i];
+                if (ins.Op == IrOp.Nop)
+                    continue;
+
+                if (ins.Op == IrOp.Label)
                 {
-                    instrs[i] = default; // Redundant store of exact same value
-                    changed = true;
+                    knownVal.Fill(-1);
+                    pendingStore.Fill(-1);
                     continue;
                 }
-                if (pendingStore[loc] >= 0)
+
+                if (ins.Op == IrOp.StoreLocal)
                 {
-                    instrs[pendingStore[loc]] = default; // Previous unread store in same block overwritten
+                    int loc = ins.Src0;
+                    int val = anyAlias ? ResolveAlias(alias!, valCount, ins.Src1) : ins.Src1;
+                    if (knownVal[loc] == val)
+                    {
+                        ins = NopInstr; // Redundant store of exact same value
+                        changed = true;
+                        continue;
+                    }
+                    if (pendingStore[loc] >= 0)
+                    {
+                        instrs[pendingStore[loc]] = NopInstr; // Previous unread store in same block overwritten
+                        changed = true;
+                    }
+                    knownVal[loc] = val;
+                    pendingStore[loc] = i;
+                }
+                else if (ins.Op == IrOp.LoadLocal)
+                {
+                    int loc = ins.Src0;
+                    if (knownVal[loc] >= 0)
+                    {
+                        if (alias is null)
+                        {
+                            alias = ArrayPool<int>.Shared.Rent(valCount);
+                            FillIdentityAlias(alias, valCount);
+                        }
+                        alias[ins.Dest] = ResolveAlias(alias, valCount, knownVal[loc]);
+                        ins = NopInstr;
+                        anyAlias = true;
+                        changed = true;
+                    }
+                    else
+                    {
+                        knownVal[loc] = ins.Dest;
+                        pendingStore[loc] = -1;
+                    }
+                }
+
+                if (IsTerminator(ins.Op))
+                {
+                    knownVal.Fill(-1);
+                    pendingStore.Fill(-1);
+                }
+            }
+
+            if (anyAlias)
+                ApplyAliases(fn, alias!, valCount);
+
+            // Pass 2c: Kill stores to locals that now have zero remaining loads
+            loadCount.Clear();
+            for (int i = 0; i < n; i++)
+            {
+                if (instrs[i].Op == IrOp.LoadLocal)
+                    loadCount[instrs[i].Src0]++;
+            }
+
+            for (int i = 0; i < n; i++)
+            {
+                if (instrs[i].Op == IrOp.StoreLocal && loadCount[instrs[i].Src0] == 0)
+                {
+                    instrs[i] = NopInstr;
                     changed = true;
                 }
-                knownVal[loc] = val;
-                pendingStore[loc] = i;
-            }
-            else if (ins.Op == IrOp.LoadLocal)
-            {
-                int loc = ins.Src0;
-                if (knownVal[loc] >= 0)
-                {
-                    alias[ins.Dest] = ResolveAlias(alias, knownVal[loc]);
-                    instrs[i] = default;
-                    anyAlias = true;
-                    changed = true;
-                }
-                else
-                {
-                    knownVal[loc] = ins.Dest;
-                    pendingStore[loc] = -1;
-                }
             }
 
-            if (IsTerminator(ins.Op))
-            {
-                Array.Fill(knownVal, -1);
-                Array.Fill(pendingStore, -1);
-            }
+            return changed;
         }
-
-        if (anyAlias)
-            ApplyAliases(fn, alias);
-
-        // Pass 2c: Kill stores to locals that now have zero remaining loads
-        Array.Fill(loadCount, 0);
-        for (int i = 0; i < n; i++)
+        finally
         {
-            if (instrs[i].Op == IrOp.LoadLocal)
-                loadCount[instrs[i].Src0]++;
+            if (rentedInts is not null) ArrayPool<int>.Shared.Return(rentedInts, clearArray: false);
+            if (rentedCanPromote is not null) ArrayPool<bool>.Shared.Return(rentedCanPromote, clearArray: false);
+            if (rentedPromotedVal is not null) ArrayPool<int>.Shared.Return(rentedPromotedVal, clearArray: false);
+            if (alias is not null) ArrayPool<int>.Shared.Return(alias, clearArray: false);
         }
-
-        for (int i = 0; i < n; i++)
-        {
-            if (instrs[i].Op == IrOp.StoreLocal && loadCount[instrs[i].Src0] == 0)
-            {
-                instrs[i] = default;
-                changed = true;
-            }
-        }
-
-        return changed;
     }
 
     // =========================================================================
     // Pass 3: Constant Folding, Algebraic Simplification & Constant Branch Folding
     // =========================================================================
 
-    private static bool RunConstFoldAndAlgebraic(MutableFunction fn, IrModule module, OptimizationOptions opt)
+    private static bool RunConstFoldAndAlgebraic(MutableFunction fn, IrModule module, OptimizationOptions opt, out bool cfgChanged)
     {
         bool enableAlg = opt.EnableConstantFoldingAndAlgebraic;
         bool allowFma = opt.AllowFpContraction;
+        cfgChanged = false;
 
-        int initialValCount = fn.ValueTypes.Count;
-        var alias = CreateIdentityAlias(initialValCount);
-        var isConst = new bool[initialValCount];
-        var constVal = new long[initialValCount];
-        var defInstr = new IrInstruction[initialValCount];
+        int initialValCount = fn.ValueCount;
+        int n = fn.InstrCount;
+        if (n == 0)
+            return false;
 
-        var oldInstrs = fn.Instrs;
-        var newInstrs = new List<IrInstruction>(oldInstrs.Count);
-        bool changed = false;
-
-        int EmitConst(IrType type, long imm)
+        int[]? alias = null;
+        bool hasAlias = false;
+        var isConst = initialValCount > 0 ? ArrayPool<bool>.Shared.Rent(initialValCount) : Array.Empty<bool>();
+        var constVal = initialValCount > 0 ? ArrayPool<long>.Shared.Rent(initialValCount) : Array.Empty<long>();
+        var defInstrIdx = initialValCount > 0 ? ArrayPool<int>.Shared.Rent(initialValCount) : Array.Empty<int>();
+        if (initialValCount > 0)
         {
-            int id = fn.AllocValue(type);
-            newInstrs.Add(new IrInstruction
-            {
-                Op = ConstOpFor(type),
-                ResultType = type,
-                Dest = id,
-                Imm = imm,
-            });
-            return id;
+            isConst.AsSpan(0, initialValCount).Clear();
+            defInstrIdx.AsSpan(0, initialValCount).Fill(-1);
         }
 
-        for (int i = 0; i < oldInstrs.Count; i++)
+        IrInstruction[] instrs = fn.Instrs;
+        IrInstruction[]? outBuf = null;
+        int outCount = 0;
+        bool changed = false;
+        var callArgs = fn.CallArgs;
+        bool isVoid = fn.IsVoidReturn;
+
+        try
         {
-            var ins = oldInstrs[i];
-            if (ins.Op == IrOp.Nop)
+            for (int i = 0; i < n; i++)
             {
-                changed = true;
-                continue;
-            }
-
-            ins = RewriteOperands(in ins, alias, fn.IsVoidReturn, fn.CallArgs);
-
-            // Track constants
-            if (ins.Op is IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64)
-            {
-                if ((uint)ins.Dest < (uint)isConst.Length)
-                {
-                    isConst[ins.Dest] = true;
-                    constVal[ins.Dest] = ins.Imm;
-                    defInstr[ins.Dest] = ins;
-                }
-                newInstrs.Add(ins);
-                continue;
-            }
-
-            // Constant branch / switch folding
-            if (enableAlg)
-            {
-                if (ins.Op == IrOp.BranchIfTrue && (uint)ins.Src0 < (uint)isConst.Length && isConst[ins.Src0])
+                var ins = instrs[i];
+                if (ins.Op == IrOp.Nop)
                 {
                     changed = true;
-                    if ((int)constVal[ins.Src0] != 0)
-                        newInstrs.Add(new IrInstruction { Op = IrOp.Jump, ResultType = IrType.Void, Dest = -1, Src0 = ins.Src1 });
+                    if (outBuf is not null)
+                        continue;
                     continue;
                 }
-                if (ins.Op == IrOp.BranchIfFalse && (uint)ins.Src0 < (uint)isConst.Length && isConst[ins.Src0])
-                {
-                    changed = true;
-                    if ((int)constVal[ins.Src0] == 0)
-                        newInstrs.Add(new IrInstruction { Op = IrOp.Jump, ResultType = IrType.Void, Dest = -1, Src0 = ins.Src1 });
-                    continue;
-                }
-                if (ins.Op == IrOp.Switch && (uint)ins.Src0 < (uint)isConst.Length && isConst[ins.Src0])
-                {
-                    changed = true;
-                    int key = (int)constVal[ins.Src0];
-                    var tbl = fn.SwitchTables[ins.Aux];
-                    int target = (uint)key < (uint)tbl.TargetLabels.Length ? tbl.TargetLabels[key] : tbl.DefaultLabel;
-                    newInstrs.Add(new IrInstruction { Op = IrOp.Jump, ResultType = IrType.Void, Dest = -1, Src0 = target });
-                    continue;
-                }
-            }
 
-            // Constant folding of DataLen and constant-offset in-bounds DataLoad*
-            if (enableAlg && ins.Op == IrOp.DataLen)
-            {
-                int len = module.ConstData[ins.Aux].Length;
-                var folded = new IrInstruction { Op = IrOp.ConstI32, ResultType = IrType.I32, Dest = ins.Dest, Imm = len };
-                if ((uint)ins.Dest < (uint)isConst.Length)
-                {
-                    isConst[ins.Dest] = true;
-                    constVal[ins.Dest] = len;
-                    defInstr[ins.Dest] = folded;
-                }
-                newInstrs.Add(folded);
-                changed = true;
-                continue;
-            }
+                if (hasAlias)
+                    ins = RewriteOperands(in ins, alias!, initialValCount, isVoid, callArgs);
 
-            if (enableAlg && IsDataLoad(ins.Op) && (uint)ins.Src0 < (uint)isConst.Length && isConst[ins.Src0])
-            {
-                int off = (int)constVal[ins.Src0];
-                var blob = module.ConstData[ins.Aux];
-                int width = ins.Op switch
+                // Track constants
+                if (ins.Op is IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64)
                 {
-                    IrOp.DataLoadU8 => 1,
-                    IrOp.DataLoadU16 => 2,
-                    IrOp.DataLoadF32 => 4,
-                    _ => 8,
-                };
-                if (off >= 0 && (long)off + width <= blob.Length)
-                {
-                    long val = ins.Op switch
-                    {
-                        IrOp.DataLoadU8 => blob[off],
-                        IrOp.DataLoadU16 => BinaryPrimitives.ReadUInt16LittleEndian(blob.AsSpan(off, 2)),
-                        IrOp.DataLoadF32 => BinaryPrimitives.ReadUInt32LittleEndian(blob.AsSpan(off, 4)),
-                        _ => BinaryPrimitives.ReadInt64LittleEndian(blob.AsSpan(off, 8)),
-                    };
-                    var folded = new IrInstruction { Op = ConstOpFor(ins.ResultType), ResultType = ins.ResultType, Dest = ins.Dest, Imm = val };
-                    if ((uint)ins.Dest < (uint)isConst.Length)
+                    int pos = outBuf is not null ? outCount : i;
+                    if ((uint)ins.Dest < (uint)initialValCount)
                     {
                         isConst[ins.Dest] = true;
-                        constVal[ins.Dest] = val;
-                        defInstr[ins.Dest] = folded;
+                        constVal[ins.Dest] = ins.Imm;
+                        defInstrIdx[ins.Dest] = pos;
                     }
-                    newInstrs.Add(folded);
+                    if (outBuf is not null) AppendInstr(ref outBuf, ref outCount, in ins);
+                    else instrs[i] = ins;
+                    continue;
+                }
+
+                // Constant branch / switch folding
+                if (enableAlg)
+                {
+                    if (ins.Op == IrOp.BranchIfTrue && (uint)ins.Src0 < (uint)initialValCount && isConst[ins.Src0])
+                    {
+                        changed = true;
+                        cfgChanged = true;
+                        if ((int)constVal[ins.Src0] != 0)
+                        {
+                            var jmp = new IrInstruction { Op = IrOp.Jump, ResultType = IrType.Void, Dest = -1, Src0 = ins.Src1 };
+                            if (outBuf is not null) AppendInstr(ref outBuf, ref outCount, in jmp);
+                            else instrs[i] = jmp;
+                        }
+                        else if (outBuf is null)
+                        {
+                            instrs[i] = NopInstr;
+                        }
+                        continue;
+                    }
+                    if (ins.Op == IrOp.BranchIfFalse && (uint)ins.Src0 < (uint)initialValCount && isConst[ins.Src0])
+                    {
+                        changed = true;
+                        cfgChanged = true;
+                        if ((int)constVal[ins.Src0] == 0)
+                        {
+                            var jmp = new IrInstruction { Op = IrOp.Jump, ResultType = IrType.Void, Dest = -1, Src0 = ins.Src1 };
+                            if (outBuf is not null) AppendInstr(ref outBuf, ref outCount, in jmp);
+                            else instrs[i] = jmp;
+                        }
+                        else if (outBuf is null)
+                        {
+                            instrs[i] = NopInstr;
+                        }
+                        continue;
+                    }
+                    if (ins.Op == IrOp.Switch && (uint)ins.Src0 < (uint)initialValCount && isConst[ins.Src0])
+                    {
+                        changed = true;
+                        cfgChanged = true;
+                        int key = (int)constVal[ins.Src0];
+                        var tbl = fn.SwitchTables![ins.Aux];
+                        int target = (uint)key < (uint)tbl.TargetLabels.Length ? tbl.TargetLabels[key] : tbl.DefaultLabel;
+                        var jmp = new IrInstruction { Op = IrOp.Jump, ResultType = IrType.Void, Dest = -1, Src0 = target };
+                        if (outBuf is not null) AppendInstr(ref outBuf, ref outCount, in jmp);
+                        else instrs[i] = jmp;
+                        continue;
+                    }
+                }
+
+                // Constant folding of DataLen and constant-offset in-bounds DataLoad*
+                if (enableAlg && ins.Op == IrOp.DataLen)
+                {
+                    int len = module.ConstData[ins.Aux].Length;
+                    var folded = new IrInstruction { Op = IrOp.ConstI32, ResultType = IrType.I32, Dest = ins.Dest, Imm = len };
+                    int pos = outBuf is not null ? outCount : i;
+                    if ((uint)ins.Dest < (uint)initialValCount)
+                    {
+                        isConst[ins.Dest] = true;
+                        constVal[ins.Dest] = len;
+                        defInstrIdx[ins.Dest] = pos;
+                    }
+                    if (outBuf is not null) AppendInstr(ref outBuf, ref outCount, in folded);
+                    else instrs[i] = folded;
                     changed = true;
                     continue;
                 }
-            }
 
-            // Full constant folding for unary/binary/ternary value-producing ops
-            if (enableAlg && ins.Dest >= 0 && TryFoldConstants(in ins, isConst, constVal, out long foldedImm))
-            {
-                var folded = new IrInstruction
+                if (enableAlg && IsDataLoad(ins.Op) && (uint)ins.Src0 < (uint)initialValCount && isConst[ins.Src0])
                 {
-                    Op = ConstOpFor(ins.ResultType),
-                    ResultType = ins.ResultType,
-                    Dest = ins.Dest,
-                    Imm = foldedImm,
-                };
-                if ((uint)ins.Dest < (uint)isConst.Length)
-                {
-                    isConst[ins.Dest] = true;
-                    constVal[ins.Dest] = foldedImm;
-                    defInstr[ins.Dest] = folded;
-                }
-                newInstrs.Add(folded);
-                changed = true;
-                continue;
-            }
-
-            // Algebraic simplifications & strength reduction
-            if (enableAlg && ins.Dest >= 0)
-            {
-                if (TrySimplifyAlgebraic(
-                    in ins,
-                    isConst,
-                    constVal,
-                    defInstr,
-                    EmitConst,
-                    out int aliasTarget,
-                    out IrInstruction replacement,
-                    out bool hasReplacement))
-                {
-                    changed = true;
-                    if (aliasTarget >= 0)
+                    int off = (int)constVal[ins.Src0];
+                    var blob = module.ConstData[ins.Aux];
+                    int width = ins.Op switch
                     {
-                        alias[ins.Dest] = ResolveAlias(alias, aliasTarget);
-                        continue;
-                    }
-                    if (hasReplacement)
+                        IrOp.DataLoadU8 => 1,
+                        IrOp.DataLoadU16 => 2,
+                        IrOp.DataLoadF32 => 4,
+                        _ => 8,
+                    };
+                    if (off >= 0 && (long)off + width <= blob.Length)
                     {
-                        if ((uint)replacement.Dest < (uint)isConst.Length)
+                        long val = ins.Op switch
                         {
-                            defInstr[replacement.Dest] = replacement;
-                            if (replacement.Op is IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64)
-                            {
-                                isConst[replacement.Dest] = true;
-                                constVal[replacement.Dest] = replacement.Imm;
-                            }
+                            IrOp.DataLoadU8 => blob[off],
+                            IrOp.DataLoadU16 => BinaryPrimitives.ReadUInt16LittleEndian(blob.AsSpan(off, 2)),
+                            IrOp.DataLoadF32 => BinaryPrimitives.ReadUInt32LittleEndian(blob.AsSpan(off, 4)),
+                            _ => BinaryPrimitives.ReadInt64LittleEndian(blob.AsSpan(off, 8)),
+                        };
+                        var folded = new IrInstruction { Op = ConstOpFor(ins.ResultType), ResultType = ins.ResultType, Dest = ins.Dest, Imm = val };
+                        int pos = outBuf is not null ? outCount : i;
+                        if ((uint)ins.Dest < (uint)initialValCount)
+                        {
+                            isConst[ins.Dest] = true;
+                            constVal[ins.Dest] = val;
+                            defInstrIdx[ins.Dest] = pos;
                         }
-                        newInstrs.Add(replacement);
+                        if (outBuf is not null) AppendInstr(ref outBuf, ref outCount, in folded);
+                        else instrs[i] = folded;
+                        changed = true;
                         continue;
                     }
                 }
+
+                // Full constant folding for unary/binary/ternary value-producing ops
+                if (enableAlg && ins.Dest >= 0 && TryFoldConstants(in ins, isConst, constVal, initialValCount, out long foldedImm))
+                {
+                    var folded = new IrInstruction
+                    {
+                        Op = ConstOpFor(ins.ResultType),
+                        ResultType = ins.ResultType,
+                        Dest = ins.Dest,
+                        Imm = foldedImm,
+                    };
+                    int pos = outBuf is not null ? outCount : i;
+                    if ((uint)ins.Dest < (uint)initialValCount)
+                    {
+                        isConst[ins.Dest] = true;
+                        constVal[ins.Dest] = foldedImm;
+                        defInstrIdx[ins.Dest] = pos;
+                    }
+                    if (outBuf is not null) AppendInstr(ref outBuf, ref outCount, in folded);
+                    else instrs[i] = folded;
+                    changed = true;
+                    continue;
+                }
+
+                // Algebraic simplifications & strength reduction
+                var defSource = outBuf ?? instrs;
+                if (enableAlg && ins.Dest >= 0)
+                {
+                    if (TrySimplifyAlgebraic(
+                        in ins,
+                        isConst,
+                        constVal,
+                        defInstrIdx,
+                        defSource,
+                        initialValCount,
+                        out int aliasTarget,
+                        out IrInstruction replacement,
+                        out bool hasReplacement,
+                        out bool needsExtraConst,
+                        out IrType extraConstType,
+                        out long extraConstImm))
+                    {
+                        changed = true;
+                        if (aliasTarget >= 0)
+                        {
+                            if (!hasAlias)
+                            {
+                                alias = ArrayPool<int>.Shared.Rent(initialValCount);
+                                FillIdentityAlias(alias, initialValCount);
+                                hasAlias = true;
+                            }
+                            alias![ins.Dest] = ResolveAlias(alias, initialValCount, aliasTarget);
+                            if (outBuf is null)
+                                instrs[i] = NopInstr;
+                            continue;
+                        }
+                        if (hasReplacement)
+                        {
+                            if (needsExtraConst)
+                            {
+                                if (outBuf is null)
+                                {
+                                    outBuf = ArrayPool<IrInstruction>.Shared.Rent(n + 16);
+                                    if (i > 0) Array.Copy(instrs, outBuf, i);
+                                    outCount = i;
+                                    cfgChanged = true;
+                                }
+                                int cId = fn.AllocValue(extraConstType);
+                                AppendInstr(ref outBuf, ref outCount, new IrInstruction
+                                {
+                                    Op = ConstOpFor(extraConstType),
+                                    ResultType = extraConstType,
+                                    Dest = cId,
+                                    Imm = extraConstImm,
+                                });
+                                replacement = new IrInstruction
+                                {
+                                    Op = replacement.Op,
+                                    ResultType = replacement.ResultType,
+                                    Dest = replacement.Dest,
+                                    Src0 = replacement.Src0,
+                                    Src1 = cId,
+                                    Src2 = replacement.Src2,
+                                    Aux = replacement.Aux,
+                                    Imm = replacement.Imm,
+                                };
+                            }
+
+                            int pos = outBuf is not null ? outCount : i;
+                            if ((uint)replacement.Dest < (uint)initialValCount)
+                            {
+                                defInstrIdx[replacement.Dest] = pos;
+                                if (replacement.Op is IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64)
+                                {
+                                    isConst[replacement.Dest] = true;
+                                    constVal[replacement.Dest] = replacement.Imm;
+                                }
+                            }
+                            if (outBuf is not null) AppendInstr(ref outBuf, ref outCount, in replacement);
+                            else instrs[i] = replacement;
+                            continue;
+                        }
+                    }
+                }
+
+                // Opt-in FP contraction: (a * b) + c or c + (a * b) -> Fma(a, b, c)
+                if (allowFma && ins.Dest >= 0 && ins.Op is IrOp.AddF64 or IrOp.AddF32)
+                {
+                    var mulOp = ins.Op == IrOp.AddF64 ? IrOp.MulF64 : IrOp.MulF32;
+                    var fmaOp = ins.Op == IrOp.AddF64 ? IrOp.FmaF64 : IrOp.FmaF32;
+                    int d0 = (uint)ins.Src0 < (uint)initialValCount ? defInstrIdx[ins.Src0] : -1;
+                    int d1 = (uint)ins.Src1 < (uint)initialValCount ? defInstrIdx[ins.Src1] : -1;
+                    if (d0 >= 0 && defSource[d0].Op == mulOp)
+                    {
+                        ref readonly var m = ref defSource[d0];
+                        ins = new IrInstruction { Op = fmaOp, ResultType = ins.ResultType, Dest = ins.Dest, Src0 = m.Src0, Src1 = m.Src1, Src2 = ins.Src1 };
+                        changed = true;
+                    }
+                    else if (d1 >= 0 && defSource[d1].Op == mulOp)
+                    {
+                        ref readonly var m = ref defSource[d1];
+                        ins = new IrInstruction { Op = fmaOp, ResultType = ins.ResultType, Dest = ins.Dest, Src0 = m.Src0, Src1 = m.Src1, Src2 = ins.Src0 };
+                        changed = true;
+                    }
+                }
+
+                int curPos = outBuf is not null ? outCount : i;
+                if (ins.Dest >= 0 && (uint)ins.Dest < (uint)initialValCount)
+                    defInstrIdx[ins.Dest] = curPos;
+
+                if (outBuf is not null) AppendInstr(ref outBuf, ref outCount, in ins);
+                else if (hasAlias || changed) instrs[i] = ins;
             }
 
-            // Opt-in FP contraction: (a * b) + c or c + (a * b) -> Fma(a, b, c)
-            if (allowFma && ins.Dest >= 0 && ins.Op is IrOp.AddF64 or IrOp.AddF32)
+            if (outBuf is not null)
             {
-                var mulOp = ins.Op == IrOp.AddF64 ? IrOp.MulF64 : IrOp.MulF32;
-                var fmaOp = ins.Op == IrOp.AddF64 ? IrOp.FmaF64 : IrOp.FmaF32;
-                if ((uint)ins.Src0 < (uint)defInstr.Length && defInstr[ins.Src0].Op == mulOp)
-                {
-                    var m = defInstr[ins.Src0];
-                    ins = new IrInstruction { Op = fmaOp, ResultType = ins.ResultType, Dest = ins.Dest, Src0 = m.Src0, Src1 = m.Src1, Src2 = ins.Src1 };
-                    changed = true;
-                }
-                else if ((uint)ins.Src1 < (uint)defInstr.Length && defInstr[ins.Src1].Op == mulOp)
-                {
-                    var m = defInstr[ins.Src1];
-                    ins = new IrInstruction { Op = fmaOp, ResultType = ins.ResultType, Dest = ins.Dest, Src0 = m.Src0, Src1 = m.Src1, Src2 = ins.Src0 };
-                    changed = true;
-                }
+                fn.ReplaceInstrs(outBuf, outCount);
+                outBuf = null;
             }
 
-            if (ins.Dest >= 0 && (uint)ins.Dest < (uint)defInstr.Length)
-                defInstr[ins.Dest] = ins;
-
-            newInstrs.Add(ins);
+            return changed;
         }
-
-        if (changed)
-            fn.Instrs = newInstrs;
-
-        return changed;
+        finally
+        {
+            if (outBuf is not null) ArrayPool<IrInstruction>.Shared.Return(outBuf, clearArray: false);
+            if (alias is not null) ArrayPool<int>.Shared.Return(alias, clearArray: false);
+            if (isConst.Length > 0) ArrayPool<bool>.Shared.Return(isConst, clearArray: false);
+            if (constVal.Length > 0) ArrayPool<long>.Shared.Return(constVal, clearArray: false);
+            if (defInstrIdx.Length > 0) ArrayPool<int>.Shared.Return(defInstrIdx, clearArray: false);
+        }
     }
 
-    private static bool TryFoldConstants(in IrInstruction ins, bool[] isConst, long[] constVal, out long result)
+    private static bool TryFoldConstants(in IrInstruction ins, bool[] isConst, long[] constVal, int valLimit, out long result)
     {
         result = 0;
         int mask = GetSsaOperandMask(ins.Op, isVoidReturn: false);
         if (mask == 0)
             return false;
 
-        if ((mask & 1) != 0 && ((uint)ins.Src0 >= (uint)isConst.Length || !isConst[ins.Src0])) return false;
-        if ((mask & 2) != 0 && ((uint)ins.Src1 >= (uint)isConst.Length || !isConst[ins.Src1])) return false;
-        if ((mask & 4) != 0 && ((uint)ins.Src2 >= (uint)isConst.Length || !isConst[ins.Src2])) return false;
+        if ((mask & 1) != 0 && ((uint)ins.Src0 >= (uint)valLimit || !isConst[ins.Src0])) return false;
+        if ((mask & 2) != 0 && ((uint)ins.Src1 >= (uint)valLimit || !isConst[ins.Src1])) return false;
+        if ((mask & 4) != 0 && ((uint)ins.Src2 >= (uint)valLimit || !isConst[ins.Src2])) return false;
 
         long a = (mask & 1) != 0 ? constVal[ins.Src0] : 0;
         long b = (mask & 2) != 0 ? constVal[ins.Src1] : 0;
@@ -1524,18 +1934,25 @@ internal static class IrOptimizer
         in IrInstruction ins,
         bool[] isConst,
         long[] constVal,
-        IrInstruction[] defInstr,
-        Func<IrType, long, int> emitConst,
+        int[] defInstrIdx,
+        IrInstruction[] defSource,
+        int valLimit,
         out int aliasTarget,
         out IrInstruction replacement,
-        out bool hasReplacement)
+        out bool hasReplacement,
+        out bool needsExtraConst,
+        out IrType extraConstType,
+        out long extraConstImm)
     {
         aliasTarget = -1;
         replacement = default;
         hasReplacement = false;
+        needsExtraConst = false;
+        extraConstType = IrType.Void;
+        extraConstImm = 0;
 
-        bool c0 = (uint)ins.Src0 < (uint)isConst.Length && isConst[ins.Src0];
-        bool c1 = (uint)ins.Src1 < (uint)isConst.Length && isConst[ins.Src1];
+        bool c0 = (uint)ins.Src0 < (uint)valLimit && isConst[ins.Src0];
+        bool c1 = (uint)ins.Src1 < (uint)valLimit && isConst[ins.Src1];
         long v0 = c0 ? constVal[ins.Src0] : 0;
         long v1 = c1 ? constVal[ins.Src1] : 0;
 
@@ -1562,26 +1979,30 @@ internal static class IrOptimizer
                 if (c1 && (int)v1 == 0) { aliasTarget = ins.Src0; return true; }
                 if (c0 && (int)v0 == 0) { aliasTarget = ins.Src1; return true; }
                 // Reassociate (x + k1) + k2 -> x + (k1 + k2)
-                if (c1 && (uint)ins.Src0 < (uint)defInstr.Length)
+                if (c1 && (uint)ins.Src0 < (uint)valLimit)
                 {
-                    var d = defInstr[ins.Src0];
-                    if (d.Op == IrOp.AddI32 && (uint)d.Src1 < (uint)isConst.Length && isConst[d.Src1])
+                    int di = defInstrIdx[ins.Src0];
+                    if (di >= 0)
                     {
-                        int sum = unchecked((int)constVal[d.Src1] + (int)v1);
-                        if (sum == 0) { aliasTarget = d.Src0; return true; }
-                        int cId = emitConst(IrType.I32, sum);
-                        replacement = new IrInstruction { Op = IrOp.AddI32, ResultType = IrType.I32, Dest = ins.Dest, Src0 = d.Src0, Src1 = cId };
-                        hasReplacement = true;
-                        return true;
-                    }
-                    if (d.Op == IrOp.SubI32 && (uint)d.Src1 < (uint)isConst.Length && isConst[d.Src1])
-                    {
-                        int sum = unchecked((int)v1 - (int)constVal[d.Src1]);
-                        if (sum == 0) { aliasTarget = d.Src0; return true; }
-                        int cId = emitConst(IrType.I32, sum);
-                        replacement = new IrInstruction { Op = IrOp.AddI32, ResultType = IrType.I32, Dest = ins.Dest, Src0 = d.Src0, Src1 = cId };
-                        hasReplacement = true;
-                        return true;
+                        ref readonly var d = ref defSource[di];
+                        if (d.Op == IrOp.AddI32 && (uint)d.Src1 < (uint)valLimit && isConst[d.Src1])
+                        {
+                            int sum = unchecked((int)constVal[d.Src1] + (int)v1);
+                            if (sum == 0) { aliasTarget = d.Src0; return true; }
+                            needsExtraConst = true; extraConstType = IrType.I32; extraConstImm = sum;
+                            replacement = new IrInstruction { Op = IrOp.AddI32, ResultType = IrType.I32, Dest = ins.Dest, Src0 = d.Src0 };
+                            hasReplacement = true;
+                            return true;
+                        }
+                        if (d.Op == IrOp.SubI32 && (uint)d.Src1 < (uint)valLimit && isConst[d.Src1])
+                        {
+                            int sum = unchecked((int)v1 - (int)constVal[d.Src1]);
+                            if (sum == 0) { aliasTarget = d.Src0; return true; }
+                            needsExtraConst = true; extraConstType = IrType.I32; extraConstImm = sum;
+                            replacement = new IrInstruction { Op = IrOp.AddI32, ResultType = IrType.I32, Dest = ins.Dest, Src0 = d.Src0 };
+                            hasReplacement = true;
+                            return true;
+                        }
                     }
                 }
                 return false;
@@ -1595,26 +2016,30 @@ internal static class IrOptimizer
                     hasReplacement = true;
                     return true;
                 }
-                if (c1 && (uint)ins.Src0 < (uint)defInstr.Length)
+                if (c1 && (uint)ins.Src0 < (uint)valLimit)
                 {
-                    var d = defInstr[ins.Src0];
-                    if (d.Op == IrOp.AddI32 && (uint)d.Src1 < (uint)isConst.Length && isConst[d.Src1])
+                    int di = defInstrIdx[ins.Src0];
+                    if (di >= 0)
                     {
-                        int diff = unchecked((int)constVal[d.Src1] - (int)v1);
-                        if (diff == 0) { aliasTarget = d.Src0; return true; }
-                        int cId = emitConst(IrType.I32, diff);
-                        replacement = new IrInstruction { Op = IrOp.AddI32, ResultType = IrType.I32, Dest = ins.Dest, Src0 = d.Src0, Src1 = cId };
-                        hasReplacement = true;
-                        return true;
-                    }
-                    if (d.Op == IrOp.SubI32 && (uint)d.Src1 < (uint)isConst.Length && isConst[d.Src1])
-                    {
-                        int sum = unchecked((int)constVal[d.Src1] + (int)v1);
-                        if (sum == 0) { aliasTarget = d.Src0; return true; }
-                        int cId = emitConst(IrType.I32, sum);
-                        replacement = new IrInstruction { Op = IrOp.SubI32, ResultType = IrType.I32, Dest = ins.Dest, Src0 = d.Src0, Src1 = cId };
-                        hasReplacement = true;
-                        return true;
+                        ref readonly var d = ref defSource[di];
+                        if (d.Op == IrOp.AddI32 && (uint)d.Src1 < (uint)valLimit && isConst[d.Src1])
+                        {
+                            int diff = unchecked((int)constVal[d.Src1] - (int)v1);
+                            if (diff == 0) { aliasTarget = d.Src0; return true; }
+                            needsExtraConst = true; extraConstType = IrType.I32; extraConstImm = diff;
+                            replacement = new IrInstruction { Op = IrOp.AddI32, ResultType = IrType.I32, Dest = ins.Dest, Src0 = d.Src0 };
+                            hasReplacement = true;
+                            return true;
+                        }
+                        if (d.Op == IrOp.SubI32 && (uint)d.Src1 < (uint)valLimit && isConst[d.Src1])
+                        {
+                            int sum = unchecked((int)constVal[d.Src1] + (int)v1);
+                            if (sum == 0) { aliasTarget = d.Src0; return true; }
+                            needsExtraConst = true; extraConstType = IrType.I32; extraConstImm = sum;
+                            replacement = new IrInstruction { Op = IrOp.SubI32, ResultType = IrType.I32, Dest = ins.Dest, Src0 = d.Src0 };
+                            hasReplacement = true;
+                            return true;
+                        }
                     }
                 }
                 return false;
@@ -1627,15 +2052,15 @@ internal static class IrOptimizer
                 if (c0 && (int)v0 == -1) { replacement = new IrInstruction { Op = IrOp.NegI32, ResultType = IrType.I32, Dest = ins.Dest, Src0 = ins.Src1 }; hasReplacement = true; return true; }
                 if (c1 && IsPow2U32((uint)(int)v1, out int sh1))
                 {
-                    int cId = emitConst(IrType.I32, sh1);
-                    replacement = new IrInstruction { Op = IrOp.ShlI32, ResultType = IrType.I32, Dest = ins.Dest, Src0 = ins.Src0, Src1 = cId };
+                    needsExtraConst = true; extraConstType = IrType.I32; extraConstImm = sh1;
+                    replacement = new IrInstruction { Op = IrOp.ShlI32, ResultType = IrType.I32, Dest = ins.Dest, Src0 = ins.Src0 };
                     hasReplacement = true;
                     return true;
                 }
                 if (c0 && IsPow2U32((uint)(int)v0, out int sh0))
                 {
-                    int cId = emitConst(IrType.I32, sh0);
-                    replacement = new IrInstruction { Op = IrOp.ShlI32, ResultType = IrType.I32, Dest = ins.Dest, Src0 = ins.Src1, Src1 = cId };
+                    needsExtraConst = true; extraConstType = IrType.I32; extraConstImm = sh0;
+                    replacement = new IrInstruction { Op = IrOp.ShlI32, ResultType = IrType.I32, Dest = ins.Dest, Src0 = ins.Src1 };
                     hasReplacement = true;
                     return true;
                 }
@@ -1651,8 +2076,8 @@ internal static class IrOptimizer
                 if (c1 && (uint)(int)v1 == 1u) { aliasTarget = ins.Src0; return true; }
                 if (c1 && IsPow2U32((uint)(int)v1, out int dsh32))
                 {
-                    int cId = emitConst(IrType.I32, dsh32);
-                    replacement = new IrInstruction { Op = IrOp.ShrUI32, ResultType = IrType.I32, Dest = ins.Dest, Src0 = ins.Src0, Src1 = cId };
+                    needsExtraConst = true; extraConstType = IrType.I32; extraConstImm = dsh32;
+                    replacement = new IrInstruction { Op = IrOp.ShrUI32, ResultType = IrType.I32, Dest = ins.Dest, Src0 = ins.Src0 };
                     hasReplacement = true;
                     return true;
                 }
@@ -1661,18 +2086,22 @@ internal static class IrOptimizer
                 if (c1 && (uint)(int)v1 == 1u) { hasReplacement = MakeConst(IrType.I32, 0, out replacement); return true; }
                 if (c1 && IsPow2U32((uint)(int)v1, out _))
                 {
-                    int maskId = emitConst(IrType.I32, (int)((uint)(int)v1 - 1u));
-                    replacement = new IrInstruction { Op = IrOp.AndI32, ResultType = IrType.I32, Dest = ins.Dest, Src0 = ins.Src0, Src1 = maskId };
+                    needsExtraConst = true; extraConstType = IrType.I32; extraConstImm = (int)((uint)(int)v1 - 1u);
+                    replacement = new IrInstruction { Op = IrOp.AndI32, ResultType = IrType.I32, Dest = ins.Dest, Src0 = ins.Src0 };
                     hasReplacement = true;
                     return true;
                 }
                 return false;
 
             case IrOp.NegI32:
-                if ((uint)ins.Src0 < (uint)defInstr.Length && defInstr[ins.Src0].Op == IrOp.NegI32)
+                if ((uint)ins.Src0 < (uint)valLimit)
                 {
-                    aliasTarget = defInstr[ins.Src0].Src0;
-                    return true;
+                    int di = defInstrIdx[ins.Src0];
+                    if (di >= 0 && defSource[di].Op == IrOp.NegI32)
+                    {
+                        aliasTarget = defSource[di].Src0;
+                        return true;
+                    }
                 }
                 return false;
 
@@ -1707,26 +2136,30 @@ internal static class IrOptimizer
             case IrOp.AddI64:
                 if (c1 && v1 == 0) { aliasTarget = ins.Src0; return true; }
                 if (c0 && v0 == 0) { aliasTarget = ins.Src1; return true; }
-                if (c1 && (uint)ins.Src0 < (uint)defInstr.Length)
+                if (c1 && (uint)ins.Src0 < (uint)valLimit)
                 {
-                    var d = defInstr[ins.Src0];
-                    if (d.Op == IrOp.AddI64 && (uint)d.Src1 < (uint)isConst.Length && isConst[d.Src1])
+                    int di = defInstrIdx[ins.Src0];
+                    if (di >= 0)
                     {
-                        long sum = unchecked(constVal[d.Src1] + v1);
-                        if (sum == 0) { aliasTarget = d.Src0; return true; }
-                        int cId = emitConst(IrType.I64, sum);
-                        replacement = new IrInstruction { Op = IrOp.AddI64, ResultType = IrType.I64, Dest = ins.Dest, Src0 = d.Src0, Src1 = cId };
-                        hasReplacement = true;
-                        return true;
-                    }
-                    if (d.Op == IrOp.SubI64 && (uint)d.Src1 < (uint)isConst.Length && isConst[d.Src1])
-                    {
-                        long sum = unchecked(v1 - constVal[d.Src1]);
-                        if (sum == 0) { aliasTarget = d.Src0; return true; }
-                        int cId = emitConst(IrType.I64, sum);
-                        replacement = new IrInstruction { Op = IrOp.AddI64, ResultType = IrType.I64, Dest = ins.Dest, Src0 = d.Src0, Src1 = cId };
-                        hasReplacement = true;
-                        return true;
+                        ref readonly var d = ref defSource[di];
+                        if (d.Op == IrOp.AddI64 && (uint)d.Src1 < (uint)valLimit && isConst[d.Src1])
+                        {
+                            long sum = unchecked(constVal[d.Src1] + v1);
+                            if (sum == 0) { aliasTarget = d.Src0; return true; }
+                            needsExtraConst = true; extraConstType = IrType.I64; extraConstImm = sum;
+                            replacement = new IrInstruction { Op = IrOp.AddI64, ResultType = IrType.I64, Dest = ins.Dest, Src0 = d.Src0 };
+                            hasReplacement = true;
+                            return true;
+                        }
+                        if (d.Op == IrOp.SubI64 && (uint)d.Src1 < (uint)valLimit && isConst[d.Src1])
+                        {
+                            long sum = unchecked(v1 - constVal[d.Src1]);
+                            if (sum == 0) { aliasTarget = d.Src0; return true; }
+                            needsExtraConst = true; extraConstType = IrType.I64; extraConstImm = sum;
+                            replacement = new IrInstruction { Op = IrOp.AddI64, ResultType = IrType.I64, Dest = ins.Dest, Src0 = d.Src0 };
+                            hasReplacement = true;
+                            return true;
+                        }
                     }
                 }
                 return false;
@@ -1745,15 +2178,15 @@ internal static class IrOptimizer
                 if (c0 && v0 == -1) { replacement = new IrInstruction { Op = IrOp.NegI64, ResultType = IrType.I64, Dest = ins.Dest, Src0 = ins.Src1 }; hasReplacement = true; return true; }
                 if (c1 && IsPow2U64((ulong)v1, out int sh64_1))
                 {
-                    int cId = emitConst(IrType.I64, sh64_1);
-                    replacement = new IrInstruction { Op = IrOp.ShlI64, ResultType = IrType.I64, Dest = ins.Dest, Src0 = ins.Src0, Src1 = cId };
+                    needsExtraConst = true; extraConstType = IrType.I64; extraConstImm = sh64_1;
+                    replacement = new IrInstruction { Op = IrOp.ShlI64, ResultType = IrType.I64, Dest = ins.Dest, Src0 = ins.Src0 };
                     hasReplacement = true;
                     return true;
                 }
                 if (c0 && IsPow2U64((ulong)v0, out int sh64_0))
                 {
-                    int cId = emitConst(IrType.I64, sh64_0);
-                    replacement = new IrInstruction { Op = IrOp.ShlI64, ResultType = IrType.I64, Dest = ins.Dest, Src0 = ins.Src1, Src1 = cId };
+                    needsExtraConst = true; extraConstType = IrType.I64; extraConstImm = sh64_0;
+                    replacement = new IrInstruction { Op = IrOp.ShlI64, ResultType = IrType.I64, Dest = ins.Dest, Src0 = ins.Src1 };
                     hasReplacement = true;
                     return true;
                 }
@@ -1769,8 +2202,8 @@ internal static class IrOptimizer
                 if (c1 && (ulong)v1 == 1UL) { aliasTarget = ins.Src0; return true; }
                 if (c1 && IsPow2U64((ulong)v1, out int dsh64))
                 {
-                    int cId = emitConst(IrType.I64, dsh64);
-                    replacement = new IrInstruction { Op = IrOp.ShrUI64, ResultType = IrType.I64, Dest = ins.Dest, Src0 = ins.Src0, Src1 = cId };
+                    needsExtraConst = true; extraConstType = IrType.I64; extraConstImm = dsh64;
+                    replacement = new IrInstruction { Op = IrOp.ShrUI64, ResultType = IrType.I64, Dest = ins.Dest, Src0 = ins.Src0 };
                     hasReplacement = true;
                     return true;
                 }
@@ -1779,18 +2212,22 @@ internal static class IrOptimizer
                 if (c1 && (ulong)v1 == 1UL) { hasReplacement = MakeConst(IrType.I64, 0, out replacement); return true; }
                 if (c1 && IsPow2U64((ulong)v1, out _))
                 {
-                    int maskId = emitConst(IrType.I64, (long)((ulong)v1 - 1UL));
-                    replacement = new IrInstruction { Op = IrOp.AndI64, ResultType = IrType.I64, Dest = ins.Dest, Src0 = ins.Src0, Src1 = maskId };
+                    needsExtraConst = true; extraConstType = IrType.I64; extraConstImm = (long)((ulong)v1 - 1UL);
+                    replacement = new IrInstruction { Op = IrOp.AndI64, ResultType = IrType.I64, Dest = ins.Dest, Src0 = ins.Src0 };
                     hasReplacement = true;
                     return true;
                 }
                 return false;
 
             case IrOp.NegI64:
-                if ((uint)ins.Src0 < (uint)defInstr.Length && defInstr[ins.Src0].Op == IrOp.NegI64)
+                if ((uint)ins.Src0 < (uint)valLimit)
                 {
-                    aliasTarget = defInstr[ins.Src0].Src0;
-                    return true;
+                    int di = defInstrIdx[ins.Src0];
+                    if (di >= 0 && defSource[di].Op == IrOp.NegI64)
+                    {
+                        aliasTarget = defSource[di].Src0;
+                        return true;
+                    }
                 }
                 return false;
 
@@ -1870,31 +2307,39 @@ internal static class IrOptimizer
                 if (c1 && v1 == BitConverter.DoubleToInt64Bits(1.0)) { aliasTarget = ins.Src0; return true; }
                 if (c1 && TryGetExactF64Pow2Reciprocal(v1, out long recipBits64))
                 {
-                    int cId = emitConst(IrType.F64, recipBits64);
-                    replacement = new IrInstruction { Op = IrOp.MulF64, ResultType = IrType.F64, Dest = ins.Dest, Src0 = ins.Src0, Src1 = cId };
+                    needsExtraConst = true; extraConstType = IrType.F64; extraConstImm = recipBits64;
+                    replacement = new IrInstruction { Op = IrOp.MulF64, ResultType = IrType.F64, Dest = ins.Dest, Src0 = ins.Src0 };
                     hasReplacement = true;
                     return true;
                 }
                 return false;
 
             case IrOp.NegF64:
-                if ((uint)ins.Src0 < (uint)defInstr.Length && defInstr[ins.Src0].Op == IrOp.NegF64)
+                if ((uint)ins.Src0 < (uint)valLimit)
                 {
-                    aliasTarget = defInstr[ins.Src0].Src0;
-                    return true;
+                    int di = defInstrIdx[ins.Src0];
+                    if (di >= 0 && defSource[di].Op == IrOp.NegF64)
+                    {
+                        aliasTarget = defSource[di].Src0;
+                        return true;
+                    }
                 }
                 return false;
 
             case IrOp.AbsF64:
-                if ((uint)ins.Src0 < (uint)defInstr.Length)
+                if ((uint)ins.Src0 < (uint)valLimit)
                 {
-                    var d = defInstr[ins.Src0];
-                    if (d.Op == IrOp.AbsF64) { aliasTarget = ins.Src0; return true; }
-                    if (d.Op == IrOp.NegF64)
+                    int di = defInstrIdx[ins.Src0];
+                    if (di >= 0)
                     {
-                        replacement = new IrInstruction { Op = IrOp.AbsF64, ResultType = IrType.F64, Dest = ins.Dest, Src0 = d.Src0 };
-                        hasReplacement = true;
-                        return true;
+                        ref readonly var d = ref defSource[di];
+                        if (d.Op == IrOp.AbsF64) { aliasTarget = ins.Src0; return true; }
+                        if (d.Op == IrOp.NegF64)
+                        {
+                            replacement = new IrInstruction { Op = IrOp.AbsF64, ResultType = IrType.F64, Dest = ins.Dest, Src0 = d.Src0 };
+                            hasReplacement = true;
+                            return true;
+                        }
                     }
                 }
                 return false;
@@ -1920,70 +2365,98 @@ internal static class IrOptimizer
                 if (c1 && (int)v1 == BitConverter.SingleToInt32Bits(1.0f)) { aliasTarget = ins.Src0; return true; }
                 if (c1 && TryGetExactF32Pow2Reciprocal((int)v1, out int recipBits32))
                 {
-                    int cId = emitConst(IrType.F32, (uint)recipBits32);
-                    replacement = new IrInstruction { Op = IrOp.MulF32, ResultType = IrType.F32, Dest = ins.Dest, Src0 = ins.Src0, Src1 = cId };
+                    needsExtraConst = true; extraConstType = IrType.F32; extraConstImm = (uint)recipBits32;
+                    replacement = new IrInstruction { Op = IrOp.MulF32, ResultType = IrType.F32, Dest = ins.Dest, Src0 = ins.Src0 };
                     hasReplacement = true;
                     return true;
                 }
                 return false;
 
             case IrOp.NegF32:
-                if ((uint)ins.Src0 < (uint)defInstr.Length && defInstr[ins.Src0].Op == IrOp.NegF32)
+                if ((uint)ins.Src0 < (uint)valLimit)
                 {
-                    aliasTarget = defInstr[ins.Src0].Src0;
-                    return true;
+                    int di = defInstrIdx[ins.Src0];
+                    if (di >= 0 && defSource[di].Op == IrOp.NegF32)
+                    {
+                        aliasTarget = defSource[di].Src0;
+                        return true;
+                    }
                 }
                 return false;
 
             case IrOp.AbsF32:
-                if ((uint)ins.Src0 < (uint)defInstr.Length)
+                if ((uint)ins.Src0 < (uint)valLimit)
                 {
-                    var d = defInstr[ins.Src0];
-                    if (d.Op == IrOp.AbsF32) { aliasTarget = ins.Src0; return true; }
-                    if (d.Op == IrOp.NegF32)
+                    int di = defInstrIdx[ins.Src0];
+                    if (di >= 0)
                     {
-                        replacement = new IrInstruction { Op = IrOp.AbsF32, ResultType = IrType.F32, Dest = ins.Dest, Src0 = d.Src0 };
-                        hasReplacement = true;
-                        return true;
+                        ref readonly var d = ref defSource[di];
+                        if (d.Op == IrOp.AbsF32) { aliasTarget = ins.Src0; return true; }
+                        if (d.Op == IrOp.NegF32)
+                        {
+                            replacement = new IrInstruction { Op = IrOp.AbsF32, ResultType = IrType.F32, Dest = ins.Dest, Src0 = d.Src0 };
+                            hasReplacement = true;
+                            return true;
+                        }
                     }
                 }
                 return false;
 
             // --- Round-trip conversions & bitcasts ---
             case IrOp.I64ToI32:
-                if ((uint)ins.Src0 < (uint)defInstr.Length && defInstr[ins.Src0].Op is IrOp.I32ToI64 or IrOp.I32ToI64U)
+                if ((uint)ins.Src0 < (uint)valLimit)
                 {
-                    aliasTarget = defInstr[ins.Src0].Src0;
-                    return true;
+                    int di = defInstrIdx[ins.Src0];
+                    if (di >= 0 && defSource[di].Op is IrOp.I32ToI64 or IrOp.I32ToI64U)
+                    {
+                        aliasTarget = defSource[di].Src0;
+                        return true;
+                    }
                 }
                 return false;
 
             case IrOp.BitCastI64ToF64:
-                if ((uint)ins.Src0 < (uint)defInstr.Length && defInstr[ins.Src0].Op == IrOp.BitCastF64ToI64)
+                if ((uint)ins.Src0 < (uint)valLimit)
                 {
-                    aliasTarget = defInstr[ins.Src0].Src0;
-                    return true;
+                    int di = defInstrIdx[ins.Src0];
+                    if (di >= 0 && defSource[di].Op == IrOp.BitCastF64ToI64)
+                    {
+                        aliasTarget = defSource[di].Src0;
+                        return true;
+                    }
                 }
                 return false;
             case IrOp.BitCastF64ToI64:
-                if ((uint)ins.Src0 < (uint)defInstr.Length && defInstr[ins.Src0].Op == IrOp.BitCastI64ToF64)
+                if ((uint)ins.Src0 < (uint)valLimit)
                 {
-                    aliasTarget = defInstr[ins.Src0].Src0;
-                    return true;
+                    int di = defInstrIdx[ins.Src0];
+                    if (di >= 0 && defSource[di].Op == IrOp.BitCastI64ToF64)
+                    {
+                        aliasTarget = defSource[di].Src0;
+                        return true;
+                    }
                 }
                 return false;
             case IrOp.BitCastI32ToF32:
-                if ((uint)ins.Src0 < (uint)defInstr.Length && defInstr[ins.Src0].Op == IrOp.BitCastF32ToI32)
+                if ((uint)ins.Src0 < (uint)valLimit)
                 {
-                    aliasTarget = defInstr[ins.Src0].Src0;
-                    return true;
+                    int di = defInstrIdx[ins.Src0];
+                    if (di >= 0 && defSource[di].Op == IrOp.BitCastF32ToI32)
+                    {
+                        aliasTarget = defSource[di].Src0;
+                        return true;
+                    }
                 }
                 return false;
             case IrOp.BitCastF32ToI32:
-                if ((uint)ins.Src0 < (uint)defInstr.Length && defInstr[ins.Src0].Op == IrOp.BitCastI32ToF32)
+                if ((uint)ins.Src0 < (uint)valLimit)
                 {
-                    aliasTarget = defInstr[ins.Src0].Src0;
-                    return true;
+                    int di = defInstrIdx[ins.Src0];
+                    if (di >= 0 && defSource[di].Op == IrOp.BitCastI32ToF32)
+                    {
+                        aliasTarget = defSource[di].Src0;
+                        return true;
+                    }
                 }
                 return false;
 
@@ -1998,116 +2471,148 @@ internal static class IrOptimizer
 
     private static bool RunIfConversion(MutableFunction fn)
     {
-        if (fn.LabelCount == 0)
+        int labelCount = fn.LabelCount;
+        if (labelCount == 0)
             return false;
 
         var instrs = fn.Instrs;
-        int n = instrs.Count;
-        var labelRefs = CountLabelReferences(fn);
-        var output = new List<IrInstruction>(n);
-        bool changed = false;
+        int n = fn.InstrCount;
+        int[]? rentedRefs = labelCount > 128 ? ArrayPool<int>.Shared.Rent(labelCount) : null;
+        Span<int> labelRefs = rentedRefs is not null ? rentedRefs.AsSpan(0, labelCount) : stackalloc int[labelCount];
+        IrInstruction[]? output = null;
+        int outCount = 0;
 
-        int i = 0;
-        while (i < n)
+        try
         {
-            var ins = instrs[i];
-            if (ins.Op is IrOp.BranchIfFalse or IrOp.BranchIfTrue)
+            CountLabelReferences(fn, labelRefs);
+            bool changed = false;
+
+            int i = 0;
+            while (i < n)
             {
-                bool brIfTrue = ins.Op == IrOp.BranchIfTrue;
-                int condVal = ins.Src0;
-                int targetLbl = ins.Src1;
-
-                // Try Pattern A (2-arm StoreLocal diamond) & Pattern B (2-arm Return diamond)
-                if (labelRefs[targetLbl] == 1 && TryMatchTwoArmDiamond(
-                    instrs, i, targetLbl, fn.IsVoidReturn,
-                    out int thenStart, out int thenEnd,
-                    out int elseStart, out int elseEnd,
-                    out int endIdx,
-                    out bool isReturnDiamond,
-                    out int targetLocal,
-                    out int thenVal,
-                    out int elseVal))
+                ref readonly var ins = ref instrs[i];
+                if (ins.Op is IrOp.BranchIfFalse or IrOp.BranchIfTrue)
                 {
-                    // Emit both trap-free arms unconditionally, then Select!
-                    for (int k = thenStart; k < thenEnd; k++)
-                        output.Add(instrs[k]);
-                    for (int k = elseStart; k < elseEnd; k++)
-                        output.Add(instrs[k]);
+                    bool brIfTrue = ins.Op == IrOp.BranchIfTrue;
+                    int condVal = ins.Src0;
+                    int targetLbl = ins.Src1;
 
-                    IrType selType = isReturnDiamond ? fn.Signature.ReturnType : fn.Locals[targetLocal];
-                    int selDest = fn.AllocValue(selType);
-                    int trueVal = brIfTrue ? elseVal : thenVal;
-                    int falseVal = brIfTrue ? thenVal : elseVal;
-                    output.Add(new IrInstruction
+                    // Try Pattern A (2-arm StoreLocal diamond) & Pattern B (2-arm Return diamond)
+                    if (labelRefs[targetLbl] == 1 && TryMatchTwoArmDiamond(
+                        instrs, n, i, targetLbl, fn.IsVoidReturn,
+                        out int thenStart, out int thenEnd,
+                        out int elseStart, out int elseEnd,
+                        out int endIdx,
+                        out bool isReturnDiamond,
+                        out int targetLocal,
+                        out int thenVal,
+                        out int elseVal))
                     {
-                        Op = SelectOpFor(selType),
-                        ResultType = selType,
-                        Dest = selDest,
-                        Src0 = condVal,
-                        Src1 = trueVal,
-                        Src2 = falseVal,
-                    });
+                        if (output is null)
+                        {
+                            output = ArrayPool<IrInstruction>.Shared.Rent(n + 16);
+                            if (i > 0) Array.Copy(instrs, output, i);
+                            outCount = i;
+                        }
 
-                    if (isReturnDiamond)
-                    {
-                        output.Add(new IrInstruction { Op = IrOp.Return, ResultType = IrType.Void, Dest = -1, Src0 = selDest });
+                        // Emit both trap-free arms unconditionally, then Select!
+                        for (int k = thenStart; k < thenEnd; k++)
+                            AppendInstr(ref output, ref outCount, in instrs[k]);
+                        for (int k = elseStart; k < elseEnd; k++)
+                            AppendInstr(ref output, ref outCount, in instrs[k]);
+
+                        IrType selType = isReturnDiamond ? fn.Signature.ReturnType : fn.Locals[targetLocal];
+                        int selDest = fn.AllocValue(selType);
+                        int trueVal = brIfTrue ? elseVal : thenVal;
+                        int falseVal = brIfTrue ? thenVal : elseVal;
+                        AppendInstr(ref output, ref outCount, new IrInstruction
+                        {
+                            Op = SelectOpFor(selType),
+                            ResultType = selType,
+                            Dest = selDest,
+                            Src0 = condVal,
+                            Src1 = trueVal,
+                            Src2 = falseVal,
+                        });
+
+                        if (isReturnDiamond)
+                        {
+                            AppendInstr(ref output, ref outCount, new IrInstruction { Op = IrOp.Return, ResultType = IrType.Void, Dest = -1, Src0 = selDest });
+                        }
+                        else
+                        {
+                            AppendInstr(ref output, ref outCount, new IrInstruction { Op = IrOp.StoreLocal, ResultType = IrType.Void, Dest = -1, Src0 = targetLocal, Src1 = selDest });
+                        }
+
+                        i = endIdx;
+                        changed = true;
+                        continue;
                     }
-                    else
-                    {
-                        output.Add(new IrInstruction { Op = IrOp.StoreLocal, ResultType = IrType.Void, Dest = -1, Src0 = targetLocal, Src1 = selDest });
-                    }
 
-                    i = endIdx;
-                    changed = true;
-                    continue;
+                    // Try Pattern C (1-arm conditional StoreLocal overwrite):
+                    //   BranchIfFalse/True cond, L_end; <pure <=3 ops>; StoreLocal loc, v_then; Label L_end
+                    if (TryMatchOneArmStore(instrs, n, i, targetLbl, out int bodyStart, out int bodyEnd, out int storeLocal, out int storeVal, out int labelIdx))
+                    {
+                        if (output is null)
+                        {
+                            output = ArrayPool<IrInstruction>.Shared.Rent(n + 16);
+                            if (i > 0) Array.Copy(instrs, output, i);
+                            outCount = i;
+                        }
+
+                        var lt = fn.Locals[storeLocal];
+                        int oldVal = fn.AllocValue(lt);
+                        AppendInstr(ref output, ref outCount, new IrInstruction { Op = IrOp.LoadLocal, ResultType = lt, Dest = oldVal, Src0 = storeLocal });
+                        for (int k = bodyStart; k < bodyEnd; k++)
+                            AppendInstr(ref output, ref outCount, in instrs[k]);
+
+                        int selDest = fn.AllocValue(lt);
+                        int trueVal = brIfTrue ? oldVal : storeVal;
+                        int falseVal = brIfTrue ? storeVal : oldVal;
+                        AppendInstr(ref output, ref outCount, new IrInstruction
+                        {
+                            Op = SelectOpFor(lt),
+                            ResultType = lt,
+                            Dest = selDest,
+                            Src0 = condVal,
+                            Src1 = trueVal,
+                            Src2 = falseVal,
+                        });
+                        AppendInstr(ref output, ref outCount, new IrInstruction { Op = IrOp.StoreLocal, ResultType = IrType.Void, Dest = -1, Src0 = storeLocal, Src1 = selDest });
+
+                        // Keep Label L_end (DCE/CFG cleanup will delete it if unreferenced)
+                        i = labelIdx;
+                        changed = true;
+                        continue;
+                    }
                 }
 
-                // Try Pattern C (1-arm conditional StoreLocal overwrite):
-                //   BranchIfFalse/True cond, L_end; <pure <=3 ops>; StoreLocal loc, v_then; Label L_end
-                if (TryMatchOneArmStore(instrs, i, targetLbl, out int bodyStart, out int bodyEnd, out int storeLocal, out int storeVal, out int labelIdx))
-                {
-                    var lt = fn.Locals[storeLocal];
-                    int oldVal = fn.AllocValue(lt);
-                    output.Add(new IrInstruction { Op = IrOp.LoadLocal, ResultType = lt, Dest = oldVal, Src0 = storeLocal });
-                    for (int k = bodyStart; k < bodyEnd; k++)
-                        output.Add(instrs[k]);
-
-                    int selDest = fn.AllocValue(lt);
-                    int trueVal = brIfTrue ? oldVal : storeVal;
-                    int falseVal = brIfTrue ? storeVal : oldVal;
-                    output.Add(new IrInstruction
-                    {
-                        Op = SelectOpFor(lt),
-                        ResultType = lt,
-                        Dest = selDest,
-                        Src0 = condVal,
-                        Src1 = trueVal,
-                        Src2 = falseVal,
-                    });
-                    output.Add(new IrInstruction { Op = IrOp.StoreLocal, ResultType = IrType.Void, Dest = -1, Src0 = storeLocal, Src1 = selDest });
-
-                    // Keep Label L_end (DCE/CFG cleanup will delete it if unreferenced)
-                    i = labelIdx;
-                    changed = true;
-                    continue;
-                }
+                if (output is not null)
+                    AppendInstr(ref output, ref outCount, in ins);
+                i++;
             }
 
-            output.Add(ins);
-            i++;
+            if (changed && output is not null)
+            {
+                fn.ReplaceInstrs(output, outCount);
+                output = null;
+            }
+
+            return changed;
         }
-
-        if (changed)
-            fn.Instrs = output;
-
-        return changed;
+        finally
+        {
+            if (rentedRefs is not null) ArrayPool<int>.Shared.Return(rentedRefs, clearArray: false);
+            if (output is not null) ArrayPool<IrInstruction>.Shared.Return(output, clearArray: false);
+        }
     }
 
     private static bool IsSafeSpeculativeArmOp(IrOp op)
         => (IsPureTrapFree(op) && !IsExpensiveLibm(op)) || op == IrOp.LoadLocal || op == IrOp.Nop;
 
     private static bool TryMatchTwoArmDiamond(
-        List<IrInstruction> instrs,
+        IrInstruction[] instrs,
+        int n,
         int brIdx,
         int elseLbl,
         bool isVoidReturn,
@@ -2124,7 +2629,6 @@ internal static class IrOptimizer
         thenStart = thenEnd = elseStart = elseEnd = endIdx = targetLocal = thenVal = elseVal = -1;
         isReturnDiamond = false;
 
-        int n = instrs.Count;
         int cur = brIdx + 1;
         thenStart = cur;
         int pureCount = 0;
@@ -2217,7 +2721,8 @@ internal static class IrOptimizer
     }
 
     private static bool TryMatchOneArmStore(
-        List<IrInstruction> instrs,
+        IrInstruction[] instrs,
+        int n,
         int brIdx,
         int endLbl,
         out int bodyStart,
@@ -2227,7 +2732,6 @@ internal static class IrOptimizer
         out int labelIdx)
     {
         bodyStart = bodyEnd = storeLocal = storeVal = labelIdx = -1;
-        int n = instrs.Count;
         int cur = brIdx + 1;
         bodyStart = cur;
         int pureCount = 0;
@@ -2255,26 +2759,31 @@ internal static class IrOptimizer
     }
 
     // =========================================================================
-    // CFG & Cooper-Harvey-Kennedy Dominator Tree
+    // Flat CSR CFG & Cooper-Harvey-Kennedy Dominator Tree (ArrayPool-backed)
     // =========================================================================
 
-    private sealed class CfgInfo
+    private struct CfgInfo : IDisposable
     {
         public int BlockCount;
-        public int[] BlockStart = null!;
-        public int[] BlockEnd = null!;
-        public int[] InstrToBlock = null!;
-        public int[] LabelToBlock = null!;
-        public List<int>[] Succs = null!;
-        public List<int>[] Preds = null!;
-        public bool[] Reachable = null!;
-        public int[] Rpo = null!;
-        public int[] RpoIndex = null!;
-        public int[] Idom = null!;
-        public List<int>[] DomChildren = null!;
+        public int RpoCount;
+        public bool HasDominators;
+        public int[] BlockStart;
+        public int[] BlockEnd;
+        public int[] InstrToBlock;
+        public int[] LabelToBlock;
+        public int[] SuccOffsets;
+        public int[] SuccEdges;
+        public int[] PredOffsets;
+        public int[] PredEdges;
+        public bool[] Reachable;
+        public int[] Rpo;
+        public int[] RpoIndex;
+        public int[] Idom;
+        public int[] DomChildHead;
+        public int[] DomChildNext;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public bool Dominates(int a, int b)
+        public readonly bool Dominates(int a, int b)
         {
             if (a == b) return true;
             if (!Reachable[a] || !Reachable[b]) return false;
@@ -2287,70 +2796,126 @@ internal static class IrOptimizer
             }
             return cur == a;
         }
+
+        public void Dispose()
+        {
+            ReturnInt(ref BlockStart);
+            ReturnInt(ref BlockEnd);
+            ReturnInt(ref InstrToBlock);
+            ReturnInt(ref LabelToBlock);
+            ReturnInt(ref SuccOffsets);
+            ReturnInt(ref SuccEdges);
+            ReturnInt(ref PredOffsets);
+            ReturnInt(ref PredEdges);
+            ReturnBool(ref Reachable);
+            ReturnInt(ref Rpo);
+            ReturnInt(ref RpoIndex);
+            ReturnInt(ref Idom);
+            ReturnInt(ref DomChildHead);
+            ReturnInt(ref DomChildNext);
+            BlockCount = 0;
+            RpoCount = 0;
+            HasDominators = false;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void ReturnInt(ref int[] arr)
+        {
+            if (arr is not null && arr.Length > 0)
+                ArrayPool<int>.Shared.Return(arr, clearArray: false);
+            arr = Array.Empty<int>();
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void ReturnBool(ref bool[] arr)
+        {
+            if (arr is not null && arr.Length > 0)
+                ArrayPool<bool>.Shared.Return(arr, clearArray: false);
+            arr = Array.Empty<bool>();
+        }
     }
 
-    private static CfgInfo BuildCfg(MutableFunction fn)
+    private static CfgInfo BuildCfg(MutableFunction fn, bool needDominators)
     {
         var instrs = fn.Instrs;
-        int n = instrs.Count;
-        var labelToInstr = new int[fn.LabelCount];
-        Array.Fill(labelToInstr, -1);
+        int n = fn.InstrCount;
+        int labelCount = fn.LabelCount;
 
-        var blockStartList = new List<int>(16);
-        var blockEndList = new List<int>(16);
-        var instrToBlock = new int[n];
-
-        if (n > 0)
+        if (n == 0)
         {
-            int curBlock = 0;
-            blockStartList.Add(0);
-            instrToBlock[0] = 0;
-            if (instrs[0].Op == IrOp.Label)
-                labelToInstr[instrs[0].Src0] = 0;
-
-            for (int i = 1; i < n; i++)
+            return new CfgInfo
             {
-                var prevOp = instrs[i - 1].Op;
-                var op = instrs[i].Op;
-                if (op == IrOp.Label || IsTerminator(prevOp))
-                {
-                    blockEndList.Add(i - 1);
-                    curBlock++;
-                    blockStartList.Add(i);
-                }
-                instrToBlock[i] = curBlock;
-                if (op == IrOp.Label)
-                    labelToInstr[instrs[i].Src0] = i;
-            }
-            blockEndList.Add(n - 1);
+                BlockCount = 0,
+                RpoCount = 0,
+                HasDominators = needDominators,
+                BlockStart = Array.Empty<int>(),
+                BlockEnd = Array.Empty<int>(),
+                InstrToBlock = Array.Empty<int>(),
+                LabelToBlock = Array.Empty<int>(),
+                SuccOffsets = Array.Empty<int>(),
+                SuccEdges = Array.Empty<int>(),
+                PredOffsets = Array.Empty<int>(),
+                PredEdges = Array.Empty<int>(),
+                Reachable = Array.Empty<bool>(),
+                Rpo = Array.Empty<int>(),
+                RpoIndex = Array.Empty<int>(),
+                Idom = Array.Empty<int>(),
+                DomChildHead = Array.Empty<int>(),
+                DomChildNext = Array.Empty<int>(),
+            };
         }
 
-        int bCount = blockStartList.Count;
-        var labelToBlock = new int[fn.LabelCount];
-        for (int l = 0; l < fn.LabelCount; l++)
-            labelToBlock[l] = labelToInstr[l] >= 0 ? instrToBlock[labelToInstr[l]] : -1;
+        // Count basic blocks in a fast scan so all per-block arrays are rented at exact bCount size.
+        int bCount = 1;
+        for (int i = 1; i < n; i++)
+        {
+            if (instrs[i].Op == IrOp.Label || IsTerminator(instrs[i - 1].Op))
+                bCount++;
+        }
 
-        var succs = new List<int>[bCount];
-        var preds = new List<int>[bCount];
+        var blockStart = ArrayPool<int>.Shared.Rent(bCount);
+        var blockEnd = ArrayPool<int>.Shared.Rent(bCount);
+        var instrToBlock = ArrayPool<int>.Shared.Rent(n);
+        var labelToBlock = labelCount > 0 ? ArrayPool<int>.Shared.Rent(labelCount) : Array.Empty<int>();
+        if (labelCount > 0) labelToBlock.AsSpan(0, labelCount).Fill(-1);
+
+        int curBlock = 0;
+        blockStart[0] = 0;
+        instrToBlock[0] = 0;
+        if (instrs[0].Op == IrOp.Label)
+            labelToBlock[instrs[0].Src0] = 0;
+
+        for (int i = 1; i < n; i++)
+        {
+            var prevOp = instrs[i - 1].Op;
+            var op = instrs[i].Op;
+            if (op == IrOp.Label || IsTerminator(prevOp))
+            {
+                blockEnd[curBlock] = i - 1;
+                curBlock++;
+                blockStart[curBlock] = i;
+            }
+            instrToBlock[i] = curBlock;
+            if (op == IrOp.Label)
+                labelToBlock[instrs[i].Src0] = curBlock;
+        }
+        blockEnd[curBlock] = n - 1;
+
+        var succOffsets = ArrayPool<int>.Shared.Rent(bCount + 1);
+        var predOffsets = needDominators ? ArrayPool<int>.Shared.Rent(bCount + 1) : Array.Empty<int>();
+        var inDeg = needDominators ? ArrayPool<int>.Shared.Rent(bCount) : Array.Empty<int>();
+        if (needDominators) inDeg.AsSpan(0, bCount).Clear();
+
+        int[]? switchSeen = null;
+        int totalEdges = 0;
+        var switchTables = fn.SwitchTables;
+
+        // Pass 1: count deduplicated out-degrees (and in-degrees if needDominators).
+        succOffsets[0] = 0;
         for (int b = 0; b < bCount; b++)
         {
-            succs[b] = new List<int>(2);
-            preds[b] = new List<int>(2);
-        }
-
-        void AddEdge(int from, int to)
-        {
-            if (to < 0 || to >= bCount) return;
-            if (!succs[from].Contains(to))
-            {
-                succs[from].Add(to);
-                preds[to].Add(from);
-            }
-        }
-
-        for (int b = 0; b < bCount; b++)
-        {
-            var term = instrs[blockEndList[b]];
+            ref readonly var term = ref instrs[blockEnd[b]];
+            int deg = 0;
             switch (term.Op)
             {
                 case IrOp.Return:
@@ -2358,94 +2923,243 @@ internal static class IrOptimizer
                 case IrOp.TailCallLocal:
                     break;
                 case IrOp.Jump:
-                    AddEdge(b, labelToBlock[term.Src0]);
+                {
+                    int to = (uint)term.Src0 < (uint)labelCount ? labelToBlock[term.Src0] : -1;
+                    if ((uint)to < (uint)bCount)
+                    {
+                        deg = 1;
+                        if (needDominators) inDeg[to]++;
+                    }
                     break;
+                }
                 case IrOp.BranchIfTrue:
                 case IrOp.BranchIfFalse:
-                    if (b + 1 < bCount) AddEdge(b, b + 1);
-                    AddEdge(b, labelToBlock[term.Src1]);
+                {
+                    int fall = b + 1 < bCount ? b + 1 : -1;
+                    int to = (uint)term.Src1 < (uint)labelCount ? labelToBlock[term.Src1] : -1;
+                    if (fall >= 0)
+                    {
+                        deg++;
+                        if (needDominators) inDeg[fall]++;
+                    }
+                    if ((uint)to < (uint)bCount && to != fall)
+                    {
+                        deg++;
+                        if (needDominators) inDeg[to]++;
+                    }
                     break;
+                }
                 case IrOp.Switch:
                 {
-                    var tbl = fn.SwitchTables[term.Aux];
-                    AddEdge(b, labelToBlock[tbl.DefaultLabel]);
-                    for (int t = 0; t < tbl.TargetLabels.Length; t++)
-                        AddEdge(b, labelToBlock[tbl.TargetLabels[t]]);
+                    if (switchSeen is null)
+                    {
+                        switchSeen = ArrayPool<int>.Shared.Rent(bCount);
+                        switchSeen.AsSpan(0, bCount).Clear();
+                    }
+                    int stamp = b + 1;
+                    var tbl = switchTables![term.Aux];
+                    int defTo = (uint)tbl.DefaultLabel < (uint)labelCount ? labelToBlock[tbl.DefaultLabel] : -1;
+                    if ((uint)defTo < (uint)bCount && switchSeen[defTo] != stamp)
+                    {
+                        switchSeen[defTo] = stamp;
+                        deg++;
+                        if (needDominators) inDeg[defTo]++;
+                    }
+                    var targets = tbl.TargetLabels;
+                    for (int t = 0; t < targets.Length; t++)
+                    {
+                        int tl = targets[t];
+                        int to = (uint)tl < (uint)labelCount ? labelToBlock[tl] : -1;
+                        if ((uint)to < (uint)bCount && switchSeen[to] != stamp)
+                        {
+                            switchSeen[to] = stamp;
+                            deg++;
+                            if (needDominators) inDeg[to]++;
+                        }
+                    }
                     break;
                 }
                 default:
-                    if (b + 1 < bCount) AddEdge(b, b + 1);
+                    if (b + 1 < bCount)
+                    {
+                        deg = 1;
+                        if (needDominators) inDeg[b + 1]++;
+                    }
+                    break;
+            }
+            totalEdges += deg;
+            succOffsets[b + 1] = totalEdges;
+        }
+
+        var succEdges = totalEdges > 0 ? ArrayPool<int>.Shared.Rent(totalEdges) : Array.Empty<int>();
+        var predEdges = (needDominators && totalEdges > 0) ? ArrayPool<int>.Shared.Rent(totalEdges) : Array.Empty<int>();
+
+        if (needDominators)
+        {
+            int pAcc = 0;
+            predOffsets[0] = 0;
+            for (int b = 0; b < bCount; b++)
+            {
+                int d = inDeg[b];
+                inDeg[b] = pAcc; // reuse inDeg as pred write cursor!
+                pAcc += d;
+                predOffsets[b + 1] = pAcc;
+            }
+        }
+
+        // Pass 2: populate CSR SuccEdges (and PredEdges if needDominators).
+        for (int b = 0; b < bCount; b++)
+        {
+            ref readonly var term = ref instrs[blockEnd[b]];
+            int sPos = succOffsets[b];
+            switch (term.Op)
+            {
+                case IrOp.Return:
+                case IrOp.Trap:
+                case IrOp.TailCallLocal:
+                    break;
+                case IrOp.Jump:
+                {
+                    int to = (uint)term.Src0 < (uint)labelCount ? labelToBlock[term.Src0] : -1;
+                    if ((uint)to < (uint)bCount)
+                    {
+                        succEdges[sPos++] = to;
+                        if (needDominators) predEdges[inDeg[to]++] = b;
+                    }
+                    break;
+                }
+                case IrOp.BranchIfTrue:
+                case IrOp.BranchIfFalse:
+                {
+                    int fall = b + 1 < bCount ? b + 1 : -1;
+                    int to = (uint)term.Src1 < (uint)labelCount ? labelToBlock[term.Src1] : -1;
+                    if (fall >= 0)
+                    {
+                        succEdges[sPos++] = fall;
+                        if (needDominators) predEdges[inDeg[fall]++] = b;
+                    }
+                    if ((uint)to < (uint)bCount && to != fall)
+                    {
+                        succEdges[sPos++] = to;
+                        if (needDominators) predEdges[inDeg[to]++] = b;
+                    }
+                    break;
+                }
+                case IrOp.Switch:
+                {
+                    int stamp = -(b + 1); // disjoint from Pass 1 positive stamps
+                    var tbl = switchTables![term.Aux];
+                    int defTo = (uint)tbl.DefaultLabel < (uint)labelCount ? labelToBlock[tbl.DefaultLabel] : -1;
+                    if ((uint)defTo < (uint)bCount && switchSeen![defTo] != stamp)
+                    {
+                        switchSeen[defTo] = stamp;
+                        succEdges[sPos++] = defTo;
+                        if (needDominators) predEdges[inDeg[defTo]++] = b;
+                    }
+                    var targets = tbl.TargetLabels;
+                    for (int t = 0; t < targets.Length; t++)
+                    {
+                        int tl = targets[t];
+                        int to = (uint)tl < (uint)labelCount ? labelToBlock[tl] : -1;
+                        if ((uint)to < (uint)bCount && switchSeen![to] != stamp)
+                        {
+                            switchSeen[to] = stamp;
+                            succEdges[sPos++] = to;
+                            if (needDominators) predEdges[inDeg[to]++] = b;
+                        }
+                    }
+                    break;
+                }
+                default:
+                    if (b + 1 < bCount)
+                    {
+                        int to = b + 1;
+                        succEdges[sPos++] = to;
+                        if (needDominators) predEdges[inDeg[to]++] = b;
+                    }
                     break;
             }
         }
 
-        // Iterative DFS for Reverse Post-Order & reachability from block 0
-        var reachable = new bool[bCount];
-        var post = new List<int>(bCount);
-        if (bCount > 0)
-        {
-            var stackNode = new int[bCount];
-            var stackEdge = new int[bCount];
-            int sp = 0;
-            reachable[0] = true;
-            stackNode[sp] = 0;
-            stackEdge[sp] = 0;
-            sp++;
+        if (switchSeen is not null) ArrayPool<int>.Shared.Return(switchSeen, clearArray: false);
+        if (inDeg.Length > 0) ArrayPool<int>.Shared.Return(inDeg, clearArray: false);
 
-            while (sp > 0)
+        // Iterative DFS for Reverse Post-Order & reachability from block 0
+        var reachable = ArrayPool<bool>.Shared.Rent(bCount);
+        reachable.AsSpan(0, bCount).Clear();
+        var rpo = needDominators ? ArrayPool<int>.Shared.Rent(bCount) : Array.Empty<int>();
+        int rpoCount = 0;
+
+        var stackNode = ArrayPool<int>.Shared.Rent(bCount);
+        var stackEdge = ArrayPool<int>.Shared.Rent(bCount);
+        int sp = 0;
+        reachable[0] = true;
+        stackNode[sp] = 0;
+        stackEdge[sp] = succOffsets[0];
+        sp++;
+
+        while (sp > 0)
+        {
+            int u = stackNode[sp - 1];
+            int ei = stackEdge[sp - 1];
+            int eEnd = succOffsets[u + 1];
+            if (ei < eEnd)
             {
-                int u = stackNode[sp - 1];
-                int ei = stackEdge[sp - 1];
-                var sList = succs[u];
-                if (ei < sList.Count)
+                stackEdge[sp - 1] = ei + 1;
+                int v = succEdges[ei];
+                if (!reachable[v])
                 {
-                    stackEdge[sp - 1] = ei + 1;
-                    int v = sList[ei];
-                    if (!reachable[v])
-                    {
-                        reachable[v] = true;
-                        stackNode[sp] = v;
-                        stackEdge[sp] = 0;
-                        sp++;
-                    }
+                    reachable[v] = true;
+                    stackNode[sp] = v;
+                    stackEdge[sp] = succOffsets[v];
+                    sp++;
                 }
-                else
-                {
-                    post.Add(u);
-                    sp--;
-                }
+            }
+            else
+            {
+                if (needDominators) rpo[rpoCount++] = u;
+                sp--;
             }
         }
 
-        int rpoCount = post.Count;
-        var rpo = new int[rpoCount];
-        var rpoIndex = new int[bCount];
-        Array.Fill(rpoIndex, -1);
-        for (int i = 0; i < rpoCount; i++)
+        ArrayPool<int>.Shared.Return(stackNode, clearArray: false);
+        ArrayPool<int>.Shared.Return(stackEdge, clearArray: false);
+
+        if (!needDominators)
         {
-            int b = post[rpoCount - 1 - i];
-            rpo[i] = b;
-            rpoIndex[b] = i;
+            return new CfgInfo
+            {
+                BlockCount = bCount,
+                RpoCount = 0,
+                HasDominators = false,
+                BlockStart = blockStart,
+                BlockEnd = blockEnd,
+                InstrToBlock = instrToBlock,
+                LabelToBlock = labelToBlock,
+                SuccOffsets = succOffsets,
+                SuccEdges = succEdges,
+                PredOffsets = Array.Empty<int>(),
+                PredEdges = Array.Empty<int>(),
+                Reachable = reachable,
+                Rpo = Array.Empty<int>(),
+                RpoIndex = Array.Empty<int>(),
+                Idom = Array.Empty<int>(),
+                DomChildHead = Array.Empty<int>(),
+                DomChildNext = Array.Empty<int>(),
+            };
         }
+
+        // Reverse post-order in-place to get RPO
+        rpo.AsSpan(0, rpoCount).Reverse();
+        var rpoIndex = ArrayPool<int>.Shared.Rent(bCount);
+        rpoIndex.AsSpan(0, bCount).Fill(-1);
+        for (int i = 0; i < rpoCount; i++)
+            rpoIndex[rpo[i]] = i;
 
         // Cooper-Harvey-Kennedy iterative dominators
-        var idom = new int[bCount];
-        Array.Fill(idom, -1);
-        if (bCount > 0)
-            idom[0] = 0;
-
-        int Intersect(int b1, int b2)
-        {
-            int f1 = b1, f2 = b2;
-            while (f1 != f2)
-            {
-                while (rpoIndex[f1] > rpoIndex[f2])
-                    f1 = idom[f1];
-                while (rpoIndex[f2] > rpoIndex[f1])
-                    f2 = idom[f2];
-            }
-            return f1;
-        }
+        var idom = ArrayPool<int>.Shared.Rent(bCount);
+        idom.AsSpan(0, bCount).Fill(-1);
+        idom[0] = 0;
 
         bool domChanged = true;
         while (domChanged)
@@ -2455,13 +3169,27 @@ internal static class IrOptimizer
             {
                 int b = rpo[r];
                 int newIdom = -1;
-                var pList = preds[b];
-                for (int i = 0; i < pList.Count; i++)
+                int pStart = predOffsets[b];
+                int pEnd = predOffsets[b + 1];
+                for (int pi = pStart; pi < pEnd; pi++)
                 {
-                    int p = pList[i];
+                    int p = predEdges[pi];
                     if (idom[p] >= 0)
                     {
-                        newIdom = newIdom < 0 ? p : Intersect(p, newIdom);
+                        if (newIdom < 0)
+                        {
+                            newIdom = p;
+                        }
+                        else
+                        {
+                            int f1 = p, f2 = newIdom;
+                            while (f1 != f2)
+                            {
+                                while (rpoIndex[f1] > rpoIndex[f2]) f1 = idom[f1];
+                                while (rpoIndex[f2] > rpoIndex[f1]) f2 = idom[f2];
+                            }
+                            newIdom = f1;
+                        }
                     }
                 }
                 if (newIdom >= 0 && idom[b] != newIdom)
@@ -2472,34 +3200,227 @@ internal static class IrOptimizer
             }
         }
 
-        var domChildren = new List<int>[bCount];
-        for (int b = 0; b < bCount; b++)
-            domChildren[b] = new List<int>(2);
-        for (int b = 1; b < bCount; b++)
+        // Build intrusive singly-linked dominator children lists in ascending block order
+        var domChildHead = ArrayPool<int>.Shared.Rent(bCount);
+        var domChildNext = ArrayPool<int>.Shared.Rent(bCount);
+        domChildHead.AsSpan(0, bCount).Fill(-1);
+        domChildNext.AsSpan(0, bCount).Fill(-1);
+        for (int b = bCount - 1; b >= 1; b--)
         {
-            if (idom[b] >= 0)
-                domChildren[idom[b]].Add(b);
+            int p = idom[b];
+            if (p >= 0)
+            {
+                domChildNext[b] = domChildHead[p];
+                domChildHead[p] = b;
+            }
         }
 
         return new CfgInfo
         {
             BlockCount = bCount,
-            BlockStart = blockStartList.ToArray(),
-            BlockEnd = blockEndList.ToArray(),
+            RpoCount = rpoCount,
+            HasDominators = true,
+            BlockStart = blockStart,
+            BlockEnd = blockEnd,
             InstrToBlock = instrToBlock,
             LabelToBlock = labelToBlock,
-            Succs = succs,
-            Preds = preds,
+            SuccOffsets = succOffsets,
+            SuccEdges = succEdges,
+            PredOffsets = predOffsets,
+            PredEdges = predEdges,
             Reachable = reachable,
             Rpo = rpo,
             RpoIndex = rpoIndex,
             Idom = idom,
-            DomChildren = domChildren,
+            DomChildHead = domChildHead,
+            DomChildNext = domChildNext,
         };
     }
 
+    private static bool HasAnyBackwardEdge(MutableFunction fn)
+    {
+        int labelCount = fn.LabelCount;
+        if (labelCount <= 0)
+            return false;
+        if (labelCount > 256)
+            return true;
+
+        Span<ulong> seen = stackalloc ulong[4];
+        seen.Clear();
+        var instrs = fn.Instrs;
+        int n = fn.InstrCount;
+        var switchTables = fn.SwitchTables;
+        for (int i = 0; i < n; i++)
+        {
+            ref readonly var ins = ref instrs[i];
+            switch (ins.Op)
+            {
+                case IrOp.Label:
+                    seen[ins.Src0 >> 6] |= 1UL << (ins.Src0 & 63);
+                    break;
+                case IrOp.Jump:
+                    if ((seen[ins.Src0 >> 6] & (1UL << (ins.Src0 & 63))) != 0)
+                        return true;
+                    break;
+                case IrOp.BranchIfTrue:
+                case IrOp.BranchIfFalse:
+                    if ((seen[ins.Src1 >> 6] & (1UL << (ins.Src1 & 63))) != 0)
+                        return true;
+                    break;
+                case IrOp.Switch:
+                {
+                    var tbl = switchTables![ins.Aux];
+                    if ((seen[tbl.DefaultLabel >> 6] & (1UL << (tbl.DefaultLabel & 63))) != 0)
+                        return true;
+                    var targets = tbl.TargetLabels;
+                    for (int t = 0; t < targets.Length; t++)
+                    {
+                        int tl = targets[t];
+                        if ((seen[tl >> 6] & (1UL << (tl & 63))) != 0)
+                            return true;
+                    }
+                    break;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static bool TryCanonicalizeOutOfOrderCfg(MutableFunction fn, ref CfgInfo cfg)
+    {
+        int bCount = cfg.BlockCount;
+        if (bCount < 2)
+            return false;
+
+        // By dominator-tree transitivity, some dominating block appears linearly after a dominated block
+        // iff some reachable block b > 0 has Idom[b] > b.
+        bool hasOutOfOrderDom = false;
+        for (int b = 1; b < bCount; b++)
+        {
+            if (cfg.Reachable[b] && cfg.Idom[b] > b)
+            {
+                hasOutOfOrderDom = true;
+                break;
+            }
+        }
+        if (!hasOutOfOrderDom)
+            return false;
+
+        var instrs = fn.Instrs;
+        var order = ArrayPool<int>.Shared.Rent(bCount);
+        var blockLabel = ArrayPool<int>.Shared.Rent(bCount);
+        var lastNonNopIdx = ArrayPool<int>.Shared.Rent(bCount);
+        var needsInsertedLabel = ArrayPool<bool>.Shared.Rent(bCount);
+        var newInstrs = ArrayPool<IrInstruction>.Shared.Rent(fn.InstrCount + 16);
+        int newCount = 0;
+
+        try
+        {
+            needsInsertedLabel.AsSpan(0, bCount).Clear();
+            int orderLen = 0;
+            for (int r = 0; r < cfg.RpoCount; r++)
+                order[orderLen++] = cfg.Rpo[r];
+            for (int b = 0; b < bCount; b++)
+            {
+                if (!cfg.Reachable[b])
+                    order[orderLen++] = b;
+            }
+
+            for (int b = 0; b < bCount; b++)
+            {
+                int bs = cfg.BlockStart[b];
+                int be = cfg.BlockEnd[b];
+                blockLabel[b] = instrs[bs].Op == IrOp.Label ? instrs[bs].Src0 : -1;
+                int last = -1;
+                for (int k = be; k >= bs; k--)
+                {
+                    if (instrs[k].Op != IrOp.Nop)
+                    {
+                        last = k;
+                        break;
+                    }
+                }
+                lastNonNopIdx[b] = last;
+            }
+
+            // Allocate explicit labels for any fallthrough targets that are no longer adjacent after reordering
+            for (int idx = 0; idx < orderLen; idx++)
+            {
+                int b = order[idx];
+                int lastIdx = lastNonNopIdx[b];
+                bool endsUncond = lastIdx >= 0 && IsUnconditionalTerminator(instrs[lastIdx].Op);
+                if (!endsUncond && b + 1 < bCount)
+                {
+                    int nextBlock = idx + 1 < orderLen ? order[idx + 1] : -1;
+                    if (nextBlock != b + 1 && blockLabel[b + 1] < 0)
+                    {
+                        blockLabel[b + 1] = fn.AllocLabel();
+                        needsInsertedLabel[b + 1] = true;
+                    }
+                }
+            }
+
+            for (int idx = 0; idx < orderLen; idx++)
+            {
+                int b = order[idx];
+                if (needsInsertedLabel[b])
+                {
+                    AppendInstr(ref newInstrs, ref newCount, new IrInstruction
+                    {
+                        Op = IrOp.Label,
+                        ResultType = IrType.Void,
+                        Dest = -1,
+                        Src0 = blockLabel[b],
+                    });
+                }
+
+                int bs = cfg.BlockStart[b];
+                int be = cfg.BlockEnd[b];
+                int lastIdx = lastNonNopIdx[b];
+                int nextBlock = idx + 1 < orderLen ? order[idx + 1] : -1;
+                bool elideTrailingJump = lastIdx >= 0
+                    && instrs[lastIdx].Op == IrOp.Jump
+                    && nextBlock >= 0
+                    && blockLabel[nextBlock] == instrs[lastIdx].Src0;
+
+                for (int i = bs; i <= be; i++)
+                {
+                    if (instrs[i].Op == IrOp.Nop)
+                        continue;
+                    if (elideTrailingJump && i == lastIdx)
+                        continue;
+                    AppendInstr(ref newInstrs, ref newCount, in instrs[i]);
+                }
+
+                bool endsUncond = lastIdx >= 0 && IsUnconditionalTerminator(instrs[lastIdx].Op);
+                if (!endsUncond && b + 1 < bCount && nextBlock != b + 1)
+                {
+                    AppendInstr(ref newInstrs, ref newCount, new IrInstruction
+                    {
+                        Op = IrOp.Jump,
+                        ResultType = IrType.Void,
+                        Dest = -1,
+                        Src0 = blockLabel[b + 1],
+                    });
+                }
+            }
+
+            fn.ReplaceInstrs(newInstrs, newCount);
+            newInstrs = Array.Empty<IrInstruction>();
+            return true;
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(order, clearArray: false);
+            ArrayPool<int>.Shared.Return(blockLabel, clearArray: false);
+            ArrayPool<int>.Shared.Return(lastNonNopIdx, clearArray: false);
+            ArrayPool<bool>.Shared.Return(needsInsertedLabel, clearArray: false);
+            if (newInstrs.Length > 0) ArrayPool<IrInstruction>.Shared.Return(newInstrs, clearArray: false);
+        }
+    }
+
     // =========================================================================
-    // Pass 5: Scoped Dominator-Tree GVN & Safe Load CSE
+    // Pass 5: Scoped Dominator-Tree GVN & Safe Load CSE (Pooled Bucket-Chained)
     // =========================================================================
 
     private readonly struct ExprKey : IEquatable<ExprKey>
@@ -2521,22 +3442,47 @@ internal static class IrOptimizer
             Imm = imm;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool Equals(ExprKey other)
             => Op == other.Op && S0 == other.S0 && S1 == other.S1 && S2 == other.S2 && Aux == other.Aux && Imm == other.Imm;
 
         public override bool Equals(object? obj) => obj is ExprKey other && Equals(other);
 
-        public override int GetHashCode()
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public int FastHash()
         {
-            var hc = new HashCode();
-            hc.Add((byte)Op);
-            hc.Add(S0);
-            hc.Add(S1);
-            hc.Add(S2);
-            hc.Add(Aux);
-            hc.Add(Imm);
-            return hc.ToHashCode();
+            unchecked
+            {
+                uint h = ((uint)Op + 1u) * 2654435761u;
+                h = (h ^ (uint)S0) * 2246822519u;
+                h = (h ^ (uint)S1) * 3266489917u;
+                h = (h ^ (uint)S2) * 668265263u;
+                h = (h ^ (uint)Aux) * 374761393u;
+                h = (h ^ (uint)Imm) * 2246822519u;
+                h = (h ^ (uint)((ulong)Imm >> 32)) * 3266489917u;
+                h ^= h >> 16;
+                return (int)h;
+            }
         }
+
+        public override int GetHashCode() => FastHash();
+    }
+
+    private struct DomNode
+    {
+        public ExprKey Key;
+        public int ValId;
+        public int DefIdx;
+        public int Hash;
+        public int Next;
+    }
+
+    private struct LoadNode
+    {
+        public ExprKey Key;
+        public int ValId;
+        public int Hash;
+        public int Next;
     }
 
     private readonly struct WindowKey : IEquatable<WindowKey>
@@ -2560,159 +3506,253 @@ internal static class IrOptimizer
         public readonly int ValId;
         public readonly int ByteLen;
         public readonly int Writable;
+        public readonly int DefIdx;
 
-        public WindowEntry(int valId, int byteLen, int writable)
+        public WindowEntry(int valId, int byteLen, int writable, int defIdx)
         {
             ValId = valId;
             ByteLen = byteLen;
             Writable = writable;
+            DefIdx = defIdx;
         }
     }
 
-    private static bool RunGvnAndLoadCse(MutableFunction fn)
+    private static bool RunGvnAndLoadCse(MutableFunction fn, ref CfgInfo cfg)
     {
-        if (fn.Instrs.Count < 2)
+        if (fn.InstrCount < 2 || cfg.BlockCount == 0)
             return false;
 
-        var cfg = BuildCfg(fn);
-        if (cfg.BlockCount == 0)
-            return false;
+        int n = fn.InstrCount;
+        int valCount = fn.ValueCount;
+        int bucketCap = NextPowerOfTwo(Math.Max(32, Math.Min(n * 2, 8192)));
+        int bucketMask = bucketCap - 1;
 
-        var alias = CreateIdentityAlias(fn.ValueTypes.Count);
-        var domTable = new Dictionary<ExprKey, int>(64);
-        var domUndo = new Stack<(ExprKey Key, int PrevVal, bool HadPrev)>(64);
-        var winTable = new Dictionary<WindowKey, List<WindowEntry>>(8);
-        var winUndo = new Stack<WindowKey>(16);
-        var localLoadTable = new Dictionary<ExprKey, int>(16);
+        var domBuckets = ArrayPool<int>.Shared.Rent(bucketCap);
+        domBuckets.AsSpan(0, bucketCap).Fill(-1);
+        var domNodes = ArrayPool<DomNode>.Shared.Rent(n);
+        int domNodeCount = 0;
+
+        int[]? alias = null;
+        int[]? loadBuckets = null;
+        LoadNode[]? loadNodes = null;
+        int loadNodeCount = 0;
+        const int LoadBucketCap = 64;
+        const int LoadBucketMask = LoadBucketCap - 1;
+
+        Dictionary<WindowKey, List<WindowEntry>>? winTable = null;
+        Stack<WindowKey>? winUndo = null;
+
         bool changed = false;
+        var instrs = fn.Instrs;
+        var callArgs = fn.CallArgs;
+        bool isVoid = fn.IsVoidReturn;
+        var blockStart = cfg.BlockStart;
+        var blockEnd = cfg.BlockEnd;
+        var domChildHead = cfg.DomChildHead;
+        var domChildNext = cfg.DomChildNext;
 
-        void VisitBlock(int b)
+        try
         {
-            int domMark = domUndo.Count;
-            int winMark = winUndo.Count;
-            localLoadTable.Clear();
-
-            int start = cfg.BlockStart[b];
-            int end = cfg.BlockEnd[b];
-            for (int i = start; i <= end; i++)
+            void ClearLocalLoads()
             {
-                var ins = fn.Instrs[i];
-                if (ins.Op is IrOp.Nop or IrOp.Label)
-                    continue;
-
-                ins = RewriteOperands(in ins, alias, fn.IsVoidReturn, fn.CallArgs);
-                fn.Instrs[i] = ins;
-
-                if (MayMutateBufferMemory(ins.Op))
+                if (loadNodeCount > 0)
                 {
-                    localLoadTable.Clear();
-                    continue;
+                    for (int k = 0; k < loadNodeCount; k++)
+                        loadBuckets![loadNodes![k].Hash & LoadBucketMask] = -1;
+                    loadNodeCount = 0;
                 }
+            }
 
-                if (ins.Dest < 0)
-                    continue;
-
-                // Dominating stronger CheckBufWindow CSE
-                if (ins.Op == IrOp.CheckBufWindow)
+            void RecordAlias(int dest, int target)
+            {
+                if (alias is null)
                 {
-                    var wk = new WindowKey(ins.Aux, ins.Src0);
-                    int len = (int)ins.Imm;
-                    int rw = ins.Src1;
-                    if (winTable.TryGetValue(wk, out var entries))
+                    alias = ArrayPool<int>.Shared.Rent(valCount);
+                    FillIdentityAlias(alias, valCount);
+                }
+                alias[dest] = target;
+                changed = true;
+            }
+
+            void VisitBlock(int b)
+            {
+                int domMark = domNodeCount;
+                int winMark = winUndo?.Count ?? 0;
+                ClearLocalLoads();
+
+                int start = blockStart[b];
+                int end = blockEnd[b];
+                for (int i = start; i <= end; i++)
+                {
+                    var ins = instrs[i];
+                    if (ins.Op is IrOp.Nop or IrOp.Label)
+                        continue;
+
+                    if (changed)
                     {
-                        for (int e = 0; e < entries.Count; e++)
+                        ins = RewriteOperands(in ins, alias!, valCount, isVoid, callArgs);
+                        instrs[i] = ins;
+                    }
+
+                    if (MayMutateBufferMemory(ins.Op))
+                    {
+                        ClearLocalLoads();
+                        continue;
+                    }
+
+                    if (ins.Dest < 0)
+                        continue;
+
+                    // Dominating stronger CheckBufWindow CSE
+                    if (ins.Op == IrOp.CheckBufWindow)
+                    {
+                        winTable ??= new Dictionary<WindowKey, List<WindowEntry>>(8);
+                        winUndo ??= new Stack<WindowKey>(16);
+                        var wk = new WindowKey(ins.Aux, ins.Src0);
+                        int len = (int)ins.Imm;
+                        int rw = ins.Src1;
+                        if (winTable.TryGetValue(wk, out var entries))
                         {
-                            if (entries[e].ByteLen >= len && entries[e].Writable >= rw)
+                            for (int e = 0; e < entries.Count; e++)
                             {
-                                alias[ins.Dest] = entries[e].ValId;
-                                fn.Instrs[i] = default;
-                                changed = true;
-                                goto NextInstr;
+                                if (entries[e].DefIdx < i && entries[e].ByteLen >= len && entries[e].Writable >= rw)
+                                {
+                                    RecordAlias(ins.Dest, entries[e].ValId);
+                                    instrs[i] = NopInstr;
+                                    goto NextInstr;
+                                }
                             }
                         }
+                        else
+                        {
+                            entries = new List<WindowEntry>(2);
+                            winTable[wk] = entries;
+                        }
+                        entries.Add(new WindowEntry(ins.Dest, len, rw, i));
+                        winUndo.Push(wk);
+                        continue;
                     }
-                    else
+
+                    // Intra-block BufLoad* / WindowLoad* CSE (cleared on any buffer write or call)
+                    if (IsBufLoad(ins.Op) || IsWindowLoad(ins.Op))
                     {
-                        entries = new List<WindowEntry>(2);
-                        winTable[wk] = entries;
+                        if (loadBuckets is null)
+                        {
+                            loadBuckets = ArrayPool<int>.Shared.Rent(LoadBucketCap);
+                            loadBuckets.AsSpan(0, LoadBucketCap).Fill(-1);
+                            loadNodes = ArrayPool<LoadNode>.Shared.Rent(32);
+                        }
+                        var lk = new ExprKey(ins.Op, ins.Src0, 0, 0, ins.Aux, ins.Imm);
+                        int lh = lk.FastHash();
+                        int lb = lh & LoadBucketMask;
+                        int existingLoad = -1;
+                        var lNodes = loadNodes!;
+                        for (int slot = loadBuckets[lb]; slot >= 0; slot = lNodes[slot].Next)
+                        {
+                            if (lNodes[slot].Hash == lh && lNodes[slot].Key.Equals(lk))
+                            {
+                                existingLoad = lNodes[slot].ValId;
+                                break;
+                            }
+                        }
+                        if (existingLoad >= 0)
+                        {
+                            RecordAlias(ins.Dest, existingLoad);
+                            instrs[i] = NopInstr;
+                        }
+                        else
+                        {
+                            if (loadNodeCount == loadNodes!.Length)
+                            {
+                                var next = ArrayPool<LoadNode>.Shared.Rent(loadNodes.Length * 2);
+                                Array.Copy(loadNodes, next, loadNodeCount);
+                                ArrayPool<LoadNode>.Shared.Return(loadNodes, clearArray: false);
+                                loadNodes = next;
+                            }
+                            int slot = loadNodeCount++;
+                            loadNodes[slot] = new LoadNode { Key = lk, ValId = ins.Dest, Hash = lh, Next = loadBuckets[lb] };
+                            loadBuckets[lb] = slot;
+                        }
+                        continue;
                     }
-                    entries.Add(new WindowEntry(ins.Dest, len, rw));
-                    winUndo.Push(wk);
-                    continue;
+
+                    // Dominator-scoped GVN for pure ops, BufLen, immutable DataLoad*, and Div/Rem (dominated identical div cannot trap!)
+                    if (IsPureTrapFree(ins.Op)
+                        || ins.Op == IrOp.BufLen
+                        || IsDataLoad(ins.Op)
+                        || ins.Op is IrOp.DivSI32 or IrOp.RemSI32 or IrOp.DivUI32 or IrOp.RemUI32
+                            or IrOp.DivSI64 or IrOp.RemSI64 or IrOp.DivUI64 or IrOp.RemUI64)
+                    {
+                        var ek = MakeCanonicalExprKey(in ins);
+                        int hash = ek.FastHash();
+                        int bIdx = hash & bucketMask;
+                        int matchSlot = -1;
+                        for (int slot = domBuckets[bIdx]; slot >= 0; slot = domNodes[slot].Next)
+                        {
+                            if (domNodes[slot].Hash == hash && domNodes[slot].Key.Equals(ek))
+                            {
+                                matchSlot = slot;
+                                break;
+                            }
+                        }
+                        if (matchSlot >= 0 && domNodes[matchSlot].DefIdx < i)
+                        {
+                            RecordAlias(ins.Dest, domNodes[matchSlot].ValId);
+                            instrs[i] = NopInstr;
+                        }
+                        else
+                        {
+                            // Push at head of bucket chain (either brand-new, or shadowing an out-of-order dominating entry
+                            // whose DefIdx >= i so descendants linearly after i reuse this definition; unwinding restores previous head).
+                            int newSlot = domNodeCount++;
+                            domNodes[newSlot] = new DomNode { Key = ek, ValId = ins.Dest, DefIdx = i, Hash = hash, Next = domBuckets[bIdx] };
+                            domBuckets[bIdx] = newSlot;
+                        }
+                    }
+
+                NextInstr:;
                 }
 
-                // Intra-block BufLoad* / WindowLoad* CSE (cleared on any buffer write or call)
-                if (IsBufLoad(ins.Op) || IsWindowLoad(ins.Op))
+                // Recurse into dominator children (ascending block order via intrusive list)
+                for (int c = domChildHead[b]; c >= 0; c = domChildNext[c])
+                    VisitBlock(c);
+
+                // Unwind dominator scope in strict LIFO O(entries) time
+                while (domNodeCount > domMark)
                 {
-                    var lk = new ExprKey(ins.Op, ins.Src0, 0, 0, ins.Aux, ins.Imm);
-                    if (localLoadTable.TryGetValue(lk, out int existingLoad))
-                    {
-                        alias[ins.Dest] = existingLoad;
-                        fn.Instrs[i] = default;
-                        changed = true;
-                    }
-                    else
-                    {
-                        localLoadTable[lk] = ins.Dest;
-                    }
-                    continue;
+                    domNodeCount--;
+                    int bIdx = domNodes[domNodeCount].Hash & bucketMask;
+                    domBuckets[bIdx] = domNodes[domNodeCount].Next;
                 }
 
-                // Dominator-scoped GVN for pure ops, BufLen, immutable DataLoad*, and Div/Rem (dominated identical div cannot trap!)
-                if (IsPureTrapFree(ins.Op)
-                    || ins.Op == IrOp.BufLen
-                    || IsDataLoad(ins.Op)
-                    || ins.Op is IrOp.DivSI32 or IrOp.RemSI32 or IrOp.DivUI32 or IrOp.RemUI32
-                        or IrOp.DivSI64 or IrOp.RemSI64 or IrOp.DivUI64 or IrOp.RemUI64)
+                if (winUndo is not null)
                 {
-                    var ek = MakeCanonicalExprKey(in ins);
-                    if (domTable.TryGetValue(ek, out int existing))
+                    while (winUndo.Count > winMark)
                     {
-                        alias[ins.Dest] = existing;
-                        fn.Instrs[i] = default;
-                        changed = true;
-                    }
-                    else
-                    {
-                        domUndo.Push((ek, 0, false));
-                        domTable[ek] = ins.Dest;
+                        var wk = winUndo.Pop();
+                        var list = winTable![wk];
+                        list.RemoveAt(list.Count - 1);
+                        if (list.Count == 0)
+                            winTable.Remove(wk);
                     }
                 }
-
-            NextInstr:;
             }
 
-            // Recurse into dominator children
-            var children = cfg.DomChildren[b];
-            for (int c = 0; c < children.Count; c++)
-                VisitBlock(children[c]);
+            VisitBlock(0);
 
-            // Unwind dominator scope
-            while (domUndo.Count > domMark)
-            {
-                var entry = domUndo.Pop();
-                if (entry.HadPrev)
-                    domTable[entry.Key] = entry.PrevVal;
-                else
-                    domTable.Remove(entry.Key);
-            }
+            if (changed)
+                ApplyAliases(fn, alias!, valCount);
 
-            while (winUndo.Count > winMark)
-            {
-                var wk = winUndo.Pop();
-                var list = winTable[wk];
-                list.RemoveAt(list.Count - 1);
-                if (list.Count == 0)
-                    winTable.Remove(wk);
-            }
+            return changed;
         }
-
-        VisitBlock(0);
-
-        if (changed)
-            ApplyAliases(fn, alias);
-
-        return changed;
+        finally
+        {
+            ArrayPool<int>.Shared.Return(domBuckets, clearArray: false);
+            ArrayPool<DomNode>.Shared.Return(domNodes, clearArray: false);
+            if (alias is not null) ArrayPool<int>.Shared.Return(alias, clearArray: false);
+            if (loadBuckets is not null) ArrayPool<int>.Shared.Return(loadBuckets, clearArray: false);
+            if (loadNodes is not null) ArrayPool<LoadNode>.Shared.Return(loadNodes, clearArray: false);
+        }
     }
 
     private static ExprKey MakeCanonicalExprKey(in IrInstruction ins)
@@ -2759,318 +3799,507 @@ internal static class IrOptimizer
     }
 
     // =========================================================================
-    // Pass 6: Loop-Invariant Code Motion (LICM)
+    // Pass 6: Loop-Invariant Code Motion (LICM) (ArrayPool-backed)
     // =========================================================================
 
-    private static bool RunLicm(MutableFunction fn)
+    private static bool RunLicm(MutableFunction fn, ref CfgInfo cfg)
     {
-        if (fn.LabelCount == 0 || fn.Instrs.Count < 4)
+        int bCount = cfg.BlockCount;
+        int n = fn.InstrCount;
+        if (fn.LabelCount == 0 || n < 4 || bCount < 2)
             return false;
 
-        var cfg = BuildCfg(fn);
-        if (cfg.BlockCount < 2)
-            return false;
+        var instrs = fn.Instrs;
+        var succOffsets = cfg.SuccOffsets;
+        var succEdges = cfg.SuccEdges;
+        var predOffsets = cfg.PredOffsets;
+        var predEdges = cfg.PredEdges;
+        var reachable = cfg.Reachable;
+        int totalEdges = succOffsets[bCount];
 
-        // Discover natural loops keyed by header block
-        var loopsByHeader = new Dictionary<int, HashSet<int>>();
-        for (int b = 0; b < cfg.BlockCount; b++)
+        // Discover natural-loop back-edges into intrusive per-header lists (zero Dictionary/HashSet allocations)
+        var backEdgeHead = ArrayPool<int>.Shared.Rent(bCount);
+        backEdgeHead.AsSpan(0, bCount).Fill(-1);
+        int[]? backEdgeTail = null;
+        int[]? backEdgeNext = null;
+        int backEdgeCount = 0;
+        int headerCount = 0;
+
+        int[]? loopPool = null;
+        int loopPoolCount = 0;
+        int[]? loopHeader = null;
+        int[]? loopStart = null;
+        int[]? loopLen = null;
+        int[]? inLoopStamp = null;
+        int[]? workStack = null;
+
+        bool[]? erasedInstrs = null;
+        int[]? valDefIdx = null;
+        bool[]? writtenLocals = null;
+        bool[]? defInLoop = null;
+        IrInstruction[]? hoistedPool = null;
+        int[]? headerHoistStart = null;
+        int[]? headerHoistLen = null;
+        int[]? headerPreLabel = null;
+        int[]? headerBlockToLoopIdx = null;
+        int[]? labelToLoopIdx = null;
+        IrInstruction[]? newInstrs = null;
+
+        try
         {
-            if (!cfg.Reachable[b]) continue;
-            var succs = cfg.Succs[b];
-            for (int s = 0; s < succs.Count; s++)
+            for (int b = 0; b < bCount; b++)
             {
-                int h = succs[s];
-                if (h > 0 && cfg.Dominates(h, b))
+                if (!reachable[b]) continue;
+                int sStart = succOffsets[b];
+                int sEnd = succOffsets[b + 1];
+                for (int si = sStart; si < sEnd; si++)
                 {
-                    if (!loopsByHeader.TryGetValue(h, out var loopBlocks))
+                    int h = succEdges[si];
+                    if (h > 0 && cfg.Dominates(h, b))
                     {
-                        loopBlocks = new HashSet<int> { h };
-                        loopsByHeader[h] = loopBlocks;
-                    }
-                    // Reverse DFS from back-edge tail b to header h
-                    if (loopBlocks.Add(b))
-                    {
-                        var work = new Stack<int>();
-                        work.Push(b);
-                        while (work.Count > 0)
+                        if (backEdgeTail is null)
                         {
-                            int cur = work.Pop();
-                            var pList = cfg.Preds[cur];
-                            for (int p = 0; p < pList.Count; p++)
-                            {
-                                int pred = pList[p];
-                                if (cfg.Reachable[pred] && loopBlocks.Add(pred))
-                                    work.Push(pred);
-                            }
+                            int cap = Math.Max(totalEdges, 8);
+                            backEdgeTail = ArrayPool<int>.Shared.Rent(cap);
+                            backEdgeNext = ArrayPool<int>.Shared.Rent(cap);
+                        }
+                        if (backEdgeHead[h] < 0) headerCount++;
+                        int idx = backEdgeCount++;
+                        backEdgeTail[idx] = b;
+                        backEdgeNext![idx] = backEdgeHead[h];
+                        backEdgeHead[h] = idx;
+                    }
+                }
+            }
+
+            if (headerCount == 0)
+                return false;
+
+            loopPool = ArrayPool<int>.Shared.Rent(Math.Max(bCount * 2, 16));
+            loopHeader = ArrayPool<int>.Shared.Rent(headerCount);
+            loopStart = ArrayPool<int>.Shared.Rent(headerCount);
+            loopLen = ArrayPool<int>.Shared.Rent(headerCount);
+            inLoopStamp = ArrayPool<int>.Shared.Rent(bCount);
+            inLoopStamp.AsSpan(0, bCount).Clear();
+            workStack = ArrayPool<int>.Shared.Rent(bCount);
+            int stamp = 0;
+            int loopCount = 0;
+
+            void AppendLoopBlock(int blk)
+            {
+                if (loopPoolCount == loopPool.Length)
+                {
+                    var next = ArrayPool<int>.Shared.Rent(loopPool.Length * 2);
+                    Array.Copy(loopPool, next, loopPoolCount);
+                    ArrayPool<int>.Shared.Return(loopPool, clearArray: false);
+                    loopPool = next;
+                }
+                loopPool[loopPoolCount++] = blk;
+            }
+
+            for (int h = 1; h < bCount; h++)
+            {
+                if (backEdgeHead[h] < 0) continue;
+
+                stamp++;
+                int startPos = loopPoolCount;
+                inLoopStamp[h] = stamp;
+                AppendLoopBlock(h);
+
+                int sp = 0;
+                for (int e = backEdgeHead[h]; e >= 0; e = backEdgeNext![e])
+                {
+                    int tail = backEdgeTail![e];
+                    if (inLoopStamp[tail] != stamp)
+                    {
+                        inLoopStamp[tail] = stamp;
+                        AppendLoopBlock(tail);
+                        workStack[sp++] = tail;
+                    }
+                }
+
+                while (sp > 0)
+                {
+                    int cur = workStack[--sp];
+                    int pStart = predOffsets[cur];
+                    int pEnd = predOffsets[cur + 1];
+                    for (int pi = pStart; pi < pEnd; pi++)
+                    {
+                        int pred = predEdges[pi];
+                        if (reachable[pred] && inLoopStamp[pred] != stamp)
+                        {
+                            inLoopStamp[pred] = stamp;
+                            AppendLoopBlock(pred);
+                            workStack[sp++] = pred;
                         }
                     }
                 }
+
+                int len = loopPoolCount - startPos;
+                // Sort loop block indices ascending for O(1) min-block check, O(log k) membership, and linear hoist order.
+                Array.Sort(loopPool, startPos, len);
+                loopHeader[loopCount] = h;
+                loopStart[loopCount] = startPos;
+                loopLen[loopCount] = len;
+                loopCount++;
             }
-        }
 
-        if (loopsByHeader.Count == 0)
-            return false;
-
-        // Process innermost loops first (smallest loop block count first)
-        var sortedLoops = new List<(int Header, HashSet<int> Blocks)>(loopsByHeader.Count);
-        foreach (var kv in loopsByHeader)
-            sortedLoops.Add((kv.Key, kv.Value));
-        sortedLoops.Sort((a, b) => a.Blocks.Count.CompareTo(b.Blocks.Count));
-
-        // Track preheader insertions keyed by header block index
-        var hoistedByHeader = new Dictionary<int, List<IrInstruction>>();
-        var preheaderLabelByHeader = new Dictionary<int, int>();
-        var erasedInstrs = new bool[fn.Instrs.Count];
-        bool anyHoisted = false;
-
-        foreach (var (header, loopBlocks) in sortedLoops)
-        {
-            int headerStart = cfg.BlockStart[header];
-            if (fn.Instrs[headerStart].Op != IrOp.Label)
-                continue;
-
-            // Ensure block header-1 does not fall through from INSIDE the loop into header
-            if (header > 0 && loopBlocks.Contains(header - 1) && !IsUnconditionalTerminator(fn.Instrs[cfg.BlockEnd[header - 1]].Op))
-                continue;
-
-            // Must have at least one outside predecessor
-            bool hasOutsidePred = false;
-            for (int p = 0; p < cfg.Preds[header].Count; p++)
+            // Process innermost loops first (smallest loop block count first) via insertion sort
+            for (int a = 1; a < loopCount; a++)
             {
-                if (!loopBlocks.Contains(cfg.Preds[header][p]))
+                int ch = loopHeader[a], cs = loopStart[a], cl = loopLen[a];
+                int bIdx = a - 1;
+                while (bIdx >= 0 && loopLen[bIdx] > cl)
                 {
-                    hasOutsidePred = true;
-                    break;
+                    loopHeader[bIdx + 1] = loopHeader[bIdx];
+                    loopStart[bIdx + 1] = loopStart[bIdx];
+                    loopLen[bIdx + 1] = loopLen[bIdx];
+                    bIdx--;
+                }
+                loopHeader[bIdx + 1] = ch;
+                loopStart[bIdx + 1] = cs;
+                loopLen[bIdx + 1] = cl;
+            }
+
+            int valCount = fn.ValueCount;
+            int localCount = fn.LocalCount;
+            erasedInstrs = ArrayPool<bool>.Shared.Rent(n);
+            erasedInstrs.AsSpan(0, n).Clear();
+            valDefIdx = valCount > 0 ? ArrayPool<int>.Shared.Rent(valCount) : Array.Empty<int>();
+            if (valCount > 0)
+            {
+                valDefIdx.AsSpan(0, valCount).Fill(-1);
+                for (int i = 0; i < n; i++)
+                {
+                    ref readonly var ins = ref instrs[i];
+                    if (ins.Op != IrOp.Nop && ins.Dest >= 0)
+                        valDefIdx[ins.Dest] = i;
                 }
             }
-            if (!hasOutsidePred)
-                continue;
 
-            // Summarize loop writes & defs
-            var writtenLocals = new bool[fn.Locals.Count];
-            bool hasBufWriteOrCall = false;
-            var defInLoop = new bool[fn.ValueTypes.Count];
+            writtenLocals = localCount > 0 ? ArrayPool<bool>.Shared.Rent(localCount) : Array.Empty<bool>();
+            defInLoop = valCount > 0 ? ArrayPool<bool>.Shared.Rent(valCount) : Array.Empty<bool>();
+            headerHoistStart = ArrayPool<int>.Shared.Rent(bCount);
+            headerHoistLen = ArrayPool<int>.Shared.Rent(bCount);
+            headerPreLabel = ArrayPool<int>.Shared.Rent(bCount);
+            headerHoistStart.AsSpan(0, bCount).Fill(-1);
+            headerHoistLen.AsSpan(0, bCount).Clear();
+            headerPreLabel.AsSpan(0, bCount).Fill(-1);
+            int hoistedPoolCount = 0;
+            bool anyHoisted = false;
 
-            foreach (int b in loopBlocks)
+            for (int li = 0; li < loopCount; li++)
             {
-                int bs = cfg.BlockStart[b];
-                int be = cfg.BlockEnd[b];
-                for (int i = bs; i <= be; i++)
-                {
-                    if (erasedInstrs[i]) continue;
-                    var ins = fn.Instrs[i];
-                    if (ins.Dest >= 0) defInLoop[ins.Dest] = true;
-                    if (ins.Op == IrOp.StoreLocal) writtenLocals[ins.Src0] = true;
-                    if (MayMutateBufferMemory(ins.Op)) hasBufWriteOrCall = true;
-                }
+                int header = loopHeader[li];
+                int lStart = loopStart[li];
+                int lLen = loopLen[li];
+                int headerStart = cfg.BlockStart[header];
+                if (instrs[headerStart].Op != IrOp.Label)
+                    continue;
 
-                // Instructions previously hoisted into an inner loop's preheader still reside inside this enclosing loop.
-                if (b != header && hoistedByHeader.TryGetValue(b, out var innerHoisted))
+                // loopPool[lStart..lStart+lLen] is sorted ascending, so loopPool[lStart] is the minimum block in the loop.
+                // Preheader is inserted immediately before headerStart; skip if any loop block precedes header linearly.
+                if (loopPool[lStart] < header)
+                    continue;
+
+                // Stamp current loop blocks for O(1) membership queries
+                stamp++;
+                for (int k = 0; k < lLen; k++)
+                    inLoopStamp[loopPool[lStart + k]] = stamp;
+
+                // Ensure block header-1 does not fall through from INSIDE the loop into header
+                if (header > 0 && inLoopStamp[header - 1] == stamp && !IsUnconditionalTerminator(instrs[cfg.BlockEnd[header - 1]].Op))
+                    continue;
+
+                // Must have at least one outside predecessor
+                bool hasOutsidePred = false;
+                int hpStart = predOffsets[header];
+                int hpEnd = predOffsets[header + 1];
+                for (int pi = hpStart; pi < hpEnd; pi++)
                 {
-                    for (int h = 0; h < innerHoisted.Count; h++)
+                    if (inLoopStamp[predEdges[pi]] != stamp)
                     {
-                        if (innerHoisted[h].Dest >= 0)
-                            defInLoop[innerHoisted[h].Dest] = true;
+                        hasOutsidePred = true;
+                        break;
                     }
                 }
-            }
+                if (!hasOutsidePred)
+                    continue;
 
-            // Compute header prefix before first trapping/side-effecting instruction
-            int headerTrapCutoff = cfg.BlockEnd[header] + 1;
-            {
-                int hs = cfg.BlockStart[header];
-                int he = cfg.BlockEnd[header];
-                for (int i = hs; i <= he; i++)
-                {
-                    if (erasedInstrs[i]) continue;
-                    var op = fn.Instrs[i].Op;
-                    if (op is IrOp.Nop or IrOp.Label or IrOp.LoadLocal) continue;
-                    if (IsPureTrapFree(op) || IsWindowLoad(op)) continue;
-                    // BufLen and DataLoad can be hoisted ONLY if they are the very first potentially-trapping op
-                    // (once we encounter any trap/side-effect that isn't hoisted, stop).
-                    headerTrapCutoff = i;
-                    break;
-                }
-            }
+                // Summarize loop writes & defs
+                if (localCount > 0) writtenLocals.AsSpan(0, localCount).Clear();
+                if (valCount > 0) defInLoop.AsSpan(0, valCount).Clear();
+                bool hasBufWriteOrCall = false;
 
-            var hoisted = new List<IrInstruction>();
-            bool progress = true;
-            while (progress)
-            {
-                progress = false;
-                foreach (int b in loopBlocks)
+                for (int k = 0; k < lLen; k++)
                 {
+                    int b = loopPool[lStart + k];
                     int bs = cfg.BlockStart[b];
                     int be = cfg.BlockEnd[b];
                     for (int i = bs; i <= be; i++)
                     {
                         if (erasedInstrs[i]) continue;
-                        var ins = fn.Instrs[i];
-                        if (ins.Dest < 0) continue;
+                        ref readonly var ins = ref instrs[i];
+                        if (ins.Op == IrOp.Nop) continue;
+                        if (ins.Dest >= 0) defInLoop[ins.Dest] = true;
+                        if (ins.Op == IrOp.StoreLocal) writtenLocals[ins.Src0] = true;
+                        if (MayMutateBufferMemory(ins.Op)) hasBufWriteOrCall = true;
+                    }
 
-                        bool hoistable = false;
-                        if (IsPureTrapFree(ins.Op))
+                    // Instructions previously hoisted into an inner loop's preheader still reside inside this enclosing loop.
+                    if (b != header && headerHoistLen[b] > 0)
+                    {
+                        int ihStart = headerHoistStart[b];
+                        int ihLen = headerHoistLen[b];
+                        for (int h = 0; h < ihLen; h++)
                         {
-                            // Do not hoist trivial constants only to bloat live ranges? Wait: hoisting ConstF64/ConstI64/ALU
-                            // helps interpreter & backends; hoisting ConstI32/ConstF64 out of loops saves re-materialization!
-                            // Only hoist expensive libm if guaranteed to execute in header before any trap/branch.
-                            hoistable = !IsExpensiveLibm(ins.Op) || (b == header && i <= headerTrapCutoff);
+                            int d = hoistedPool![ihStart + h].Dest;
+                            if (d >= 0) defInLoop[d] = true;
                         }
-                        else if (ins.Op == IrOp.LoadLocal)
-                        {
-                            hoistable = !writtenLocals[ins.Src0];
-                        }
-                        else if (IsWindowLoad(ins.Op))
-                        {
-                            hoistable = !hasBufWriteOrCall;
-                        }
-                        else if ((ins.Op == IrOp.BufLen || IsDataLoad(ins.Op)) && b == header && i <= headerTrapCutoff)
-                        {
-                            hoistable = true;
-                        }
+                    }
+                }
 
-                        if (!hoistable) continue;
+                // Compute header prefix before first trapping/side-effecting instruction
+                int headerTrapCutoff = cfg.BlockEnd[header] + 1;
+                {
+                    int hs = cfg.BlockStart[header];
+                    int he = cfg.BlockEnd[header];
+                    for (int i = hs; i <= he; i++)
+                    {
+                        if (erasedInstrs[i]) continue;
+                        var op = instrs[i].Op;
+                        if (op is IrOp.Nop or IrOp.Label or IrOp.LoadLocal) continue;
+                        if (IsPureTrapFree(op) || IsWindowLoad(op)) continue;
+                        headerTrapCutoff = i;
+                        break;
+                    }
+                }
 
-                        // Check all SSA operands are defined outside the loop (or already hoisted)
-                        int mask = GetSsaOperandMask(ins.Op, fn.IsVoidReturn);
-                        if ((mask & 1) != 0 && defInLoop[ins.Src0]) continue;
-                        if ((mask & 2) != 0 && defInLoop[ins.Src1]) continue;
-                        if ((mask & 4) != 0 && defInLoop[ins.Src2]) continue;
-
-                        // Hoist!
-                        erasedInstrs[i] = true;
-                        defInLoop[ins.Dest] = false;
-                        hoisted.Add(ins);
-                        progress = true;
-
-                        // If we just hoisted the op at headerTrapCutoff, advance cutoff past any remaining pure ops
-                        if (b == header && i == headerTrapCutoff)
+                int curHoistStart = hoistedPoolCount;
+                bool progress = true;
+                while (progress)
+                {
+                    progress = false;
+                    for (int k = 0; k < lLen; k++)
+                    {
+                        int b = loopPool[lStart + k];
+                        int bs = cfg.BlockStart[b];
+                        int be = cfg.BlockEnd[b];
+                        for (int i = bs; i <= be; i++)
                         {
-                            headerTrapCutoff = be + 1;
-                            for (int k = i + 1; k <= be; k++)
+                            if (erasedInstrs[i]) continue;
+                            ref readonly var ins = ref instrs[i];
+                            if (ins.Op == IrOp.Nop || ins.Dest < 0) continue;
+
+                            bool hoistable = false;
+                            if (IsPureTrapFree(ins.Op))
                             {
-                                if (erasedInstrs[k]) continue;
-                                var kop = fn.Instrs[k].Op;
-                                if (kop is IrOp.Nop or IrOp.Label or IrOp.LoadLocal || IsPureTrapFree(kop) || IsWindowLoad(kop))
-                                    continue;
-                                headerTrapCutoff = k;
-                                break;
+                                hoistable = !IsExpensiveLibm(ins.Op) || (b == header && i <= headerTrapCutoff);
+                            }
+                            else if (ins.Op == IrOp.LoadLocal)
+                            {
+                                hoistable = !writtenLocals[ins.Src0];
+                            }
+                            else if (IsWindowLoad(ins.Op))
+                            {
+                                hoistable = !hasBufWriteOrCall;
+                            }
+                            else if ((ins.Op == IrOp.BufLen || IsDataLoad(ins.Op)) && b == header && i <= headerTrapCutoff)
+                            {
+                                hoistable = true;
+                            }
+
+                            if (!hoistable) continue;
+
+                            // Check all SSA operands are defined outside the loop (or already hoisted)
+                            // AND linearly before headerStart so hoisting into the preheader preserves def-before-use.
+                            int mask = GetSsaOperandMask(ins.Op, fn.IsVoidReturn);
+                            if ((mask & 1) != 0 && (defInLoop[ins.Src0] || valDefIdx[ins.Src0] < 0 || valDefIdx[ins.Src0] >= headerStart)) continue;
+                            if ((mask & 2) != 0 && (defInLoop[ins.Src1] || valDefIdx[ins.Src1] < 0 || valDefIdx[ins.Src1] >= headerStart)) continue;
+                            if ((mask & 4) != 0 && (defInLoop[ins.Src2] || valDefIdx[ins.Src2] < 0 || valDefIdx[ins.Src2] >= headerStart)) continue;
+
+                            // Hoist!
+                            erasedInstrs[i] = true;
+                            defInLoop[ins.Dest] = false;
+                            valDefIdx[ins.Dest] = headerStart - 1;
+                            if (hoistedPool is null)
+                                hoistedPool = ArrayPool<IrInstruction>.Shared.Rent(32);
+                            AppendInstr(ref hoistedPool, ref hoistedPoolCount, in ins);
+                            progress = true;
+
+                            if (b == header && i == headerTrapCutoff)
+                            {
+                                headerTrapCutoff = be + 1;
+                                for (int m = i + 1; m <= be; m++)
+                                {
+                                    if (erasedInstrs[m]) continue;
+                                    var kop = instrs[m].Op;
+                                    if (kop is IrOp.Nop or IrOp.Label or IrOp.LoadLocal || IsPureTrapFree(kop) || IsWindowLoad(kop))
+                                        continue;
+                                    headerTrapCutoff = m;
+                                    break;
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            if (hoisted.Count > 0)
-            {
-                hoistedByHeader[header] = hoisted;
-                preheaderLabelByHeader[header] = fn.AllocLabel();
-                anyHoisted = true;
-            }
-        }
-
-        if (!anyHoisted)
-            return false;
-
-        // Build headerLabel -> (preheaderLabel, loopBlocks) map for redirecting OUTSIDE branches
-        var headerLabelInfo = new Dictionary<int, (int PreLabel, HashSet<int> LoopBlocks)>();
-        foreach (var (header, loopBlocks) in sortedLoops)
-        {
-            if (preheaderLabelByHeader.TryGetValue(header, out int preLbl))
-            {
-                int headerLbl = fn.Instrs[cfg.BlockStart[header]].Src0;
-                headerLabelInfo[headerLbl] = (preLbl, loopBlocks);
-            }
-        }
-
-        // Rebuild instruction stream inserting preheaders immediately before their headers and redirecting outside edges
-        var newInstrs = new List<IrInstruction>(fn.Instrs.Count + 32);
-        var blockToHeaderPre = new Dictionary<int, int>();
-        foreach (var kv in preheaderLabelByHeader)
-            blockToHeaderPre[cfg.BlockStart[kv.Key]] = kv.Key;
-
-        for (int i = 0; i < fn.Instrs.Count; i++)
-        {
-            if (blockToHeaderPre.TryGetValue(i, out int headerBlock))
-            {
-                int preLbl = preheaderLabelByHeader[headerBlock];
-                newInstrs.Add(new IrInstruction { Op = IrOp.Label, ResultType = IrType.Void, Dest = -1, Src0 = preLbl });
-                var hoisted = hoistedByHeader[headerBlock];
-                for (int h = 0; h < hoisted.Count; h++)
-                    newInstrs.Add(hoisted[h]);
-            }
-
-            if (erasedInstrs[i])
-                continue;
-
-            var ins = fn.Instrs[i];
-            int curBlock = cfg.InstrToBlock[i];
-
-            // Redirect outside jumps/branches/switches from headerLbl -> preheaderLbl
-            if (ins.Op == IrOp.Jump && headerLabelInfo.TryGetValue(ins.Src0, out var jInfo) && !jInfo.LoopBlocks.Contains(curBlock))
-            {
-                ins = new IrInstruction { Op = IrOp.Jump, ResultType = IrType.Void, Dest = -1, Src0 = jInfo.PreLabel };
-            }
-            else if (ins.Op is IrOp.BranchIfTrue or IrOp.BranchIfFalse && headerLabelInfo.TryGetValue(ins.Src1, out var bInfo) && !bInfo.LoopBlocks.Contains(curBlock))
-            {
-                ins = new IrInstruction { Op = ins.Op, ResultType = IrType.Void, Dest = -1, Src0 = ins.Src0, Src1 = bInfo.PreLabel };
-            }
-            else if (ins.Op == IrOp.Switch)
-            {
-                var tbl = fn.SwitchTables[ins.Aux];
-                bool switchRewritten = false;
-                int newDef = tbl.DefaultLabel;
-                if (headerLabelInfo.TryGetValue(newDef, out var sdInfo) && !sdInfo.LoopBlocks.Contains(curBlock))
+                int hoistedCount = hoistedPoolCount - curHoistStart;
+                if (hoistedCount > 0)
                 {
-                    newDef = sdInfo.PreLabel;
-                    switchRewritten = true;
+                    headerHoistStart[header] = curHoistStart;
+                    headerHoistLen[header] = hoistedCount;
+                    headerPreLabel[header] = fn.AllocLabel();
+                    anyHoisted = true;
                 }
-                int[]? newTargets = null;
-                for (int t = 0; t < tbl.TargetLabels.Length; t++)
+            }
+
+            if (!anyHoisted)
+                return false;
+
+            // Map header label -> loopIdx for O(1) outside-branch redirection (zero Dictionary allocations)
+            int origLabelCount = fn.LabelCount;
+            labelToLoopIdx = ArrayPool<int>.Shared.Rent(origLabelCount);
+            labelToLoopIdx.AsSpan(0, origLabelCount).Fill(-1);
+            headerBlockToLoopIdx = ArrayPool<int>.Shared.Rent(bCount);
+            headerBlockToLoopIdx.AsSpan(0, bCount).Fill(-1);
+            for (int li = 0; li < loopCount; li++)
+            {
+                int header = loopHeader[li];
+                if (headerPreLabel[header] >= 0)
                 {
-                    int tl = tbl.TargetLabels[t];
-                    if (headerLabelInfo.TryGetValue(tl, out var stInfo) && !stInfo.LoopBlocks.Contains(curBlock))
+                    int headerLbl = instrs[cfg.BlockStart[header]].Src0;
+                    labelToLoopIdx[headerLbl] = li;
+                    headerBlockToLoopIdx[header] = li;
+                }
+            }
+
+            bool IsBlockInLoop(int li, int blk)
+                => Array.BinarySearch(loopPool, loopStart[li], loopLen[li], blk) >= 0;
+
+            newInstrs = ArrayPool<IrInstruction>.Shared.Rent(n + hoistedPoolCount + loopCount + 8);
+            int newCount = 0;
+            var instrToBlock = cfg.InstrToBlock;
+
+            for (int i = 0; i < n; i++)
+            {
+                int curBlock = instrToBlock[i];
+                if (i == cfg.BlockStart[curBlock] && headerBlockToLoopIdx[curBlock] >= 0)
+                {
+                    int preLbl = headerPreLabel[curBlock];
+                    AppendInstr(ref newInstrs, ref newCount, new IrInstruction { Op = IrOp.Label, ResultType = IrType.Void, Dest = -1, Src0 = preLbl });
+                    int hs = headerHoistStart[curBlock];
+                    int hl = headerHoistLen[curBlock];
+                    for (int h = 0; h < hl; h++)
+                        AppendInstr(ref newInstrs, ref newCount, in hoistedPool![hs + h]);
+                }
+
+                if (erasedInstrs[i])
+                    continue;
+
+                var ins = instrs[i];
+
+                // Redirect outside jumps/branches/switches from headerLbl -> preheaderLbl
+                if (ins.Op == IrOp.Jump && (uint)ins.Src0 < (uint)origLabelCount)
+                {
+                    int li = labelToLoopIdx[ins.Src0];
+                    if (li >= 0 && !IsBlockInLoop(li, curBlock))
+                        ins = new IrInstruction { Op = IrOp.Jump, ResultType = IrType.Void, Dest = -1, Src0 = headerPreLabel[loopHeader[li]] };
+                }
+                else if (ins.Op is IrOp.BranchIfTrue or IrOp.BranchIfFalse && (uint)ins.Src1 < (uint)origLabelCount)
+                {
+                    int li = labelToLoopIdx[ins.Src1];
+                    if (li >= 0 && !IsBlockInLoop(li, curBlock))
+                        ins = new IrInstruction { Op = ins.Op, ResultType = IrType.Void, Dest = -1, Src0 = ins.Src0, Src1 = headerPreLabel[loopHeader[li]] };
+                }
+                else if (ins.Op == IrOp.Switch)
+                {
+                    var switchTables = fn.SwitchTables!;
+                    var tbl = switchTables[ins.Aux];
+                    bool switchRewritten = false;
+                    int newDef = tbl.DefaultLabel;
+                    if ((uint)newDef < (uint)origLabelCount)
                     {
-                        if (newTargets is null)
+                        int li = labelToLoopIdx[newDef];
+                        if (li >= 0 && !IsBlockInLoop(li, curBlock))
                         {
-                            newTargets = new int[tbl.TargetLabels.Length];
-                            Array.Copy(tbl.TargetLabels, newTargets, newTargets.Length);
+                            newDef = headerPreLabel[loopHeader[li]];
+                            switchRewritten = true;
                         }
-                        newTargets[t] = stInfo.PreLabel;
-                        switchRewritten = true;
+                    }
+                    int[]? newTargets = null;
+                    for (int t = 0; t < tbl.TargetLabels.Length; t++)
+                    {
+                        int tl = tbl.TargetLabels[t];
+                        if ((uint)tl < (uint)origLabelCount)
+                        {
+                            int li = labelToLoopIdx[tl];
+                            if (li >= 0 && !IsBlockInLoop(li, curBlock))
+                            {
+                                if (newTargets is null)
+                                {
+                                    newTargets = new int[tbl.TargetLabels.Length];
+                                    Array.Copy(tbl.TargetLabels, newTargets, newTargets.Length);
+                                }
+                                newTargets[t] = headerPreLabel[loopHeader[li]];
+                                switchRewritten = true;
+                            }
+                        }
+                    }
+                    if (switchRewritten)
+                    {
+                        int newSwitchIdx = switchTables.Count;
+                        switchTables.Add(new IrSwitchTable(newDef, newTargets ?? tbl.TargetLabels));
+                        ins = new IrInstruction { Op = IrOp.Switch, ResultType = IrType.Void, Dest = -1, Src0 = ins.Src0, Aux = newSwitchIdx };
                     }
                 }
-                if (switchRewritten)
-                {
-                    int newSwitchIdx = fn.SwitchTables.Count;
-                    fn.SwitchTables.Add(new IrSwitchTable(newDef, newTargets ?? tbl.TargetLabels));
-                    ins = new IrInstruction { Op = IrOp.Switch, ResultType = IrType.Void, Dest = -1, Src0 = ins.Src0, Aux = newSwitchIdx };
-                }
+
+                AppendInstr(ref newInstrs, ref newCount, in ins);
             }
 
-            newInstrs.Add(ins);
+            fn.ReplaceInstrs(newInstrs, newCount);
+            newInstrs = null;
+            return true;
         }
-
-        fn.Instrs = newInstrs;
-        return true;
+        finally
+        {
+            ArrayPool<int>.Shared.Return(backEdgeHead, clearArray: false);
+            if (backEdgeTail is not null) ArrayPool<int>.Shared.Return(backEdgeTail, clearArray: false);
+            if (backEdgeNext is not null) ArrayPool<int>.Shared.Return(backEdgeNext, clearArray: false);
+            if (loopPool is not null) ArrayPool<int>.Shared.Return(loopPool, clearArray: false);
+            if (loopHeader is not null) ArrayPool<int>.Shared.Return(loopHeader, clearArray: false);
+            if (loopStart is not null) ArrayPool<int>.Shared.Return(loopStart, clearArray: false);
+            if (loopLen is not null) ArrayPool<int>.Shared.Return(loopLen, clearArray: false);
+            if (inLoopStamp is not null) ArrayPool<int>.Shared.Return(inLoopStamp, clearArray: false);
+            if (workStack is not null) ArrayPool<int>.Shared.Return(workStack, clearArray: false);
+            if (erasedInstrs is not null) ArrayPool<bool>.Shared.Return(erasedInstrs, clearArray: false);
+            if (valDefIdx is not null && valDefIdx.Length > 0) ArrayPool<int>.Shared.Return(valDefIdx, clearArray: false);
+            if (writtenLocals is not null && writtenLocals.Length > 0) ArrayPool<bool>.Shared.Return(writtenLocals, clearArray: false);
+            if (defInLoop is not null && defInLoop.Length > 0) ArrayPool<bool>.Shared.Return(defInLoop, clearArray: false);
+            if (hoistedPool is not null) ArrayPool<IrInstruction>.Shared.Return(hoistedPool, clearArray: false);
+            if (headerHoistStart is not null) ArrayPool<int>.Shared.Return(headerHoistStart, clearArray: false);
+            if (headerHoistLen is not null) ArrayPool<int>.Shared.Return(headerHoistLen, clearArray: false);
+            if (headerPreLabel is not null) ArrayPool<int>.Shared.Return(headerPreLabel, clearArray: false);
+            if (headerBlockToLoopIdx is not null) ArrayPool<int>.Shared.Return(headerBlockToLoopIdx, clearArray: false);
+            if (labelToLoopIdx is not null) ArrayPool<int>.Shared.Return(labelToLoopIdx, clearArray: false);
+            if (newInstrs is not null) ArrayPool<IrInstruction>.Shared.Return(newInstrs, clearArray: false);
+        }
     }
 
     // =========================================================================
     // Pass 7: Counted Loop Unrolling & Sound CheckFuel Coalescing (O3)
     // =========================================================================
 
-    private static bool RunLoopUnrolling(MutableFunction fn, OptimizationOptions opt)
+    private static bool RunLoopUnrolling(MutableFunction fn, OptimizationOptions opt, ref CfgInfo cfg)
     {
         int factor = Math.Min(opt.MaxLoopUnrollFactor, 4);
-        if (factor < 2 || fn.LabelCount == 0 || fn.Locals.Count == 0)
-            return false;
-
-        var cfg = BuildCfg(fn);
-        if (cfg.BlockCount < 2)
+        if (factor < 2 || fn.LabelCount == 0 || fn.LocalCount == 0 || cfg.BlockCount < 2)
             return false;
 
         var instrs = fn.Instrs;
-        var labelRefs = CountLabelReferences(fn);
+        int n = fn.InstrCount;
+        var predOffsets = cfg.PredOffsets;
+        var predEdges = cfg.PredEdges;
 
         // Match simple single-back-edge counted loops:
         //   Label L_hdr:
@@ -3090,9 +4319,11 @@ internal static class IrOptimizer
             // Find the single back-edge to hdrLbl
             int backBlock = -1;
             int backEdgeCount = 0;
-            for (int p = 0; p < cfg.Preds[b].Count; p++)
+            int pStart = predOffsets[b];
+            int pEnd = predOffsets[b + 1];
+            for (int pi = pStart; pi < pEnd; pi++)
             {
-                int pred = cfg.Preds[b][p];
+                int pred = predEdges[pi];
                 if (cfg.Dominates(b, pred))
                 {
                     backBlock = pred;
@@ -3131,7 +4362,7 @@ internal static class IrOptimizer
             int cmpIdx = -1;
             for (int i = hdrStart + 1; i < hdrEnd; i++)
             {
-                if (instrs[i].Dest == cmpVal) { cmpIdx = i; break; }
+                if (instrs[i].Op != IrOp.Nop && instrs[i].Dest == cmpVal) { cmpIdx = i; break; }
             }
             if (cmpIdx < 0) continue;
 
@@ -3176,7 +4407,7 @@ internal static class IrOptimizer
             bool limDefinedInLoop = false;
             for (int i = hdrStart + 1; i < loopEnd; i++)
             {
-                if (instrs[i].Dest == limVal)
+                if (instrs[i].Op != IrOp.Nop && instrs[i].Dest == limVal)
                 {
                     limDefinedInLoop = true;
                     if (instrs[i].Op == IrOp.LoadLocal)
@@ -3249,7 +4480,7 @@ internal static class IrOptimizer
             int addIdx = -1;
             for (int i = bodyStart; i < ivStoreIdx; i++)
             {
-                if (instrs[i].Dest == nextVal) { addIdx = i; break; }
+                if (instrs[i].Op != IrOp.Nop && instrs[i].Dest == nextVal) { addIdx = i; break; }
             }
             if (addIdx < 0) continue;
 
@@ -3277,29 +4508,39 @@ internal static class IrOptimizer
                 continue;
 
             // Check whether ANY SSA value defined inside [hdrStart..loopEnd] escapes after the loop!
-            // (If an SSA value defined inside the loop is used outside, we can't duplicate it cleanly.)
-            var definedInLoop = new HashSet<int>();
-            for (int i = hdrStart; i <= loopEnd; i++)
-            {
-                if (instrs[i].Dest >= 0)
-                    definedInLoop.Add(instrs[i].Dest);
-            }
+            int valCount = fn.ValueCount;
+            var definedInLoop = ArrayPool<bool>.Shared.Rent(valCount);
             bool ssaEscapes = false;
-            for (int i = 0; i < instrs.Count; i++)
+            try
             {
-                if (i >= hdrStart && i <= loopEnd) continue;
-                var oi = instrs[i];
-                int mask = GetSsaOperandMask(oi.Op, fn.IsVoidReturn);
-                if ((mask & 1) != 0 && definedInLoop.Contains(oi.Src0)) { ssaEscapes = true; break; }
-                if ((mask & 2) != 0 && definedInLoop.Contains(oi.Src1)) { ssaEscapes = true; break; }
-                if ((mask & 4) != 0 && definedInLoop.Contains(oi.Src2)) { ssaEscapes = true; break; }
-                if (oi.Op is IrOp.CallLocal or IrOp.TailCallLocal or IrOp.CallHelper)
+                definedInLoop.AsSpan(0, valCount).Clear();
+                for (int i = hdrStart; i <= loopEnd; i++)
                 {
-                    var ca = fn.CallArgs[oi.Src0].ArgValueIds;
-                    for (int a = 0; a < ca.Length; a++)
-                        if (definedInLoop.Contains(ca[a])) { ssaEscapes = true; break; }
-                    if (ssaEscapes) break;
+                    if (instrs[i].Op != IrOp.Nop && instrs[i].Dest >= 0)
+                        definedInLoop[instrs[i].Dest] = true;
                 }
+                var callArgs = fn.CallArgs;
+                for (int i = 0; i < n; i++)
+                {
+                    if (i >= hdrStart && i <= loopEnd) continue;
+                    ref readonly var oi = ref instrs[i];
+                    if (oi.Op == IrOp.Nop) continue;
+                    int mask = GetSsaOperandMask(oi.Op, fn.IsVoidReturn);
+                    if ((mask & 1) != 0 && definedInLoop[oi.Src0]) { ssaEscapes = true; break; }
+                    if ((mask & 2) != 0 && definedInLoop[oi.Src1]) { ssaEscapes = true; break; }
+                    if ((mask & 4) != 0 && definedInLoop[oi.Src2]) { ssaEscapes = true; break; }
+                    if (callArgs is not null && oi.Op is IrOp.CallLocal or IrOp.TailCallLocal or IrOp.CallHelper)
+                    {
+                        var ca = callArgs[oi.Src0].ArgValueIds;
+                        for (int a = 0; a < ca.Length; a++)
+                            if (definedInLoop[ca[a]]) { ssaEscapes = true; break; }
+                        if (ssaEscapes) break;
+                    }
+                }
+            }
+            finally
+            {
+                ArrayPool<bool>.Shared.Return(definedInLoop, clearArray: false);
             }
             if (ssaEscapes) continue;
 
@@ -3317,150 +4558,162 @@ internal static class IrOptimizer
             int tailLbl = fn.AllocLabel();
             var ivType = isI32 ? IrType.I32 : IrType.I64;
 
-            var unrolled = new List<IrInstruction>(instrs.Count + (bodyEnd - bodyStart + 1) * factor + 24);
-            for (int i = 0; i < hdrStart; i++)
-                unrolled.Add(instrs[i]);
+            var unrolled = ArrayPool<IrInstruction>.Shared.Rent(n + (bodyEnd - bodyStart + 1) * factor + 24);
+            int unrolledCount = 0;
+            try
+            {
+                for (int i = 0; i < hdrStart; i++)
+                    AppendInstr(ref unrolled, ref unrolledCount, in instrs[i]);
 
-            // --- Unrolled Main Loop Header (at hdrLbl) ---
-            unrolled.Add(new IrInstruction { Op = IrOp.Label, ResultType = IrType.Void, Dest = -1, Src0 = hdrLbl });
+                // --- Unrolled Main Loop Header (at hdrLbl) ---
+                AppendInstr(ref unrolled, ref unrolledCount, new IrInstruction { Op = IrOp.Label, ResultType = IrType.Void, Dest = -1, Src0 = hdrLbl });
 
-            int mainLimVal = limVal;
-            if (limLoc >= 0)
-            {
-                mainLimVal = fn.AllocValue(ivType);
-                unrolled.Add(new IrInstruction { Op = IrOp.LoadLocal, ResultType = ivType, Dest = mainLimVal, Src0 = limLoc });
-            }
-            int mainIvVal = fn.AllocValue(ivType);
-            unrolled.Add(new IrInstruction { Op = IrOp.LoadLocal, ResultType = ivType, Dest = mainIvVal, Src0 = ivLoc });
-
-            // Overflow-proof guard:
-            //   1. if !(mainIvVal < mainLimVal) goto exitLbl
-            //   2. diff = mainLimVal - mainIvVal
-            //   3. if !( (unsigned)diff >= (unsigned)(factor * step) ) goto tailLbl
-            int ltVal = fn.AllocValue(IrType.I32);
-            unrolled.Add(new IrInstruction
-            {
-                Op = isI32 ? IrOp.LtSI32 : IrOp.LtSI64,
-                ResultType = IrType.I32,
-                Dest = ltVal,
-                Src0 = mainIvVal,
-                Src1 = mainLimVal,
-            });
-            unrolled.Add(new IrInstruction { Op = IrOp.BranchIfFalse, ResultType = IrType.Void, Dest = -1, Src0 = ltVal, Src1 = hasHeaderCheckFuel ? tailLbl : exitLbl });
-
-            int diffVal = fn.AllocValue(ivType);
-            unrolled.Add(new IrInstruction
-            {
-                Op = isI32 ? IrOp.SubI32 : IrOp.SubI64,
-                ResultType = ivType,
-                Dest = diffVal,
-                Src0 = mainLimVal,
-                Src1 = mainIvVal,
-            });
-            int kStepConst = fn.AllocValue(ivType);
-            unrolled.Add(new IrInstruction
-            {
-                Op = isI32 ? IrOp.ConstI32 : IrOp.ConstI64,
-                ResultType = ivType,
-                Dest = kStepConst,
-                Imm = kStep,
-            });
-            int enoughVal = fn.AllocValue(IrType.I32);
-            unrolled.Add(new IrInstruction
-            {
-                Op = isI32 ? IrOp.GeUI32 : IrOp.GeUI64,
-                ResultType = IrType.I32,
-                Dest = enoughVal,
-                Src0 = diffVal,
-                Src1 = kStepConst,
-            });
-            unrolled.Add(new IrInstruction { Op = IrOp.BranchIfFalse, ResultType = IrType.Void, Dest = -1, Src0 = enoughVal, Src1 = tailLbl });
-
-            // Coalesced CheckFuel once at top of unrolled body
-            if (coalesceFuel)
-            {
-                unrolled.Add(new IrInstruction
+                int mainLimVal = limVal;
+                if (limLoc >= 0)
                 {
-                    Op = IrOp.CheckFuel,
-                    ResultType = IrType.Void,
-                    Dest = -1,
-                    Imm = singleFuelCost * factor,
+                    mainLimVal = fn.AllocValue(ivType);
+                    AppendInstr(ref unrolled, ref unrolledCount, new IrInstruction { Op = IrOp.LoadLocal, ResultType = ivType, Dest = mainLimVal, Src0 = limLoc });
+                }
+                int mainIvVal = fn.AllocValue(ivType);
+                AppendInstr(ref unrolled, ref unrolledCount, new IrInstruction { Op = IrOp.LoadLocal, ResultType = ivType, Dest = mainIvVal, Src0 = ivLoc });
+
+                // Overflow-proof guard:
+                //   1. if !(mainIvVal < mainLimVal) goto exitLbl
+                //   2. diff = mainLimVal - mainIvVal
+                //   3. if !( (unsigned)diff >= (unsigned)(factor * step) ) goto tailLbl
+                int ltVal = fn.AllocValue(IrType.I32);
+                AppendInstr(ref unrolled, ref unrolledCount, new IrInstruction
+                {
+                    Op = isI32 ? IrOp.LtSI32 : IrOp.LtSI64,
+                    ResultType = IrType.I32,
+                    Dest = ltVal,
+                    Src0 = mainIvVal,
+                    Src1 = mainLimVal,
                 });
-            }
+                AppendInstr(ref unrolled, ref unrolledCount, new IrInstruction { Op = IrOp.BranchIfFalse, ResultType = IrType.Void, Dest = -1, Src0 = ltVal, Src1 = hasHeaderCheckFuel ? tailLbl : exitLbl });
 
-            // Emit `factor` cloned copies of the loop body
-            for (int copy = 0; copy < factor; copy++)
-            {
+                int diffVal = fn.AllocValue(ivType);
+                AppendInstr(ref unrolled, ref unrolledCount, new IrInstruction
+                {
+                    Op = isI32 ? IrOp.SubI32 : IrOp.SubI64,
+                    ResultType = ivType,
+                    Dest = diffVal,
+                    Src0 = mainLimVal,
+                    Src1 = mainIvVal,
+                });
+                int kStepConst = fn.AllocValue(ivType);
+                AppendInstr(ref unrolled, ref unrolledCount, new IrInstruction
+                {
+                    Op = isI32 ? IrOp.ConstI32 : IrOp.ConstI64,
+                    ResultType = ivType,
+                    Dest = kStepConst,
+                    Imm = kStep,
+                });
+                int enoughVal = fn.AllocValue(IrType.I32);
+                AppendInstr(ref unrolled, ref unrolledCount, new IrInstruction
+                {
+                    Op = isI32 ? IrOp.GeUI32 : IrOp.GeUI64,
+                    ResultType = IrType.I32,
+                    Dest = enoughVal,
+                    Src0 = diffVal,
+                    Src1 = kStepConst,
+                });
+                AppendInstr(ref unrolled, ref unrolledCount, new IrInstruction { Op = IrOp.BranchIfFalse, ResultType = IrType.Void, Dest = -1, Src0 = enoughVal, Src1 = tailLbl });
+
+                // Coalesced CheckFuel once at top of unrolled body
+                if (coalesceFuel)
+                {
+                    AppendInstr(ref unrolled, ref unrolledCount, new IrInstruction
+                    {
+                        Op = IrOp.CheckFuel,
+                        ResultType = IrType.Void,
+                        Dest = -1,
+                        Imm = singleFuelCost * factor,
+                    });
+                }
+
+                // Emit `factor` cloned copies of the loop body
                 var cloneMap = new Dictionary<int, int>(loopLen);
-                // Re-bind header SSA values used inside body:
-                // Copy 0 can reuse mainIvVal/mainLimVal; copies 1..k-1 reload ivLoc (forwarded by subsequent LocalForwarding!)
-                if (copy == 0)
+                for (int copy = 0; copy < factor; copy++)
                 {
-                    cloneMap[ivLoadVal] = mainIvVal;
-                    if (limLoc >= 0) cloneMap[limVal] = mainLimVal;
-                }
-                else
-                {
-                    int reloadedIv = fn.AllocValue(ivType);
-                    unrolled.Add(new IrInstruction { Op = IrOp.LoadLocal, ResultType = ivType, Dest = reloadedIv, Src0 = ivLoc });
-                    cloneMap[ivLoadVal] = reloadedIv;
-                    if (limLoc >= 0) cloneMap[limVal] = mainLimVal;
-                }
-
-                // Clone any other instructions from header (between hdrStart+1 and hdrEnd-1) if needed
-                for (int i = hdrStart + 1; i < hdrEnd; i++)
-                {
-                    var hi = instrs[i];
-                    if (hi.Op == IrOp.CheckFuel)
+                    cloneMap.Clear();
+                    // Re-bind header SSA values used inside body:
+                    // Copy 0 can reuse mainIvVal/mainLimVal; copies 1..k-1 reload ivLoc (forwarded by subsequent LocalForwarding!)
+                    if (copy == 0)
                     {
-                        if (!coalesceFuel)
-                            unrolled.Add(hi);
-                        continue;
+                        cloneMap[ivLoadVal] = mainIvVal;
+                        if (limLoc >= 0) cloneMap[limVal] = mainLimVal;
                     }
-                    if (hi.Dest < 0 || hi.Dest == ivLoadVal || hi.Dest == limVal)
-                        continue;
-                    int nd = fn.AllocValue(hi.ResultType);
-                    cloneMap[hi.Dest] = nd;
-                    unrolled.Add(CloneInstr(in hi, nd, cloneMap, fn.IsVoidReturn));
-                }
-
-                // Clone body instructions
-                for (int i = bodyStart; i <= bodyEnd; i++)
-                {
-                    var bi = instrs[i];
-                    if (bi.Op == IrOp.Nop) continue;
-                    if (coalesceFuel && bi.Op == IrOp.CheckFuel) continue;
-
-                    int nd = -1;
-                    if (bi.Dest >= 0)
+                    else
                     {
-                        nd = fn.AllocValue(bi.ResultType);
-                        cloneMap[bi.Dest] = nd;
+                        int reloadedIv = fn.AllocValue(ivType);
+                        AppendInstr(ref unrolled, ref unrolledCount, new IrInstruction { Op = IrOp.LoadLocal, ResultType = ivType, Dest = reloadedIv, Src0 = ivLoc });
+                        cloneMap[ivLoadVal] = reloadedIv;
+                        if (limLoc >= 0) cloneMap[limVal] = mainLimVal;
                     }
-                    unrolled.Add(CloneInstr(in bi, nd, cloneMap, fn.IsVoidReturn));
+
+                    // Clone any other instructions from header (between hdrStart+1 and hdrEnd-1) if needed
+                    for (int i = hdrStart + 1; i < hdrEnd; i++)
+                    {
+                        var hi = instrs[i];
+                        if (hi.Op == IrOp.CheckFuel)
+                        {
+                            if (!coalesceFuel)
+                                AppendInstr(ref unrolled, ref unrolledCount, in hi);
+                            continue;
+                        }
+                        if (hi.Op == IrOp.Nop || hi.Dest < 0 || hi.Dest == ivLoadVal || hi.Dest == limVal)
+                            continue;
+                        int nd = fn.AllocValue(hi.ResultType);
+                        cloneMap[hi.Dest] = nd;
+                        var cloned = CloneInstr(in hi, nd, cloneMap, fn.IsVoidReturn);
+                        AppendInstr(ref unrolled, ref unrolledCount, in cloned);
+                    }
+
+                    // Clone body instructions
+                    for (int i = bodyStart; i <= bodyEnd; i++)
+                    {
+                        var bi = instrs[i];
+                        if (bi.Op == IrOp.Nop) continue;
+                        if (coalesceFuel && bi.Op == IrOp.CheckFuel) continue;
+
+                        int nd = -1;
+                        if (bi.Dest >= 0)
+                        {
+                            nd = fn.AllocValue(bi.ResultType);
+                            cloneMap[bi.Dest] = nd;
+                        }
+                        var cloned = CloneInstr(in bi, nd, cloneMap, fn.IsVoidReturn);
+                        AppendInstr(ref unrolled, ref unrolledCount, in cloned);
+                    }
                 }
+
+                AppendInstr(ref unrolled, ref unrolledCount, new IrInstruction { Op = IrOp.Jump, ResultType = IrType.Void, Dest = -1, Src0 = hdrLbl });
+
+                // --- Scalar Remainder Tail Loop (at tailLbl) ---
+                AppendInstr(ref unrolled, ref unrolledCount, new IrInstruction { Op = IrOp.Label, ResultType = IrType.Void, Dest = -1, Src0 = tailLbl });
+                for (int i = hdrStart + 1; i < loopEnd; i++)
+                    AppendInstr(ref unrolled, ref unrolledCount, in instrs[i]);
+                AppendInstr(ref unrolled, ref unrolledCount, new IrInstruction { Op = IrOp.Jump, ResultType = IrType.Void, Dest = -1, Src0 = tailLbl });
+
+                // Remainder of function after loopEnd
+                for (int i = loopEnd + 1; i < n; i++)
+                    AppendInstr(ref unrolled, ref unrolledCount, in instrs[i]);
+
+                fn.ReplaceInstrs(unrolled, unrolledCount);
+                unrolled = Array.Empty<IrInstruction>();
+                return true; // Unroll outermost/first eligible hot counted loop cleanly (avoids excessive code bloat)
             }
-
-            unrolled.Add(new IrInstruction { Op = IrOp.Jump, ResultType = IrType.Void, Dest = -1, Src0 = hdrLbl });
-
-            // --- Scalar Remainder Tail Loop (at tailLbl) ---
-            unrolled.Add(new IrInstruction { Op = IrOp.Label, ResultType = IrType.Void, Dest = -1, Src0 = tailLbl });
-            for (int i = hdrStart + 1; i < loopEnd; i++)
-                unrolled.Add(instrs[i]);
-            unrolled.Add(new IrInstruction { Op = IrOp.Jump, ResultType = IrType.Void, Dest = -1, Src0 = tailLbl });
-
-            // Remainder of function after loopEnd
-            for (int i = loopEnd + 1; i < instrs.Count; i++)
-                unrolled.Add(instrs[i]);
-
-            fn.Instrs = unrolled;
-            return true; // Unroll outermost/first eligible hot counted loop cleanly (avoids excessive code bloat)
+            finally
+            {
+                if (unrolled.Length > 0) ArrayPool<IrInstruction>.Shared.Return(unrolled, clearArray: false);
+            }
         }
 
         return false;
     }
 
-    private static bool IsIvRead(int valId, int hdrIvLoadVal, int ivLoc, List<IrInstruction> instrs, int bodyStart, int limitIdx)
+    private static bool IsIvRead(int valId, int hdrIvLoadVal, int ivLoc, IrInstruction[] instrs, int bodyStart, int limitIdx)
     {
         if (valId == hdrIvLoadVal) return true;
         for (int i = bodyStart; i < limitIdx; i++)
@@ -3473,10 +4726,12 @@ internal static class IrOptimizer
 
     private static bool TryFindConstValue(MutableFunction fn, int valId, out long value)
     {
-        for (int i = 0; i < fn.Instrs.Count; i++)
+        var instrs = fn.Instrs;
+        int n = fn.InstrCount;
+        for (int i = 0; i < n; i++)
         {
-            var ins = fn.Instrs[i];
-            if (ins.Dest == valId)
+            ref readonly var ins = ref instrs[i];
+            if (ins.Op != IrOp.Nop && ins.Dest == valId)
             {
                 if (ins.Op is IrOp.ConstI32 or IrOp.ConstI64)
                 {
@@ -3509,118 +4764,170 @@ internal static class IrOptimizer
     }
 
     // =========================================================================
-    // Pass 8: CFG Cleanup, Jump Threading, Unreachable Pruning & DCE
+    // Pass 8: CFG Cleanup, Jump Threading, Unreachable Pruning & DCE (ArrayPool)
     // =========================================================================
 
-    private static bool RunDceAndCfgCleanup(MutableFunction fn)
+    private static bool RunDceAndCfgCleanup(MutableFunction fn, ref CfgInfo cachedCfg, ref bool hasCfg)
     {
         bool anyChanged = false;
         var instrs = fn.Instrs;
+        int n = fn.InstrCount;
+        int labelCount = fn.LabelCount;
 
         // 8a. Jump Threading (resolve label -> Jump L2 chains, cycle-safe)
-        if (fn.LabelCount > 0)
+        if (labelCount > 0)
         {
-            var labelTarget = new int[fn.LabelCount];
-            Array.Fill(labelTarget, -1);
+            int[]? rentedLabelTarget = labelCount > 128 ? ArrayPool<int>.Shared.Rent(labelCount) : null;
+            Span<int> labelTarget = rentedLabelTarget is not null ? rentedLabelTarget.AsSpan(0, labelCount) : stackalloc int[labelCount];
+            bool cfgModified8a = false;
 
-            for (int i = 0; i < instrs.Count; i++)
+            try
             {
-                if (instrs[i].Op == IrOp.Label)
+                labelTarget.Fill(-1);
+                bool anyThreadTarget = false;
+
+                for (int i = 0; i < n; i++)
                 {
-                    int lbl = instrs[i].Src0;
-                    int next = i + 1;
-                    while (next < instrs.Count && instrs[next].Op == IrOp.Nop)
-                        next++;
-                    if (next < instrs.Count && instrs[next].Op == IrOp.Jump && instrs[next].Src0 != lbl)
-                        labelTarget[lbl] = instrs[next].Src0;
-                    else if (next < instrs.Count && instrs[next].Op == IrOp.Label && instrs[next].Src0 != lbl)
-                        labelTarget[lbl] = instrs[next].Src0;
+                    if (instrs[i].Op == IrOp.Label)
+                    {
+                        int lbl = instrs[i].Src0;
+                        int next = i + 1;
+                        while (next < n && instrs[next].Op == IrOp.Nop)
+                            next++;
+                        if (next < n && instrs[next].Op == IrOp.Jump && instrs[next].Src0 != lbl)
+                        {
+                            labelTarget[lbl] = instrs[next].Src0;
+                            anyThreadTarget = true;
+                        }
+                        else if (next < n && instrs[next].Op == IrOp.Label && instrs[next].Src0 != lbl)
+                        {
+                            labelTarget[lbl] = instrs[next].Src0;
+                            anyThreadTarget = true;
+                        }
+                    }
+                }
+
+                if (anyThreadTarget)
+                {
+                    var switchTables = fn.SwitchTables;
+                    for (int i = 0; i < n; i++)
+                    {
+                        ref var ins = ref instrs[i];
+                        if (ins.Op == IrOp.Jump)
+                        {
+                            int cur = ins.Src0;
+                            int steps = 0;
+                            while ((uint)cur < (uint)labelCount && labelTarget[cur] >= 0 && steps < labelCount)
+                            {
+                                cur = labelTarget[cur];
+                                steps++;
+                            }
+                            if (cur != ins.Src0)
+                            {
+                                ins = new IrInstruction { Op = IrOp.Jump, ResultType = IrType.Void, Dest = -1, Src0 = cur };
+                                anyChanged = true;
+                                cfgModified8a = true;
+                            }
+                        }
+                        else if (ins.Op is IrOp.BranchIfTrue or IrOp.BranchIfFalse)
+                        {
+                            int cur = ins.Src1;
+                            int steps = 0;
+                            while ((uint)cur < (uint)labelCount && labelTarget[cur] >= 0 && steps < labelCount)
+                            {
+                                cur = labelTarget[cur];
+                                steps++;
+                            }
+                            if (cur != ins.Src1)
+                            {
+                                ins = new IrInstruction { Op = ins.Op, ResultType = IrType.Void, Dest = -1, Src0 = ins.Src0, Src1 = cur };
+                                anyChanged = true;
+                                cfgModified8a = true;
+                            }
+                        }
+                        else if (ins.Op == IrOp.Switch)
+                        {
+                            var tbl = switchTables![ins.Aux];
+                            int newDef = tbl.DefaultLabel;
+                            int dSteps = 0;
+                            while ((uint)newDef < (uint)labelCount && labelTarget[newDef] >= 0 && dSteps < labelCount)
+                            {
+                                newDef = labelTarget[newDef];
+                                dSteps++;
+                            }
+                            bool swChanged = newDef != tbl.DefaultLabel;
+                            var targets = tbl.TargetLabels;
+                            for (int t = 0; t < targets.Length; t++)
+                            {
+                                int nt = targets[t];
+                                int tSteps = 0;
+                                while ((uint)nt < (uint)labelCount && labelTarget[nt] >= 0 && tSteps < labelCount)
+                                {
+                                    nt = labelTarget[nt];
+                                    tSteps++;
+                                }
+                                if (nt != targets[t]) { targets[t] = nt; swChanged = true; }
+                            }
+                            if (swChanged)
+                            {
+                                switchTables[ins.Aux] = new IrSwitchTable(newDef, targets);
+                                anyChanged = true;
+                                cfgModified8a = true;
+                            }
+                        }
+                    }
+                }
+
+                // Remove redundant Jump/Branch directly to the immediately following Label
+                for (int i = 0; i < n; i++)
+                {
+                    ref var ins = ref instrs[i];
+                    if (ins.Op is IrOp.Jump or IrOp.BranchIfTrue or IrOp.BranchIfFalse)
+                    {
+                        int target = ins.Op == IrOp.Jump ? ins.Src0 : ins.Src1;
+                        int next = i + 1;
+                        while (next < n && instrs[next].Op == IrOp.Nop)
+                            next++;
+                        if (next < n && instrs[next].Op == IrOp.Label && instrs[next].Src0 == target)
+                        {
+                            ins = NopInstr;
+                            anyChanged = true;
+                            cfgModified8a = true;
+                        }
+                    }
                 }
             }
-
-            int ResolveLabel(int lbl)
+            finally
             {
-                int cur = lbl;
-                int steps = 0;
-                while ((uint)cur < (uint)labelTarget.Length && labelTarget[cur] >= 0 && steps < fn.LabelCount)
-                {
-                    cur = labelTarget[cur];
-                    steps++;
-                }
-                return cur;
+                if (rentedLabelTarget is not null)
+                    ArrayPool<int>.Shared.Return(rentedLabelTarget, clearArray: false);
             }
 
-            for (int i = 0; i < instrs.Count; i++)
+            if (cfgModified8a && hasCfg)
             {
-                var ins = instrs[i];
-                if (ins.Op == IrOp.Jump)
-                {
-                    int t = ResolveLabel(ins.Src0);
-                    if (t != ins.Src0)
-                    {
-                        instrs[i] = new IrInstruction { Op = IrOp.Jump, ResultType = IrType.Void, Dest = -1, Src0 = t };
-                        anyChanged = true;
-                    }
-                }
-                else if (ins.Op is IrOp.BranchIfTrue or IrOp.BranchIfFalse)
-                {
-                    int t = ResolveLabel(ins.Src1);
-                    if (t != ins.Src1)
-                    {
-                        instrs[i] = new IrInstruction { Op = ins.Op, ResultType = IrType.Void, Dest = -1, Src0 = ins.Src0, Src1 = t };
-                        anyChanged = true;
-                    }
-                }
-                else if (ins.Op == IrOp.Switch)
-                {
-                    var tbl = fn.SwitchTables[ins.Aux];
-                    int newDef = ResolveLabel(tbl.DefaultLabel);
-                    bool swChanged = newDef != tbl.DefaultLabel;
-                    var targets = tbl.TargetLabels;
-                    for (int t = 0; t < targets.Length; t++)
-                    {
-                        int nt = ResolveLabel(targets[t]);
-                        if (nt != targets[t]) { targets[t] = nt; swChanged = true; }
-                    }
-                    if (swChanged)
-                    {
-                        fn.SwitchTables[ins.Aux] = new IrSwitchTable(newDef, targets);
-                        anyChanged = true;
-                    }
-                }
-            }
-
-            // Remove redundant Jump/Branch directly to the immediately following Label
-            for (int i = 0; i < instrs.Count; i++)
-            {
-                var ins = instrs[i];
-                if (ins.Op is IrOp.Jump or IrOp.BranchIfTrue or IrOp.BranchIfFalse)
-                {
-                    int target = ins.Op == IrOp.Jump ? ins.Src0 : ins.Src1;
-                    int next = i + 1;
-                    while (next < instrs.Count && instrs[next].Op == IrOp.Nop)
-                        next++;
-                    if (next < instrs.Count && instrs[next].Op == IrOp.Label && instrs[next].Src0 == target)
-                    {
-                        instrs[i] = default; // Nop
-                        anyChanged = true;
-                    }
-                }
+                cachedCfg.Dispose();
+                hasCfg = false;
             }
         }
 
-        // 8b. Unreachable Block Pruning via CFG reachability
-        if (fn.LabelCount > 0)
+        // 8b. Unreachable Block Pruning via CFG reachability (reuses cachedCfg or builds reachability-only CFG without dominators!)
+        if (labelCount > 0)
         {
-            var cfg = BuildCfg(fn);
-            for (int b = 0; b < cfg.BlockCount; b++)
+            if (!hasCfg)
             {
-                if (cfg.Reachable[b]) continue;
-                for (int i = cfg.BlockStart[b]; i <= cfg.BlockEnd[b]; i++)
+                cachedCfg = BuildCfg(fn, needDominators: false);
+                hasCfg = true;
+            }
+            for (int b = 0; b < cachedCfg.BlockCount; b++)
+            {
+                if (cachedCfg.Reachable[b]) continue;
+                int bs = cachedCfg.BlockStart[b];
+                int be = cachedCfg.BlockEnd[b];
+                for (int i = bs; i <= be; i++)
                 {
                     if (instrs[i].Op != IrOp.Nop)
                     {
-                        instrs[i] = default;
+                        instrs[i] = NopInstr;
                         anyChanged = true;
                     }
                 }
@@ -3628,231 +4935,306 @@ internal static class IrOptimizer
         }
 
         // 8c. Worklist Dead Code Elimination (preserves all side-effecting & trapping instructions)
-        int valCount = fn.ValueTypes.Count;
-        var useCount = new int[valCount];
-        var defIdx = new int[valCount];
-        Array.Fill(defIdx, -1);
-
-        for (int i = 0; i < instrs.Count; i++)
+        int valCount = fn.ValueCount;
+        if (valCount > 0)
         {
-            var ins = instrs[i];
-            if (ins.Op == IrOp.Nop) continue;
-            if (ins.Dest >= 0) defIdx[ins.Dest] = i;
-
-            int mask = GetSsaOperandMask(ins.Op, fn.IsVoidReturn);
-            if ((mask & 1) != 0) useCount[ins.Src0]++;
-            if ((mask & 2) != 0) useCount[ins.Src1]++;
-            if ((mask & 4) != 0) useCount[ins.Src2]++;
-            if (ins.Op is IrOp.CallLocal or IrOp.TailCallLocal or IrOp.CallHelper)
+            var useCount = ArrayPool<int>.Shared.Rent(valCount);
+            var defIdx = ArrayPool<int>.Shared.Rent(valCount);
+            var deadWork = ArrayPool<int>.Shared.Rent(valCount);
+            try
             {
-                var ca = fn.CallArgs[ins.Src0].ArgValueIds;
-                for (int a = 0; a < ca.Length; a++)
-                    useCount[ca[a]]++;
+                useCount.AsSpan(0, valCount).Clear();
+                defIdx.AsSpan(0, valCount).Fill(-1);
+                var callArgs = fn.CallArgs;
+                bool isVoid = fn.IsVoidReturn;
+
+                for (int i = 0; i < n; i++)
+                {
+                    ref readonly var ins = ref instrs[i];
+                    if (ins.Op == IrOp.Nop) continue;
+                    if (ins.Dest >= 0) defIdx[ins.Dest] = i;
+
+                    int mask = GetSsaOperandMask(ins.Op, isVoid);
+                    if ((mask & 1) != 0) useCount[ins.Src0]++;
+                    if ((mask & 2) != 0) useCount[ins.Src1]++;
+                    if ((mask & 4) != 0) useCount[ins.Src2]++;
+                    if (callArgs is not null && ins.Op is IrOp.CallLocal or IrOp.TailCallLocal or IrOp.CallHelper)
+                    {
+                        var ca = callArgs[ins.Src0].ArgValueIds;
+                        for (int a = 0; a < ca.Length; a++)
+                            useCount[ca[a]]++;
+                    }
+                }
+
+                int deadSp = 0;
+                for (int v = 0; v < valCount; v++)
+                {
+                    if (useCount[v] == 0 && defIdx[v] >= 0 && CanDeleteIfUnused(instrs[defIdx[v]].Op))
+                        deadWork[deadSp++] = v;
+                }
+
+                while (deadSp > 0)
+                {
+                    int v = deadWork[--deadSp];
+                    int idx = defIdx[v];
+                    if (idx < 0) continue;
+                    var ins = instrs[idx];
+                    if (ins.Op == IrOp.Nop) continue;
+
+                    instrs[idx] = NopInstr;
+                    defIdx[v] = -1;
+                    anyChanged = true;
+
+                    int mask = GetSsaOperandMask(ins.Op, isVoid);
+                    if ((mask & 1) != 0 && --useCount[ins.Src0] == 0 && defIdx[ins.Src0] >= 0 && CanDeleteIfUnused(instrs[defIdx[ins.Src0]].Op))
+                        deadWork[deadSp++] = ins.Src0;
+                    if ((mask & 2) != 0 && --useCount[ins.Src1] == 0 && defIdx[ins.Src1] >= 0 && CanDeleteIfUnused(instrs[defIdx[ins.Src1]].Op))
+                        deadWork[deadSp++] = ins.Src1;
+                    if ((mask & 4) != 0 && --useCount[ins.Src2] == 0 && defIdx[ins.Src2] >= 0 && CanDeleteIfUnused(instrs[defIdx[ins.Src2]].Op))
+                        deadWork[deadSp++] = ins.Src2;
+                }
+            }
+            finally
+            {
+                ArrayPool<int>.Shared.Return(useCount, clearArray: false);
+                ArrayPool<int>.Shared.Return(defIdx, clearArray: false);
+                ArrayPool<int>.Shared.Return(deadWork, clearArray: false);
             }
         }
 
-        var deadWork = new Stack<int>();
-        for (int v = 0; v < valCount; v++)
-        {
-            if (useCount[v] == 0 && defIdx[v] >= 0 && CanDeleteIfUnused(instrs[defIdx[v]].Op))
-                deadWork.Push(v);
-        }
-
-        while (deadWork.Count > 0)
-        {
-            int v = deadWork.Pop();
-            int idx = defIdx[v];
-            if (idx < 0) continue;
-            var ins = instrs[idx];
-            if (ins.Op == IrOp.Nop) continue;
-
-            instrs[idx] = default;
-            defIdx[v] = -1;
-            anyChanged = true;
-
-            int mask = GetSsaOperandMask(ins.Op, fn.IsVoidReturn);
-            if ((mask & 1) != 0 && --useCount[ins.Src0] == 0 && defIdx[ins.Src0] >= 0 && CanDeleteIfUnused(instrs[defIdx[ins.Src0]].Op))
-                deadWork.Push(ins.Src0);
-            if ((mask & 2) != 0 && --useCount[ins.Src1] == 0 && defIdx[ins.Src1] >= 0 && CanDeleteIfUnused(instrs[defIdx[ins.Src1]].Op))
-                deadWork.Push(ins.Src1);
-            if ((mask & 4) != 0 && --useCount[ins.Src2] == 0 && defIdx[ins.Src2] >= 0 && CanDeleteIfUnused(instrs[defIdx[ins.Src2]].Op))
-                deadWork.Push(ins.Src2);
-        }
-
         // 8d. Remove unreferenced labels (which also enables merging consecutive basic blocks and unlocks BatchSimd!)
-        if (fn.LabelCount > 0)
+        if (labelCount > 0)
         {
-            var refs = CountLabelReferences(fn);
-            for (int i = 0; i < instrs.Count; i++)
+            int[]? rentedRefs = labelCount > 128 ? ArrayPool<int>.Shared.Rent(labelCount) : null;
+            Span<int> refs = rentedRefs is not null ? rentedRefs.AsSpan(0, labelCount) : stackalloc int[labelCount];
+            bool deletedLabel = false;
+            try
             {
-                if (instrs[i].Op == IrOp.Label && refs[instrs[i].Src0] == 0)
+                CountLabelReferences(fn, refs);
+                for (int i = 0; i < n; i++)
                 {
-                    instrs[i] = default;
-                    anyChanged = true;
+                    if (instrs[i].Op == IrOp.Label && refs[instrs[i].Src0] == 0)
+                    {
+                        instrs[i] = NopInstr;
+                        anyChanged = true;
+                        deletedLabel = true;
+                    }
                 }
+            }
+            finally
+            {
+                if (rentedRefs is not null)
+                    ArrayPool<int>.Shared.Return(rentedRefs, clearArray: false);
+            }
+
+            if (deletedLabel && hasCfg)
+            {
+                cachedCfg.Dispose();
+                hasCfg = false;
             }
         }
 
         return anyChanged;
     }
 
-    private static int[] CountLabelReferences(MutableFunction fn)
+    private static void CountLabelReferences(MutableFunction fn, Span<int> refs)
     {
-        var refs = new int[fn.LabelCount];
+        refs.Clear();
         var instrs = fn.Instrs;
-        for (int i = 0; i < instrs.Count; i++)
+        int n = fn.InstrCount;
+        var switchTables = fn.SwitchTables;
+        for (int i = 0; i < n; i++)
         {
-            var ins = instrs[i];
+            ref readonly var ins = ref instrs[i];
             if (ins.Op == IrOp.Jump)
                 refs[ins.Src0]++;
             else if (ins.Op is IrOp.BranchIfTrue or IrOp.BranchIfFalse)
                 refs[ins.Src1]++;
             else if (ins.Op == IrOp.Switch)
             {
-                var tbl = fn.SwitchTables[ins.Aux];
+                var tbl = switchTables![ins.Aux];
                 refs[tbl.DefaultLabel]++;
-                for (int t = 0; t < tbl.TargetLabels.Length; t++)
-                    refs[tbl.TargetLabels[t]]++;
+                var targets = tbl.TargetLabels;
+                for (int t = 0; t < targets.Length; t++)
+                    refs[targets[t]]++;
             }
         }
-        return refs;
     }
 
     // =========================================================================
-    // Dense Compaction -> Immutable IrFunction
+    // Dense Compaction -> Immutable IrFunction (ArrayPool-backed remaps)
     // =========================================================================
 
     private static IrFunction Compact(MutableFunction fn)
     {
         var instrs = fn.Instrs;
-        var valRemap = new int[fn.ValueTypes.Count];
-        Array.Fill(valRemap, -1);
-        var newValTypes = new List<IrType>(fn.ValueTypes.Count);
+        int n = fn.InstrCount;
+        int valCount = fn.ValueCount;
+        int localCount = fn.LocalCount;
+        int labelCount = fn.LabelCount;
+        int switchCount = fn.SwitchTables?.Count ?? 0;
 
-        var localRemap = new int[fn.Locals.Count];
-        Array.Fill(localRemap, -1);
-        var newLocals = new List<IrType>(fn.Locals.Count);
+        int[]? rentedValRemap = valCount > 0 ? ArrayPool<int>.Shared.Rent(valCount) : null;
+        int[]? rentedLocalRemap = localCount > 64 ? ArrayPool<int>.Shared.Rent(localCount) : null;
+        int[]? rentedLabelRemap = labelCount > 128 ? ArrayPool<int>.Shared.Rent(labelCount) : null;
+        int[]? rentedSwitchRemap = switchCount > 32 ? ArrayPool<int>.Shared.Rent(switchCount) : null;
 
-        var labelRemap = new int[fn.LabelCount];
-        Array.Fill(labelRemap, -1);
-        int newLabelCount = 0;
+        Span<int> valRemap = rentedValRemap is not null ? rentedValRemap.AsSpan(0, valCount) : default;
+        Span<int> localRemap = localCount == 0 ? default : (rentedLocalRemap is not null ? rentedLocalRemap.AsSpan(0, localCount) : stackalloc int[localCount]);
+        Span<int> labelRemap = labelCount == 0 ? default : (rentedLabelRemap is not null ? rentedLabelRemap.AsSpan(0, labelCount) : stackalloc int[labelCount]);
+        Span<int> switchRemap = switchCount == 0 ? default : (rentedSwitchRemap is not null ? rentedSwitchRemap.AsSpan(0, switchCount) : stackalloc int[switchCount]);
 
-        var switchRemap = new int[fn.SwitchTables.Count];
-        Array.Fill(switchRemap, -1);
-        var newSwitches = new List<IrSwitchTable>();
-
-        var newCallArgs = new List<IrCallArgs>();
-
-        // First pass: assign dense IDs to live labels, locals, and SSA values
-        int liveCount = 0;
-        for (int i = 0; i < instrs.Count; i++)
+        try
         {
-            var ins = instrs[i];
-            if (ins.Op == IrOp.Nop) continue;
-            liveCount++;
+            valRemap.Fill(-1);
+            localRemap.Fill(-1);
+            labelRemap.Fill(-1);
+            switchRemap.Fill(-1);
 
-            if (ins.Op == IrOp.Label)
+            int newLabelCount = 0;
+            int newLocalCount = 0;
+            int newValCount = 0;
+            int newSwitchCount = 0;
+            int newCallArgCount = 0;
+            int liveCount = 0;
+
+            // First pass: assign dense IDs and exact counts (no intermediate List -> ToArray copies!)
+            for (int i = 0; i < n; i++)
             {
-                labelRemap[ins.Src0] = newLabelCount++;
-            }
-            else if (ins.Op is IrOp.LoadLocal or IrOp.StoreLocal)
-            {
-                if (localRemap[ins.Src0] < 0)
+                ref readonly var ins = ref instrs[i];
+                if (ins.Op == IrOp.Nop) continue;
+                liveCount++;
+
+                if (ins.Op == IrOp.Label)
                 {
-                    localRemap[ins.Src0] = newLocals.Count;
-                    newLocals.Add(fn.Locals[ins.Src0]);
+                    labelRemap[ins.Src0] = newLabelCount++;
                 }
-            }
-
-            if (ins.Dest >= 0)
-            {
-                valRemap[ins.Dest] = newValTypes.Count;
-                newValTypes.Add(ins.ResultType);
-            }
-        }
-
-        // Second pass: emit compacted instruction array
-        var compacted = new IrInstruction[liveCount];
-        int outIdx = 0;
-        for (int i = 0; i < instrs.Count; i++)
-        {
-            var ins = instrs[i];
-            if (ins.Op == IrOp.Nop) continue;
-
-            int dest = ins.Dest >= 0 ? valRemap[ins.Dest] : -1;
-            int mask = GetSsaOperandMask(ins.Op, fn.IsVoidReturn);
-            int s0 = (mask & 1) != 0 ? valRemap[ins.Src0] : ins.Src0;
-            int s1 = (mask & 2) != 0 ? valRemap[ins.Src1] : ins.Src1;
-            int s2 = (mask & 4) != 0 ? valRemap[ins.Src2] : ins.Src2;
-            int aux = ins.Aux;
-
-            switch (ins.Op)
-            {
-                case IrOp.LoadLocal:
-                case IrOp.StoreLocal:
-                    s0 = localRemap[s0];
-                    break;
-                case IrOp.Label:
-                case IrOp.Jump:
-                    s0 = labelRemap[s0];
-                    break;
-                case IrOp.BranchIfTrue:
-                case IrOp.BranchIfFalse:
-                    s1 = labelRemap[s1];
-                    break;
-                case IrOp.Switch:
+                else if (ins.Op is IrOp.LoadLocal or IrOp.StoreLocal)
                 {
-                    int mappedSw = switchRemap[aux];
-                    if (mappedSw < 0)
+                    if (localRemap[ins.Src0] < 0)
+                        localRemap[ins.Src0] = newLocalCount++;
+                }
+                else if (ins.Op == IrOp.Switch)
+                {
+                    if (switchRemap[ins.Aux] < 0)
+                        switchRemap[ins.Aux] = newSwitchCount++;
+                }
+                else if (ins.Op is IrOp.CallLocal or IrOp.TailCallLocal or IrOp.CallHelper)
+                {
+                    newCallArgCount++;
+                }
+
+                if (ins.Dest >= 0)
+                    valRemap[ins.Dest] = newValCount++;
+            }
+
+            var newLocals = newLocalCount == 0 ? Array.Empty<IrType>() : new IrType[newLocalCount];
+            for (int l = 0; l < localCount; l++)
+            {
+                int mapped = localRemap[l];
+                if (mapped >= 0)
+                    newLocals[mapped] = fn.Locals[l];
+            }
+
+            var newValTypes = newValCount == 0 ? Array.Empty<IrType>() : new IrType[newValCount];
+            var newSwitches = newSwitchCount == 0 ? Array.Empty<IrSwitchTable>() : new IrSwitchTable[newSwitchCount];
+            var newCallArgs = newCallArgCount == 0 ? Array.Empty<IrCallArgs>() : new IrCallArgs[newCallArgCount];
+            var compacted = liveCount == 0 ? Array.Empty<IrInstruction>() : new IrInstruction[liveCount];
+
+            // Second pass: emit compacted instruction array directly
+            int outIdx = 0;
+            int callOutIdx = 0;
+            bool isVoid = fn.IsVoidReturn;
+            var oldSwitches = fn.SwitchTables;
+            var oldCallArgs = fn.CallArgs;
+
+            for (int i = 0; i < n; i++)
+            {
+                ref readonly var ins = ref instrs[i];
+                if (ins.Op == IrOp.Nop) continue;
+
+                int dest = ins.Dest >= 0 ? valRemap[ins.Dest] : -1;
+                if (dest >= 0) newValTypes[dest] = ins.ResultType;
+
+                int mask = GetSsaOperandMask(ins.Op, isVoid);
+                int s0 = (mask & 1) != 0 ? valRemap[ins.Src0] : ins.Src0;
+                int s1 = (mask & 2) != 0 ? valRemap[ins.Src1] : ins.Src1;
+                int s2 = (mask & 4) != 0 ? valRemap[ins.Src2] : ins.Src2;
+                int aux = ins.Aux;
+
+                switch (ins.Op)
+                {
+                    case IrOp.LoadLocal:
+                    case IrOp.StoreLocal:
+                        s0 = localRemap[s0];
+                        break;
+                    case IrOp.Label:
+                    case IrOp.Jump:
+                        s0 = labelRemap[s0];
+                        break;
+                    case IrOp.BranchIfTrue:
+                    case IrOp.BranchIfFalse:
+                        s1 = labelRemap[s1];
+                        break;
+                    case IrOp.Switch:
                     {
-                        var oldTbl = fn.SwitchTables[aux];
-                        var remappedTargets = new int[oldTbl.TargetLabels.Length];
-                        for (int t = 0; t < remappedTargets.Length; t++)
-                            remappedTargets[t] = labelRemap[oldTbl.TargetLabels[t]];
-                        mappedSw = newSwitches.Count;
-                        newSwitches.Add(new IrSwitchTable(labelRemap[oldTbl.DefaultLabel], remappedTargets));
-                        switchRemap[aux] = mappedSw;
+                        int mappedSw = switchRemap[aux];
+                        if (newSwitches[mappedSw] is null)
+                        {
+                            var oldTbl = oldSwitches![aux];
+                            var remappedTargets = new int[oldTbl.TargetLabels.Length];
+                            for (int t = 0; t < remappedTargets.Length; t++)
+                                remappedTargets[t] = labelRemap[oldTbl.TargetLabels[t]];
+                            newSwitches[mappedSw] = new IrSwitchTable(labelRemap[oldTbl.DefaultLabel], remappedTargets);
+                        }
+                        aux = mappedSw;
+                        break;
                     }
-                    aux = mappedSw;
-                    break;
+                    case IrOp.CallLocal:
+                    case IrOp.TailCallLocal:
+                    case IrOp.CallHelper:
+                    {
+                        var oldArgs = oldCallArgs![s0].ArgValueIds;
+                        var remappedArgs = new int[oldArgs.Length];
+                        for (int a = 0; a < oldArgs.Length; a++)
+                            remappedArgs[a] = valRemap[oldArgs[a]];
+                        s0 = callOutIdx;
+                        newCallArgs[callOutIdx++] = new IrCallArgs(remappedArgs);
+                        break;
+                    }
                 }
-                case IrOp.CallLocal:
-                case IrOp.TailCallLocal:
-                case IrOp.CallHelper:
+
+                compacted[outIdx++] = new IrInstruction
                 {
-                    var oldArgs = fn.CallArgs[s0].ArgValueIds;
-                    var remappedArgs = new int[oldArgs.Length];
-                    for (int a = 0; a < oldArgs.Length; a++)
-                        remappedArgs[a] = valRemap[oldArgs[a]];
-                    s0 = newCallArgs.Count;
-                    newCallArgs.Add(new IrCallArgs(remappedArgs));
-                    break;
-                }
+                    Op = ins.Op,
+                    ResultType = ins.ResultType,
+                    Dest = dest,
+                    Src0 = s0,
+                    Src1 = s1,
+                    Src2 = s2,
+                    Aux = aux,
+                    Imm = ins.Imm,
+                };
             }
 
-            compacted[outIdx++] = new IrInstruction
-            {
-                Op = ins.Op,
-                ResultType = ins.ResultType,
-                Dest = dest,
-                Src0 = s0,
-                Src1 = s1,
-                Src2 = s2,
-                Aux = aux,
-                Imm = ins.Imm,
-            };
+            return new IrFunction(
+                fn.Id,
+                fn.Name,
+                fn.Signature,
+                newLocals,
+                compacted,
+                newValTypes,
+                newLabelCount,
+                newSwitches,
+                newCallArgs);
         }
-
-        return new IrFunction(
-            fn.Id,
-            fn.Name,
-            fn.Signature,
-            newLocals.Count == 0 ? Array.Empty<IrType>() : newLocals.ToArray(),
-            compacted,
-            newValTypes.Count == 0 ? Array.Empty<IrType>() : newValTypes.ToArray(),
-            newLabelCount,
-            newSwitches.Count == 0 ? Array.Empty<IrSwitchTable>() : newSwitches.ToArray(),
-            newCallArgs.Count == 0 ? Array.Empty<IrCallArgs>() : newCallArgs.ToArray());
+        finally
+        {
+            if (rentedValRemap is not null) ArrayPool<int>.Shared.Return(rentedValRemap, clearArray: false);
+            if (rentedLocalRemap is not null) ArrayPool<int>.Shared.Return(rentedLocalRemap, clearArray: false);
+            if (rentedLabelRemap is not null) ArrayPool<int>.Shared.Return(rentedLabelRemap, clearArray: false);
+            if (rentedSwitchRemap is not null) ArrayPool<int>.Shared.Return(rentedSwitchRemap, clearArray: false);
+        }
     }
 
     // =========================================================================

@@ -72,7 +72,7 @@ public static class IrVerifier
         public int[]? RentedDomInts;
         public ulong[]? RentedBypass64;
         public ulong ComputedMask64;
-        public Dictionary<int, bool[]>? LargeCache;
+        public int[]? RentedLargeDom;
 
         public void Dispose()
         {
@@ -85,6 +85,11 @@ public static class IrVerifier
             {
                 ArrayPool<ulong>.Shared.Return(RentedBypass64);
                 RentedBypass64 = null;
+            }
+            if (RentedLargeDom is not null)
+            {
+                ArrayPool<int>.Shared.Return(RentedLargeDom);
+                RentedLargeDom = null;
             }
         }
     }
@@ -229,13 +234,17 @@ public static class IrVerifier
             return (reachableMask & (1UL << useBlock)) == 0;
         }
 
-        dom.LargeCache ??= new Dictionary<int, bool[]>();
-        if (!dom.LargeCache.TryGetValue(defBlock, out var reachableBlocks))
+        var domTimes = dom.RentedLargeDom;
+        if (domTimes is null)
         {
-            reachableBlocks = ComputeBypassBlocksLarge(fn, instrs, labelMarks, instrToBlock, blockEnd, blockCount, worklist, defBlock);
-            dom.LargeCache[defBlock] = reachableBlocks;
+            domTimes = ComputeLargeDomTimestamps(fn, instrs, labelMarks, instrToBlock, blockEnd, blockCount);
+            dom.RentedLargeDom = domTimes;
         }
-        return !reachableBlocks[useBlock];
+        int useTin = domTimes[useBlock];
+        if (useTin == 0)
+            return true; // unreachable useBlock is vacuously dominated
+        int defTin = domTimes[defBlock];
+        return defTin != 0 && defTin <= useTin && domTimes[blockCount + useBlock] <= domTimes[blockCount + defBlock];
     }
 
     private static ulong ComputeBypassMask64(
@@ -342,96 +351,330 @@ public static class IrVerifier
         return reachable;
     }
 
-    private static bool[] ComputeBypassBlocksLarge(
+    private static int[] ComputeLargeDomTimestamps(
         IrFunction fn,
         IrInstruction[] instrs,
         ReadOnlySpan<int> labelMarks,
         ReadOnlySpan<int> instrToBlock,
         ReadOnlySpan<int> blockEnd,
-        int blockCount,
-        Span<int> worklist,
-        int defBlock)
+        int blockCount)
     {
-        var reachable = new bool[blockCount];
-        int sp = 0;
-        if (defBlock != 0)
-        {
-            reachable[0] = true;
-            worklist[sp++] = 0;
-        }
+        var domTimes = ArrayPool<int>.Shared.Rent(blockCount * 2);
+        var succOffsets = ArrayPool<int>.Shared.Rent(blockCount + 1);
+        var predOffsets = ArrayPool<int>.Shared.Rent(blockCount + 1);
+        var inDeg = ArrayPool<int>.Shared.Rent(blockCount);
+        int[]? switchSeen = null;
+        int[]? succEdges = null;
+        int[]? predEdges = null;
+        var rpo = ArrayPool<int>.Shared.Rent(blockCount);
+        var rpoIndex = ArrayPool<int>.Shared.Rent(blockCount);
+        var idom = ArrayPool<int>.Shared.Rent(blockCount);
+        var stackNode = ArrayPool<int>.Shared.Rent(blockCount);
+        var stackEdge = ArrayPool<int>.Shared.Rent(blockCount);
+        var domChildHead = ArrayPool<int>.Shared.Rent(blockCount);
+        var domChildNext = ArrayPool<int>.Shared.Rent(blockCount);
 
-        while (sp > 0)
+        try
         {
-            int b = worklist[--sp];
-            ref readonly var term = ref instrs[blockEnd[b]];
-            switch (term.Op)
+            inDeg.AsSpan(0, blockCount).Clear();
+            int totalEdges = 0;
+            succOffsets[0] = 0;
+
+            for (int b = 0; b < blockCount; b++)
             {
-                case IrOp.Return:
-                case IrOp.Trap:
-                case IrOp.TailCallLocal:
-                    break;
-                case IrOp.Jump:
+                ref readonly var term = ref instrs[blockEnd[b]];
+                int deg = 0;
+                switch (term.Op)
                 {
-                    int target = instrToBlock[labelMarks[term.Src0]];
-                    if (target != defBlock && !reachable[target])
+                    case IrOp.Return:
+                    case IrOp.Trap:
+                    case IrOp.TailCallLocal:
+                        break;
+                    case IrOp.Jump:
                     {
-                        reachable[target] = true;
-                        worklist[sp++] = target;
+                        int to = instrToBlock[labelMarks[term.Src0]];
+                        deg = 1;
+                        inDeg[to]++;
+                        break;
                     }
-                    break;
-                }
-                case IrOp.BranchIfTrue:
-                case IrOp.BranchIfFalse:
-                {
-                    int next = b + 1;
-                    if (next < blockCount && next != defBlock && !reachable[next])
+                    case IrOp.BranchIfTrue:
+                    case IrOp.BranchIfFalse:
                     {
-                        reachable[next] = true;
-                        worklist[sp++] = next;
-                    }
-                    int target = instrToBlock[labelMarks[term.Src1]];
-                    if (target != defBlock && !reachable[target])
-                    {
-                        reachable[target] = true;
-                        worklist[sp++] = target;
-                    }
-                    break;
-                }
-                case IrOp.Switch:
-                {
-                    var tbl = fn.SwitchTables[term.Aux];
-                    int defTarget = instrToBlock[labelMarks[tbl.DefaultLabel]];
-                    if (defTarget != defBlock && !reachable[defTarget])
-                    {
-                        reachable[defTarget] = true;
-                        worklist[sp++] = defTarget;
-                    }
-                    var targets = tbl.TargetLabels;
-                    for (int t = 0; t < targets.Length; t++)
-                    {
-                        int target = instrToBlock[labelMarks[targets[t]]];
-                        if (target != defBlock && !reachable[target])
+                        int fall = b + 1 < blockCount ? b + 1 : -1;
+                        int to = instrToBlock[labelMarks[term.Src1]];
+                        if (fall >= 0)
                         {
-                            reachable[target] = true;
-                            worklist[sp++] = target;
+                            deg++;
+                            inDeg[fall]++;
                         }
+                        if (to != fall)
+                        {
+                            deg++;
+                            inDeg[to]++;
+                        }
+                        break;
                     }
-                    break;
-                }
-                default:
-                {
-                    int next = b + 1;
-                    if (next < blockCount && next != defBlock && !reachable[next])
+                    case IrOp.Switch:
                     {
-                        reachable[next] = true;
-                        worklist[sp++] = next;
+                        if (switchSeen is null)
+                        {
+                            switchSeen = ArrayPool<int>.Shared.Rent(blockCount);
+                            switchSeen.AsSpan(0, blockCount).Clear();
+                        }
+                        int stamp = b + 1;
+                        var tbl = fn.SwitchTables[term.Aux];
+                        int defTo = instrToBlock[labelMarks[tbl.DefaultLabel]];
+                        if (switchSeen[defTo] != stamp)
+                        {
+                            switchSeen[defTo] = stamp;
+                            deg++;
+                            inDeg[defTo]++;
+                        }
+                        var targets = tbl.TargetLabels;
+                        for (int t = 0; t < targets.Length; t++)
+                        {
+                            int to = instrToBlock[labelMarks[targets[t]]];
+                            if (switchSeen[to] != stamp)
+                            {
+                                switchSeen[to] = stamp;
+                                deg++;
+                                inDeg[to]++;
+                            }
+                        }
+                        break;
                     }
-                    break;
+                    default:
+                        if (b + 1 < blockCount)
+                        {
+                            deg = 1;
+                            inDeg[b + 1]++;
+                        }
+                        break;
+                }
+                totalEdges += deg;
+                succOffsets[b + 1] = totalEdges;
+            }
+
+            succEdges = totalEdges > 0 ? ArrayPool<int>.Shared.Rent(totalEdges) : Array.Empty<int>();
+            predEdges = totalEdges > 0 ? ArrayPool<int>.Shared.Rent(totalEdges) : Array.Empty<int>();
+
+            int pAcc = 0;
+            predOffsets[0] = 0;
+            for (int b = 0; b < blockCount; b++)
+            {
+                int d = inDeg[b];
+                inDeg[b] = pAcc;
+                pAcc += d;
+                predOffsets[b + 1] = pAcc;
+            }
+
+            for (int b = 0; b < blockCount; b++)
+            {
+                ref readonly var term = ref instrs[blockEnd[b]];
+                int sPos = succOffsets[b];
+                switch (term.Op)
+                {
+                    case IrOp.Return:
+                    case IrOp.Trap:
+                    case IrOp.TailCallLocal:
+                        break;
+                    case IrOp.Jump:
+                    {
+                        int to = instrToBlock[labelMarks[term.Src0]];
+                        succEdges[sPos++] = to;
+                        predEdges[inDeg[to]++] = b;
+                        break;
+                    }
+                    case IrOp.BranchIfTrue:
+                    case IrOp.BranchIfFalse:
+                    {
+                        int fall = b + 1 < blockCount ? b + 1 : -1;
+                        int to = instrToBlock[labelMarks[term.Src1]];
+                        if (fall >= 0)
+                        {
+                            succEdges[sPos++] = fall;
+                            predEdges[inDeg[fall]++] = b;
+                        }
+                        if (to != fall)
+                        {
+                            succEdges[sPos++] = to;
+                            predEdges[inDeg[to]++] = b;
+                        }
+                        break;
+                    }
+                    case IrOp.Switch:
+                    {
+                        int stamp = -(b + 1);
+                        var tbl = fn.SwitchTables[term.Aux];
+                        int defTo = instrToBlock[labelMarks[tbl.DefaultLabel]];
+                        if (switchSeen![defTo] != stamp)
+                        {
+                            switchSeen[defTo] = stamp;
+                            succEdges[sPos++] = defTo;
+                            predEdges[inDeg[defTo]++] = b;
+                        }
+                        var targets = tbl.TargetLabels;
+                        for (int t = 0; t < targets.Length; t++)
+                        {
+                            int to = instrToBlock[labelMarks[targets[t]]];
+                            if (switchSeen[to] != stamp)
+                            {
+                                switchSeen[to] = stamp;
+                                succEdges[sPos++] = to;
+                                predEdges[inDeg[to]++] = b;
+                            }
+                        }
+                        break;
+                    }
+                    default:
+                        if (b + 1 < blockCount)
+                        {
+                            int to = b + 1;
+                            succEdges[sPos++] = to;
+                            predEdges[inDeg[to]++] = b;
+                        }
+                        break;
                 }
             }
-        }
 
-        return reachable;
+            // Iterative DFS for RPO & reachability (rpoIndex[b] == -1: unvisited, -2: visited, >=0: RPO index)
+            rpoIndex.AsSpan(0, blockCount).Fill(-1);
+            int rpoCount = 0;
+            int sp = 0;
+            rpoIndex[0] = -2;
+            stackNode[sp] = 0;
+            stackEdge[sp] = succOffsets[0];
+            sp++;
+
+            while (sp > 0)
+            {
+                int u = stackNode[sp - 1];
+                int ei = stackEdge[sp - 1];
+                int eEnd = succOffsets[u + 1];
+                if (ei < eEnd)
+                {
+                    stackEdge[sp - 1] = ei + 1;
+                    int v = succEdges[ei];
+                    if (rpoIndex[v] == -1)
+                    {
+                        rpoIndex[v] = -2;
+                        stackNode[sp] = v;
+                        stackEdge[sp] = succOffsets[v];
+                        sp++;
+                    }
+                }
+                else
+                {
+                    rpo[rpoCount++] = u;
+                    sp--;
+                }
+            }
+
+            rpo.AsSpan(0, rpoCount).Reverse();
+            for (int i = 0; i < rpoCount; i++)
+                rpoIndex[rpo[i]] = i;
+
+            // Cooper-Harvey-Kennedy iterative dominators
+            idom.AsSpan(0, blockCount).Fill(-1);
+            idom[0] = 0;
+            bool domChanged = true;
+            while (domChanged)
+            {
+                domChanged = false;
+                for (int r = 1; r < rpoCount; r++)
+                {
+                    int b = rpo[r];
+                    int newIdom = -1;
+                    int pStart = predOffsets[b];
+                    int pEnd = predOffsets[b + 1];
+                    for (int pi = pStart; pi < pEnd; pi++)
+                    {
+                        int p = predEdges[pi];
+                        if (idom[p] >= 0)
+                        {
+                            if (newIdom < 0)
+                            {
+                                newIdom = p;
+                            }
+                            else
+                            {
+                                int f1 = p, f2 = newIdom;
+                                while (f1 != f2)
+                                {
+                                    while (rpoIndex[f1] > rpoIndex[f2]) f1 = idom[f1];
+                                    while (rpoIndex[f2] > rpoIndex[f1]) f2 = idom[f2];
+                                }
+                                newIdom = f1;
+                            }
+                        }
+                    }
+                    if (newIdom >= 0 && idom[b] != newIdom)
+                    {
+                        idom[b] = newIdom;
+                        domChanged = true;
+                    }
+                }
+            }
+
+            // Build intrusive dominator tree children lists
+            domChildHead.AsSpan(0, blockCount).Fill(-1);
+            domChildNext.AsSpan(0, blockCount).Fill(-1);
+            for (int b = blockCount - 1; b >= 1; b--)
+            {
+                int p = idom[b];
+                if (p >= 0)
+                {
+                    domChildNext[b] = domChildHead[p];
+                    domChildHead[p] = b;
+                }
+            }
+
+            // Iterative DFS on dominator tree for O(1) tin/tout ancestor queries (tin == 0 => unreachable)
+            domTimes.AsSpan(0, blockCount * 2).Clear();
+            int timer = 0;
+            sp = 0;
+            domTimes[0] = ++timer;
+            stackNode[sp] = 0;
+            stackEdge[sp] = domChildHead[0];
+            sp++;
+
+            while (sp > 0)
+            {
+                int u = stackNode[sp - 1];
+                int c = stackEdge[sp - 1];
+                if (c >= 0)
+                {
+                    stackEdge[sp - 1] = domChildNext[c];
+                    domTimes[c] = ++timer;
+                    stackNode[sp] = c;
+                    stackEdge[sp] = domChildHead[c];
+                    sp++;
+                }
+                else
+                {
+                    domTimes[blockCount + u] = timer;
+                    sp--;
+                }
+            }
+
+            return domTimes;
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(succOffsets, clearArray: false);
+            ArrayPool<int>.Shared.Return(predOffsets, clearArray: false);
+            ArrayPool<int>.Shared.Return(inDeg, clearArray: false);
+            if (switchSeen is not null) ArrayPool<int>.Shared.Return(switchSeen, clearArray: false);
+            if (succEdges is not null && succEdges.Length > 0) ArrayPool<int>.Shared.Return(succEdges, clearArray: false);
+            if (predEdges is not null && predEdges.Length > 0) ArrayPool<int>.Shared.Return(predEdges, clearArray: false);
+            ArrayPool<int>.Shared.Return(rpo, clearArray: false);
+            ArrayPool<int>.Shared.Return(rpoIndex, clearArray: false);
+            ArrayPool<int>.Shared.Return(idom, clearArray: false);
+            ArrayPool<int>.Shared.Return(stackNode, clearArray: false);
+            ArrayPool<int>.Shared.Return(stackEdge, clearArray: false);
+            ArrayPool<int>.Shared.Return(domChildHead, clearArray: false);
+            ArrayPool<int>.Shared.Return(domChildNext, clearArray: false);
+        }
     }
 
     private static void VerifyFunction(IrModule module, IrFunction fn)

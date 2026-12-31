@@ -11,7 +11,7 @@ namespace MicroJit.Runtime;
 /// </summary>
 /// <remarks>
 /// Obtain a snapshot at any time via <see cref="JitCompiler.GetMemoryStats"/> or <see cref="JitMetrics.GetMemoryStats"/>.
-/// On .NET 8+, the same counters are also published automatically through MicroJit's default <c>System.Diagnostics.Metrics.Meter</c>
+/// On .NET 10+, the same counters are also published automatically through MicroJit's default <c>System.Diagnostics.Metrics.Meter</c>
 /// (<see cref="JitMetrics.MeterName"/> = <c>"MicroJit"</c>) for OpenTelemetry, <c>dotnet-counters</c>, and <c>MeterListener</c>.
 /// </remarks>
 public readonly record struct JitMemoryStats
@@ -61,7 +61,7 @@ public readonly record struct JitMemoryStats
 /// </summary>
 /// <remarks>
 /// <para>
-/// On .NET 8+, MicroJit publishes live memory gauges, cumulative allocation counters, and compilation duration histograms
+/// On .NET 10+, MicroJit publishes live memory gauges, cumulative allocation counters, and compilation duration histograms
 /// on a default <c>Meter</c> named <see cref="MeterName"/> (<c>"MicroJit"</c>). Subscribe using
 /// OpenTelemetry (<c>.AddMeter(JitMetrics.MeterName)</c>), <c>dotnet-counters monitor --counters MicroJit</c>,
 /// or <c>MeterListener</c>.

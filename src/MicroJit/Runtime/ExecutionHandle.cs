@@ -533,7 +533,7 @@ public sealed unsafe class ExecutionHandle : IDisposable
             else if (MicroJitFeatureSwitches.IsInterpreterEnabled)
             {
                 ranInterpreted = true;
-                result = IrInterpreter.Execute(_module.ExecIrModule, _funcIndex, &ctx, host, arg0, arg1, arg2, arg3);
+                result = IrInterpreter.Execute(slot.InterpretedIr ?? _module.ExecIrModule, _funcIndex, &ctx, host, arg0, arg1, arg2, arg3);
             }
             else
             {

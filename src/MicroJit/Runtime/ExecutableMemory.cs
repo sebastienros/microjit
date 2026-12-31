@@ -244,7 +244,7 @@ internal sealed unsafe class ExecutableCodeArena
         if (machineCode.Length > _slabSizeBytes / 2 || Volatile.Read(ref _dualMapSupport) < 0)
             return ExecutableCodeBlock.AllocateStandalone(machineCode, this);
 
-        int alignedLen = (machineCode.Length + 15) & ~15;
+        int alignedLen = (machineCode.Length + 31) & ~31;
 
         lock (_lock)
         {

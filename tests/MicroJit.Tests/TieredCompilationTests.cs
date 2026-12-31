@@ -313,6 +313,44 @@ public class TieredCompilationTests
     }
 
     [Fact]
+    public void DefaultRyuJitTiering_SelfRecursiveCallLocal_StartsAtLoopInitialTier_AndPromotesToO2()
+    {
+        if (!JitCompiler.IsNativeJitSupported) return;
+
+        // Non-tail self-recursive fib(n): n <= 1 ? n : fib(n - 1) + fib(n - 2)
+        var mb = new IrModuleBuilder();
+        var fn = mb.DefineFunction("fib", IrType.I32, IrType.I32);
+        var n = fn.ArgI32(0);
+        var lblRec = fn.DefineLabel();
+        fn.BranchIfTrue(fn.GtS(n, fn.ConstI32(1)), lblRec);
+        fn.Return(n);
+        fn.MarkLabel(lblRec);
+        var a = fn.CallLocalI32(new FuncId(fn.Id), fn.Sub(n, fn.ConstI32(1)).AsValue());
+        var b = fn.CallLocalI32(new FuncId(fn.Id), fn.Sub(n, fn.ConstI32(2)).AsValue());
+        fn.Return(fn.Add(a, b));
+
+        var ir = mb.Build();
+        using var mod = JitCompiler.Compile(ir, new CompilationOptions
+        {
+            Backend = JitBackendKind.NativeJit,
+            Tiering = TieringOptions.Default with
+            {
+                HotThreshold = 16,
+                BackgroundCompilation = false,
+            },
+        });
+
+        var fib = mod.GetFunction("fib");
+        // Self-recursive CallLocal must start at LoopInitialTier (O1), not O0!
+        Assert.Equal(OptimizationLevel.O1, fib.CurrentOptimizationLevel);
+
+        // Single call fib(10) executes 177 internal invocations, expiring HotThreshold=16 on return
+        Assert.Equal(55, fib.InvokeI32(10));
+        Assert.Equal(OptimizationLevel.O2, fib.CurrentOptimizationLevel);
+        Assert.Equal(6765, fib.InvokeI32(20));
+    }
+
+    [Fact]
     public void InvokeBatch_PromotesTierAndUnlocksLazySimdBatchKernel()
     {
         if (!JitCompiler.IsNativeJitSupported) return;

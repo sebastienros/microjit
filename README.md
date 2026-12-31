@@ -161,7 +161,7 @@ Full benchmark tables — including CoreCLR JIT comparisons (`NCalc.ToLambda`, `
 
 ## Building & Running Locally
 
-Requires the .NET 10 SDK (automatically multi-targets `net10.0;net11.0` when .NET 11 is installed).
+Requires the .NET 11 SDK (plus the .NET 10 runtime to run `net10.0` tests and samples).
 
 ```bash
 # Run the test suite (240 tests: Interpreter/Native parity, optimization levels, tiering, verifier, cross-arch)

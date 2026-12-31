@@ -703,8 +703,8 @@ public readonly struct TieringOptions : IEquatable<TieringOptions>
     }
 
     /// <summary>
-    /// Gets or sets the initial execution tier for functions containing backward-edge loops or self-tail-calls
-    /// (<see cref="ExecutionTier.O1"/> by default, avoiding the Tier-0 single-call loop performance cliff without OSR).
+    /// Gets or sets the initial execution tier for functions containing backward-edge loops or self-recursive calls
+    /// (<see cref="ExecutionTier.O1"/> by default, avoiding the Tier-0 single-call loop/recursion performance cliff without OSR).
     /// </summary>
     public ExecutionTier LoopInitialTier
     {

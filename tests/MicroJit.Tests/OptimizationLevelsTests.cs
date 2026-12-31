@@ -176,11 +176,13 @@ public sealed class OptimizationLevelsTests
 
         // Default O2 (StrictRecursionDepth = false): inlines leaf & mid, so MaxRecursionDepth = 2 succeeds
         var optApprox = JitCompiler.OptimizeIr(ir, OptimizationOptions.O2);
+        IrVerifier.Verify(optApprox);
         Assert.DoesNotContain(optApprox.Functions[2].Instructions, i => i.Op == IrOp.CallLocal);
 
         // StrictRecursionDepth = true: refuses to inline CallLocal, preserving exact depth trap
         var strictOpts = OptimizationOptions.O2 with { StrictRecursionDepth = true };
         var optStrict = JitCompiler.OptimizeIr(ir, strictOpts);
+        IrVerifier.Verify(optStrict);
         Assert.Contains(optStrict.Functions[2].Instructions, i => i.Op == IrOp.CallLocal);
 
         var tightDepth = new ExecutionOptions { MaxRecursionDepth = 2 };
@@ -843,6 +845,7 @@ public sealed class OptimizationLevelsTests
 
         var irPure = mbPure.Build();
         var optPure = JitCompiler.OptimizeIr(irPure, OptimizationOptions.O3);
+        IrVerifier.Verify(optPure);
         Assert.Contains(optPure.Functions[0].Instructions, ins => ins.Op == IrOp.CheckFuel && ins.Imm == 4);
 
         using var interpPure = JitCompiler.Compile(irPure, new CompilationOptions { Backend = JitBackendKind.Interpreter, Optimization = OptimizationOptions.O0 });
@@ -890,6 +893,7 @@ public sealed class OptimizationLevelsTests
 
         var irBuf = mbBuf.Build();
         var optBuf = JitCompiler.OptimizeIr(irBuf, OptimizationOptions.O3);
+        IrVerifier.Verify(optBuf);
         // Must have unrolled (more than 1 BufLoadI32), and must NOT have coalesced CheckFuel(4)
         Assert.True(optBuf.Functions[0].Instructions.Count(ins => ins.Op == IrOp.BufLoadI32) >= 4);
         Assert.DoesNotContain(optBuf.Functions[0].Instructions, ins => ins.Op == IrOp.CheckFuel && ins.Imm == 4);
@@ -917,6 +921,601 @@ public sealed class OptimizationLevelsTests
                     return (int)s.InvokeWithReadOnlyBytes(smallBuf, n);
                 });
                 Assert.Equal(exp, got);
+            }
+        }
+    }
+
+    [Fact]
+    public void IrOptimizer_OutOfOrderDominatingBlocks_PreservesLinearDefBeforeUse_AcrossAllPassesAndTargets()
+    {
+        // 1. RunLocalForwarding: single-store local in dominating block linearly after LoadLocal
+        static (IrModule Mod, FuncId Fn, int Expected) BuildLocalForwardingRepro()
+        {
+            var mb = new IrModuleBuilder();
+            var fn = mb.DefineFunction("local_fwd_repro", IrType.I32, IrType.I32);
+            var arg = fn.ArgI32(0);
+            var loc = fn.DeclareLocalI32();
+            var lblBody = fn.DefineLabel();
+            var lblDom = fn.DefineLabel();
+
+            fn.Jump(lblDom);
+
+            fn.MarkLabel(lblBody); // linearly BEFORE lblDom, dominated by lblDom
+            var loaded = fn.LoadLocal(loc);
+            fn.Return(fn.Add(loaded, fn.ConstI32(1)));
+
+            fn.MarkLabel(lblDom); // dominates lblBody
+            var computed = fn.Add(arg, fn.ConstI32(10));
+            fn.StoreLocal(loc, computed);
+            fn.Jump(lblBody);
+
+            return (mb.Build(), new FuncId(fn.Id), 16);
+        }
+
+        // 2. RunGvnAndLoadCse: identical pure op in dominating block linearly after dominated block
+        static (IrModule Mod, FuncId Fn, int Expected) BuildGvnRepro()
+        {
+            var mb = new IrModuleBuilder();
+            var fn = mb.DefineFunction("gvn_repro", IrType.I32, IrType.I32);
+            var arg = fn.ArgI32(0);
+            var lblBody = fn.DefineLabel();
+            var lblDom = fn.DefineLabel();
+
+            fn.Jump(lblDom);
+
+            fn.MarkLabel(lblBody);
+            var x2 = fn.Add(arg, fn.ConstI32(10));
+            fn.Return(x2);
+
+            fn.MarkLabel(lblDom);
+            var x1 = fn.Add(arg, fn.ConstI32(10));
+            fn.BranchIfTrue(fn.Eq(x1, fn.ConstI32(0)), lblBody);
+            fn.Jump(lblBody);
+
+            return (mb.Build(), new FuncId(fn.Id), 15);
+        }
+
+        // 3. RunLicm: loop header linearly after loop body block
+        static (IrModule Mod, FuncId Fn, int Expected) BuildLicmRepro()
+        {
+            var mb = new IrModuleBuilder();
+            var fn = mb.DefineFunction("licm_repro", IrType.I32, IrType.I32);
+            var arg = fn.ArgI32(0);
+            var locI = fn.DeclareLocalI32();
+            var locAcc = fn.DeclareLocalI32();
+            var lblBody = fn.DefineLabel();
+            var lblHeader = fn.DefineLabel();
+            var lblExit = fn.DefineLabel();
+
+            fn.StoreLocal(locI, fn.ConstI32(0));
+            fn.StoreLocal(locAcc, fn.ConstI32(0));
+            fn.Jump(lblHeader);
+
+            fn.MarkLabel(lblBody); // linearly BEFORE lblHeader
+            var inv = fn.Add(arg, fn.ConstI32(7));
+            fn.StoreLocal(locAcc, fn.Add(fn.LoadLocal(locAcc), inv));
+            fn.StoreLocal(locI, fn.Add(fn.LoadLocal(locI), fn.ConstI32(1)));
+            fn.Jump(lblHeader);
+
+            fn.MarkLabel(lblExit);
+            fn.Return(fn.LoadLocal(locAcc));
+
+            fn.MarkLabel(lblHeader); // dominates lblBody
+            fn.BranchIfTrue(fn.LtS(fn.LoadLocal(locI), fn.ConstI32(3)), lblBody);
+            fn.Jump(lblExit);
+
+            return (mb.Build(), new FuncId(fn.Id), 36);
+        }
+
+        // 4. RunLicm: outside dominating block D placed linearly between loop header and loop body (header < D < body)
+        static (IrModule Mod, FuncId Fn, int Expected) BuildLicmMidDomRepro()
+        {
+            var mb = new IrModuleBuilder();
+            var fn = mb.DefineFunction("licm_mid_dom_repro", IrType.I32, IrType.I32);
+            var arg = fn.ArgI32(0);
+            var locI = fn.DeclareLocalI32();
+            var locAcc = fn.DeclareLocalI32();
+            var lblHeader = fn.DefineLabel();
+            var lblDom = fn.DefineLabel();
+            var lblBody = fn.DefineLabel();
+            var lblExit = fn.DefineLabel();
+
+            fn.StoreLocal(locI, fn.ConstI32(0));
+            fn.StoreLocal(locAcc, fn.ConstI32(0));
+            fn.Jump(lblDom);
+
+            fn.MarkLabel(lblHeader); // block 1
+            fn.BranchIfTrue(fn.LtS(fn.LoadLocal(locI), fn.ConstI32(3)), lblBody);
+            fn.Jump(lblExit);
+
+            fn.MarkLabel(lblDom); // block 2: dominates lblHeader AND lblBody, linearly after lblHeader
+            var outerDef = fn.Add(arg, fn.ConstI32(10));
+            fn.Jump(lblHeader);
+
+            fn.MarkLabel(lblBody); // block 3: uses outerDef (block 2 < block 3), hoisting to preheader before block 1 would break def-before-use without guard!
+            var inv = fn.Add(outerDef, fn.ConstI32(1));
+            fn.StoreLocal(locAcc, fn.Add(fn.LoadLocal(locAcc), inv));
+            fn.StoreLocal(locI, fn.Add(fn.LoadLocal(locI), fn.ConstI32(1)));
+            fn.Jump(lblHeader);
+
+            fn.MarkLabel(lblExit);
+            fn.Return(fn.LoadLocal(locAcc));
+
+            return (mb.Build(), new FuncId(fn.Id), 48);
+        }
+
+        // 5. RunLocalForwarding: unreachable LoadLocal linearly before StoreLocal with DCE disabled
+        static (IrModule Mod, FuncId Fn, int Expected) BuildUnreachableLoadBeforeStoreRepro()
+        {
+            var mb = new IrModuleBuilder();
+            var fn = mb.DefineFunction("dead_load_before_store", IrType.I32, IrType.I32);
+            var arg = fn.ArgI32(0);
+            var loc = fn.DeclareLocalI32();
+            var lblLive = fn.DefineLabel();
+            var lblDead = fn.DefineLabel();
+
+            fn.Jump(lblLive);
+
+            fn.MarkLabel(lblDead); // unreachable, linearly before StoreLocal
+            var deadLoad = fn.LoadLocal(loc);
+            fn.Return(fn.Add(deadLoad, fn.ConstI32(99)));
+
+            fn.MarkLabel(lblLive);
+            var v = fn.Add(arg, fn.ConstI32(4));
+            fn.StoreLocal(loc, v);
+            fn.Return(fn.Add(fn.LoadLocal(loc), fn.ConstI32(1)));
+
+            return (mb.Build(), new FuncId(fn.Id), 10);
+        }
+
+        var singlePassOpts = new[]
+        {
+            OptimizationOptions.O1 with { EnableLocalForwarding = true },
+            OptimizationOptions.O1 with { EnableValueNumberingAndLoadCse = true },
+            OptimizationOptions.O1 with { EnableLoopInvariantCodeMotion = true },
+            OptimizationOptions.O2,
+            OptimizationOptions.O3,
+            OptimizationOptions.Os,
+            OptimizationOptions.Oz,
+        };
+
+        var samples = new[]
+        {
+            BuildLocalForwardingRepro(),
+            BuildGvnRepro(),
+            BuildLicmRepro(),
+            BuildLicmMidDomRepro(),
+            BuildUnreachableLoadBeforeStoreRepro(),
+        };
+
+        foreach (var (mod, fnId, expected) in samples)
+        {
+            IrVerifier.Verify(mod);
+
+            // 1. Defense-in-depth check: per-pass guards preserve IrVerifier invariants even WITHOUT RPO canonicalization!
+            foreach (var opt in singlePassOpts)
+            {
+                var optNoRpo = IrOptimizer.OptimizeModuleWithoutRpo(mod, opt);
+                IrVerifier.Verify(optNoRpo);
+            }
+
+            // 2. Full pipeline (with RPO canonicalization): verifies IR, cross-arch emission, Interpreter, and NativeJit across all 6 presets!
+            foreach (var level in AllLevels)
+            {
+                var optIr = JitCompiler.OptimizeIr(mod, level);
+                IrVerifier.Verify(optIr);
+
+                Assert.NotEmpty(JitCompiler.EmitX64MachineCode(mod, windowsAbi: false, level));
+                Assert.NotEmpty(JitCompiler.EmitX64MachineCode(mod, windowsAbi: true, level));
+                Assert.NotEmpty(JitCompiler.EmitArm64MachineCode(mod, level));
+                Assert.NotEmpty(JitCompiler.EmitWasmModule(mod, level));
+
+                using var interpMod = JitCompiler.Compile(mod, new CompilationOptions
+                {
+                    Backend = JitBackendKind.Interpreter,
+                    Optimization = level,
+                });
+                Assert.Equal(expected, interpMod.GetFunction(fnId).InvokeI32(5));
+
+                if (JitCompiler.IsNativeJitSupported)
+                {
+                    using var natMod = JitCompiler.Compile(mod, new CompilationOptions
+                    {
+                        Backend = JitBackendKind.NativeJit,
+                        Optimization = level,
+                        Tiering = TieringOptions.Disabled,
+                    });
+                    Assert.Equal(expected, natMod.GetFunction(fnId).InvokeI32(5));
+                }
+            }
+        }
+
+        // Verify RPO canonicalization unlocks full optimization on jump-to-bottom CFGs:
+        // local_fwd_repro eliminates the local completely at O2!
+        var optLocalFwd = JitCompiler.OptimizeIr(samples[0].Mod, OptimizationOptions.O2);
+        Assert.Empty(optLocalFwd.Functions[0].Locals);
+
+        // gvn_repro eliminates the duplicate AddI32 at O2!
+        var optGvn = JitCompiler.OptimizeIr(samples[1].Mod, OptimizationOptions.O2);
+        Assert.Equal(1, optGvn.Functions[0].Instructions.Count(i => i.Op == IrOp.AddI32));
+
+        // 6. CheckBufWindow GVN with dominating block linearly after dominated block
+        {
+            var mb = new IrModuleBuilder();
+            var fn = mb.DefineFunction("gvn_window_repro", IrType.I32, IrType.I32);
+            var buf = new BufferId(0);
+            var off = fn.ArgI32(0);
+            var lblBody = fn.DefineLabel();
+            var lblDom = fn.DefineLabel();
+
+            fn.Jump(lblDom);
+
+            fn.MarkLabel(lblBody);
+            var w2 = fn.CheckBufWindow(buf, off, 4, writable: false);
+            fn.Return(fn.WindowLoadI32(w2, 0));
+
+            fn.MarkLabel(lblDom);
+            var w1 = fn.CheckBufWindow(buf, off, 8, writable: false);
+            var first = fn.WindowLoadI32(w1, 4);
+            fn.BranchIfTrue(fn.Eq(first, fn.ConstI32(0)), lblBody);
+            fn.Jump(lblBody);
+
+            var winMod = mb.Build();
+            IrVerifier.Verify(winMod);
+
+            var optWinNoRpo = IrOptimizer.OptimizeModuleWithoutRpo(winMod, OptimizationOptions.O2);
+            IrVerifier.Verify(optWinNoRpo);
+
+            var optWinO2 = JitCompiler.OptimizeIr(winMod, OptimizationOptions.O2);
+            IrVerifier.Verify(optWinO2);
+            Assert.Equal(1, optWinO2.Functions[0].Instructions.Count(i => i.Op == IrOp.CheckBufWindow));
+
+            byte[] data = new byte[12];
+            BitConverter.TryWriteBytes(data.AsSpan(0, 4), 12345);
+            BitConverter.TryWriteBytes(data.AsSpan(4, 4), 77);
+            using var natWin = JitCompiler.Compile(winMod, new CompilationOptions
+            {
+                Backend = JitBackendKind.Auto,
+                Optimization = OptimizationOptions.O2,
+            });
+            Assert.Equal(12345L, natWin.GetFunction("gvn_window_repro").InvokeWithReadOnlyBytes(data, 0));
+        }
+    }
+
+    [Fact]
+    public async Task TieredCompilation_OutOfOrderDominatingBlock_PromotesToO2InBackground()
+    {
+        if (!JitCompiler.IsNativeJitSupported) return;
+
+        var mb = new IrModuleBuilder();
+        var fn = mb.DefineFunction("local_fwd_tiered", IrType.I32, IrType.I32);
+        var arg = fn.ArgI32(0);
+        var loc = fn.DeclareLocalI32();
+        var lblBody = fn.DefineLabel();
+        var lblDom = fn.DefineLabel();
+
+        fn.Jump(lblDom);
+        fn.MarkLabel(lblBody);
+        fn.Return(fn.Add(fn.LoadLocal(loc), fn.ConstI32(1)));
+        fn.MarkLabel(lblDom);
+        fn.StoreLocal(loc, fn.Add(arg, fn.ConstI32(10)));
+        fn.Jump(lblBody);
+
+        using var cm = JitCompiler.Compile(mb.Build(), new CompilationOptions
+        {
+            Backend = JitBackendKind.NativeJit,
+            Tiering = TieringOptions.Default with
+            {
+                HotThreshold = 4,
+                BackgroundCompilation = true,
+            },
+        });
+
+        var f = cm.GetFunction("local_fwd_tiered");
+        for (int i = 0; i < 10; i++)
+            Assert.Equal(16, f.InvokeI32(5));
+
+        await cm.WaitForPendingTierUpsAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(OptimizationLevel.O2, f.CurrentOptimizationLevel);
+        Assert.Equal(16, f.InvokeI32(5));
+    }
+
+    [Fact]
+    public void X64RegisterAllocation_NestedLoopBailoutsAndHighLocalPressure_ParityAcrossModes()
+    {
+        // Models SharpES OSR nested loop with overflow/fuel bailouts, prologue/epilogue buffer spills,
+        // and 9 GPR locals (Issue #5.1 & #5.2).
+        static IrModule BuildOsrNestedLoop(int extraColdLocals, int outerLimit, int innerLimit)
+        {
+            var mb = new IrModuleBuilder();
+            var fn = mb.DefineFunction("osr_nested", IrType.I64, IrType.I64, IrType.I64);
+            var heapBuf = new BufferId(0);
+            var regBaseOff = fn.ToI32(fn.ArgI64(0));
+            var locFuel = fn.DeclareLocalI32();
+            fn.StoreLocal(locFuel, fn.ToI32(fn.ArgI64(1)));
+
+            int regCount = 5 + extraColdLocals;
+            var locs = new LocalI32[regCount];
+            for (int k = 0; k < regCount; k++)
+                locs[k] = fn.DeclareLocalI32();
+            var locRetPc = fn.DeclareLocalI64();
+
+            var lblExit = fn.DefineLabel();
+            var lblOuter = fn.DefineLabel();
+            var lblInner = fn.DefineLabel();
+
+            void EmitBailout(long pc)
+            {
+                fn.StoreLocal(locRetPc, fn.ConstI64(pc));
+                fn.Jump(lblExit);
+            }
+
+            for (int k = 0; k < regCount; k++)
+            {
+                var off = fn.Add(regBaseOff, fn.ConstI32(k * 4));
+                fn.StoreLocal(locs[k], fn.BufLoadI32(heapBuf, off));
+            }
+
+            var locS = locs[0];
+            var locI = locs[1];
+            var locJ = locs[2];
+            var locT1 = locs[3];
+            var locT2 = locs[4];
+
+            fn.MarkLabel(lblOuter);
+            fn.StoreLocal(locJ, fn.ConstI32(0));
+            fn.MarkLabel(lblInner);
+
+            fn.StoreLocal(locT1, fn.Xor(fn.LoadLocal(locJ), fn.LoadLocal(locI)));
+            fn.StoreLocal(locT2, fn.And(fn.LoadLocal(locT1), fn.ConstI32(255)));
+
+            {
+                var res64 = fn.Add(fn.ToI64(fn.LoadLocal(locS)), fn.ToI64(fn.LoadLocal(locT2)));
+                fn.If(fn.Ne(fn.ToI64(fn.ToI32(res64)), res64), () => EmitBailout(100));
+                fn.StoreLocal(locS, fn.ToI32(res64));
+            }
+            {
+                var cur = fn.LoadLocal(locJ);
+                fn.If(fn.Eq(cur, fn.ConstI32(int.MaxValue)), () => EmitBailout(101));
+                var next = fn.Add(cur, fn.ConstI32(1));
+                fn.StoreLocal(locJ, next);
+                fn.If(fn.LtS(next, fn.ConstI32(innerLimit)), () =>
+                {
+                    var fuel = fn.LoadLocal(locFuel);
+                    fn.If(fn.LeS(fuel, fn.ConstI32(0)), () => EmitBailout(102));
+                    fn.StoreLocal(locFuel, fn.Sub(fuel, fn.ConstI32(1)));
+                    fn.Jump(lblInner);
+                });
+            }
+            {
+                var cur = fn.LoadLocal(locI);
+                fn.If(fn.Eq(cur, fn.ConstI32(int.MaxValue)), () => EmitBailout(103));
+                var next = fn.Add(cur, fn.ConstI32(1));
+                fn.StoreLocal(locI, next);
+                fn.If(fn.LtS(next, fn.ConstI32(outerLimit)), () =>
+                {
+                    var fuel = fn.LoadLocal(locFuel);
+                    fn.If(fn.LeS(fuel, fn.ConstI32(0)), () => EmitBailout(104));
+                    fn.StoreLocal(locFuel, fn.Sub(fuel, fn.ConstI32(1)));
+                    fn.Jump(lblOuter);
+                });
+            }
+
+            fn.StoreLocal(locRetPc, fn.ConstI64(200));
+            fn.Jump(lblExit);
+
+            fn.MarkLabel(lblExit);
+            for (int k = 0; k < regCount; k++)
+                fn.BufStoreI32(heapBuf, fn.Add(regBaseOff, fn.ConstI32(k * 4)), fn.LoadLocal(locs[k]));
+            fn.Return(fn.Add(fn.LoadLocal(locRetPc), fn.ToI64(fn.LoadLocal(locS))));
+            return mb.Build(verify: true);
+        }
+
+        // Dense buffer-access loop with 9 GPR locals where buffer is hot inside the loop (Issue #5.1).
+        static IrModule BuildDenseLoop()
+        {
+            var mb = new IrModuleBuilder();
+            var fn = mb.DefineFunction("dense_loop", IrType.I64, IrType.I64, IrType.I64);
+            var heapBuf = new BufferId(0);
+            var baseOff = fn.ToI32(fn.ArgI64(0));
+            var locFuel = fn.DeclareLocalI32();
+            fn.StoreLocal(locFuel, fn.ToI32(fn.ArgI64(1)));
+            var locS = fn.DeclareLocalI32();
+            var locI = fn.DeclareLocalI32();
+            var locArrBase = fn.DeclareLocalI32();
+            var locArrLen = fn.DeclareLocalI32();
+            var locElem = fn.DeclareLocalI32();
+            var locCold1 = fn.DeclareLocalI32();
+            var locCold2 = fn.DeclareLocalI32();
+            var locRet = fn.DeclareLocalI64();
+            var lblLoop = fn.DefineLabel();
+            var lblExit = fn.DefineLabel();
+
+            fn.StoreLocal(locS, fn.ConstI32(0));
+            fn.StoreLocal(locI, fn.ConstI32(0));
+            fn.StoreLocal(locArrBase, fn.ConstI32(16));
+            fn.StoreLocal(locArrLen, fn.ConstI32(32));
+            fn.StoreLocal(locCold1, fn.BufLoadI32(heapBuf, baseOff));
+            fn.StoreLocal(locCold2, fn.BufLoadI32(heapBuf, fn.Add(baseOff, fn.ConstI32(4))));
+
+            fn.MarkLabel(lblLoop);
+            var idx = fn.LoadLocal(locI);
+            fn.If(fn.GeS(idx, fn.LoadLocal(locArrLen)), () => { fn.StoreLocal(locRet, fn.ConstI64(1)); fn.Jump(lblExit); });
+            var elem = fn.BufLoadI32(heapBuf, fn.Add(fn.LoadLocal(locArrBase), fn.Shl(idx, fn.ConstI32(2))));
+            fn.StoreLocal(locElem, elem);
+            fn.StoreLocal(locS, fn.Add(fn.LoadLocal(locS), fn.Xor(fn.LoadLocal(locElem), idx)));
+            fn.StoreLocal(locI, fn.Add(idx, fn.ConstI32(1)));
+            var fuel = fn.LoadLocal(locFuel);
+            fn.If(fn.LeS(fuel, fn.ConstI32(0)), () => { fn.StoreLocal(locRet, fn.ConstI64(2)); fn.Jump(lblExit); });
+            fn.StoreLocal(locFuel, fn.Sub(fuel, fn.ConstI32(1)));
+            fn.Jump(lblLoop);
+
+            fn.MarkLabel(lblExit);
+            fn.BufStoreI32(heapBuf, baseOff, fn.LoadLocal(locS));
+            fn.BufStoreI32(heapBuf, fn.Add(baseOff, fn.ConstI32(4)), fn.Add(fn.LoadLocal(locCold1), fn.LoadLocal(locCold2)));
+            fn.Return(fn.Add(fn.LoadLocal(locRet), fn.ToI64(fn.LoadLocal(locS))));
+            return mb.Build(verify: true);
+        }
+
+        var modes = new[]
+        {
+            OptimizationOptions.O0,
+            OptimizationOptions.O1,
+            OptimizationOptions.O2,
+            OptimizationOptions.O3,
+            OptimizationOptions.Os,
+            OptimizationOptions.Oz,
+            OptimizationOptions.O2 with { EnableLocalForwarding = false },
+            OptimizationOptions.O2 with { OmitFramePointer = false },
+            OptimizationOptions.O2 with { RegisterAllocation = RegisterAllocationMode.LocalCacheAndPinning },
+        };
+
+        var nested7 = BuildOsrNestedLoop(extraColdLocals: 0, outerLimit: 25, innerLimit: 40);
+        var nested9 = BuildOsrNestedLoop(extraColdLocals: 2, outerLimit: 25, innerLimit: 40);
+        var dense = BuildDenseLoop();
+
+        // Cross-target codegen smoke checks (SysV x64, Win64 x64, ARM64, Wasm)
+        foreach (var mod in new[] { nested7, nested9, dense })
+        {
+            foreach (var opt in new[] { OptimizationOptions.O1, OptimizationOptions.O2, OptimizationOptions.O2 with { OmitFramePointer = false } })
+            {
+                IrVerifier.Verify(JitCompiler.OptimizeIr(mod, opt));
+                Assert.NotEmpty(JitCompiler.EmitX64MachineCode(mod, windowsAbi: false, opt));
+                Assert.NotEmpty(JitCompiler.EmitX64MachineCode(mod, windowsAbi: true, opt));
+                Assert.NotEmpty(JitCompiler.EmitArm64MachineCode(mod, opt));
+                Assert.NotEmpty(JitCompiler.EmitWasmModule(mod, opt));
+            }
+        }
+
+        if (!JitCompiler.IsNativeJitSupported) return;
+
+        // Test normal completion, overflow bailout, and fuel exhaustion bailout against Interpreter.
+        var nestedCases = new (int InitS, long Fuel)[]
+        {
+            (0, 10_000),              // completes normally
+            (int.MaxValue - 5, 10_000), // triggers int32 overflow bailout (pc=100)
+            (0, 17),                  // triggers fuel bailout (pc=102)
+        };
+
+        foreach (var mod in new[] { nested7, nested9 })
+        {
+            using var interp = JitCompiler.Compile(mod, new CompilationOptions { Backend = JitBackendKind.Interpreter });
+            using var interpH = interp.CreateHandle("osr_nested");
+
+            foreach (var opt in modes)
+            {
+                using var jit = JitCompiler.Compile(mod, new CompilationOptions { Backend = JitBackendKind.NativeJit, Optimization = opt });
+                using var jitH = jit.CreateHandle("osr_nested");
+
+                foreach (var (initS, fuel) in nestedCases)
+                {
+                    byte[] expBuf = new byte[64];
+                    byte[] actBuf = new byte[64];
+                    BitConverter.TryWriteBytes(expBuf.AsSpan(0, 4), initS);
+                    BitConverter.TryWriteBytes(expBuf.AsSpan(20, 4), 123);
+                    BitConverter.TryWriteBytes(expBuf.AsSpan(24, 4), 456);
+                    expBuf.CopyTo(actBuf, 0);
+
+                    long exp = interpH.InvokeWithBytes(expBuf, 0, fuel);
+                    long act = jitH.InvokeWithBytes(actBuf, 0, fuel);
+                    Assert.Equal(exp, act);
+                    Assert.Equal(expBuf, actBuf);
+                }
+            }
+        }
+
+        // Dense loop parity across all modes (full run and fuel bailout).
+        using var denseInterp = JitCompiler.Compile(dense, new CompilationOptions { Backend = JitBackendKind.Interpreter });
+        using var denseInterpH = denseInterp.CreateHandle("dense_loop");
+        foreach (var opt in modes)
+        {
+            using var denseJit = JitCompiler.Compile(dense, new CompilationOptions { Backend = JitBackendKind.NativeJit, Optimization = opt });
+            using var denseJitH = denseJit.CreateHandle("dense_loop");
+            foreach (long fuel in new[] { 1000L, 10L })
+            {
+                byte[] expBuf = new byte[16 + 32 * 4];
+                byte[] actBuf = new byte[16 + 32 * 4];
+                for (int i = 0; i < 36; i++)
+                    BitConverter.TryWriteBytes(expBuf.AsSpan(i * 4, 4), i * 17 + 3);
+                expBuf.CopyTo(actBuf, 0);
+
+                long exp = denseInterpH.InvokeWithBytes(expBuf, 0, fuel);
+                long act = denseJitH.InvokeWithBytes(actBuf, 0, fuel);
+                Assert.Equal(exp, act);
+                Assert.Equal(expBuf, actBuf);
+            }
+        }
+    }
+
+    [Fact]
+    public void PinnedLocalAliasing_AdversarialEdgeCases_MatchesInterpreter()
+    {
+        if (!JitCompiler.IsNativeJitSupported) return;
+
+        // 1. Multi-use value followed by StoreLocal(locA), where locA is overwritten before the value's last use:
+        //    must NOT alias locA, must preserve the original value!
+        var mb = new IrModuleBuilder();
+        {
+            var fn = mb.DefineFunction("store_overwrite_before_last_use", IrType.I32, IrType.I32);
+            var a = fn.ArgI32(0);
+            var locA = fn.DeclareLocalI32();
+            var locB = fn.DeclareLocalI32();
+            var v1 = fn.Add(a, fn.ConstI32(10));
+            fn.StoreLocal(locA, v1);
+            fn.StoreLocal(locB, fn.Add(v1, fn.ConstI32(1)));
+            fn.StoreLocal(locA, fn.ConstI32(999)); // overwrites locA before v1's last use!
+            fn.Return(fn.Add(v1, fn.Add(fn.LoadLocal(locA), fn.LoadLocal(locB))));
+        }
+
+        // 2. LoadLocal(locI) before inner loop where inner loop mutates locI (must NOT alias locI across loop!).
+        {
+            var fn = mb.DefineFunction("loop_mutates_loaded_local", IrType.I32, IrType.I32);
+            var locI = fn.DeclareLocalI32();
+            var locAcc = fn.DeclareLocalI32();
+            var lblLoop = fn.DefineLabel();
+            fn.StoreLocal(locI, fn.ArgI32(0));
+            fn.StoreLocal(locAcc, fn.ConstI32(0));
+            var snap = fn.LoadLocal(locI);
+            fn.MarkLabel(lblLoop);
+            fn.StoreLocal(locAcc, fn.Add(fn.LoadLocal(locAcc), snap)); // must always add initial snapshot!
+            fn.StoreLocal(locI, fn.Sub(fn.LoadLocal(locI), fn.ConstI32(1)));
+            fn.BranchIfTrue(fn.GtS(fn.LoadLocal(locI), fn.ConstI32(0)), lblLoop);
+            fn.Return(fn.Add(fn.LoadLocal(locAcc), snap));
+        }
+
+        // 3. LoadLocal(locX) spanning a label that has a predecessor BEFORE the LoadLocal (external entry into span):
+        //    must NOT alias locX!
+        {
+            var fn = mb.DefineFunction("external_jump_into_span", IrType.I32, IrType.I32);
+            var a = fn.ArgI32(0);
+            var locX = fn.DeclareLocalI32();
+            var lblMid = fn.DefineLabel();
+            var lblEnd = fn.DefineLabel();
+            fn.StoreLocal(locX, fn.ConstI32(50));
+            var v0 = fn.LoadLocal(locX);
+            fn.If(fn.Eq(a, fn.ConstI32(0)), () =>
+            {
+                fn.StoreLocal(locX, fn.ConstI32(77));
+                fn.Jump(lblMid);
+            });
+            fn.StoreLocal(locX, fn.ConstI32(10));
+            fn.MarkLabel(lblMid);
+            fn.If(fn.LtS(a, fn.ConstI32(0)), () => fn.Jump(lblEnd));
+            fn.StoreLocal(locX, fn.Add(v0, fn.LoadLocal(locX)));
+            fn.MarkLabel(lblEnd);
+            fn.Return(fn.Add(v0, fn.LoadLocal(locX)));
+        }
+
+        var mod = mb.Build(verify: true);
+        using var interp = JitCompiler.Compile(mod, new CompilationOptions { Backend = JitBackendKind.Interpreter });
+        foreach (var opt in new[] { OptimizationOptions.O1, OptimizationOptions.O2, OptimizationOptions.O2 with { OmitFramePointer = false } })
+        {
+            using var jit = JitCompiler.Compile(mod, new CompilationOptions { Backend = JitBackendKind.NativeJit, Optimization = opt });
+            foreach (int x in new[] { -2, 0, 1, 5 })
+            {
+                Assert.Equal(interp.GetFunction("store_overwrite_before_last_use").InvokeI32(x), jit.GetFunction("store_overwrite_before_last_use").InvokeI32(x));
+                Assert.Equal(interp.GetFunction("loop_mutates_loaded_local").InvokeI32(Math.Max(1, x + 3)), jit.GetFunction("loop_mutates_loaded_local").InvokeI32(Math.Max(1, x + 3)));
+                Assert.Equal(interp.GetFunction("external_jump_into_span").InvokeI32(x), jit.GetFunction("external_jump_into_span").InvokeI32(x));
             }
         }
     }
