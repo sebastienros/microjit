@@ -593,7 +593,7 @@ public class WriteBarrierAndHybridInteropTests
         for (int i = 0; i < Count; i++)
             containers[i] = new Gen2Container { SlotId = i };
 
-        ForcePromoteToGen2();
+        ForcePromoteToGen2(containers, containers[0], containers[Count - 1], arraySlots);
         Assert.Equal(2, GC.GetGeneration(containers));
         Assert.Equal(2, GC.GetGeneration(containers[0]));
         Assert.Equal(2, GC.GetGeneration(containers[Count - 1]));
@@ -677,12 +677,29 @@ public class WriteBarrierAndHybridInteropTests
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void ForcePromoteToGen2()
+    private static void ForcePromoteToGen2(params object[] roots)
     {
-        for (int i = 0; i < 3; i++)
+        for (int attempt = 0; attempt < 24; attempt++)
         {
-            GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+            GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
             GC.WaitForPendingFinalizers();
+
+            bool allGen2 = true;
+            for (int r = 0; r < roots.Length; r++)
+            {
+                if (GC.GetGeneration(roots[r]) < 2)
+                {
+                    allGen2 = false;
+                    break;
+                }
+            }
+            if (allGen2)
+                return;
+
+            if (attempt >= 2)
+                Thread.Sleep(1);
+            else
+                Thread.Yield();
         }
     }
 

@@ -841,8 +841,8 @@ static void Require(bool condition, string message)
     for (int i = 0; i < StressN; i++)
         gen2Boxes[i] = new SmokeRefBox { Id = i };
 
-    for (int g = 0; g < 3; g++)
-        GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+    for (int g = 0; g < 16 && (GC.GetGeneration(gen2Boxes[0]) < 2 || GC.GetGeneration(gen2Arr) < 2); g++)
+        GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
     Require(GC.GetGeneration(gen2Boxes[0]) == 2 && GC.GetGeneration(gen2Arr) == 2, "Expected Gen 2 promotion in NativeAOT stress");
 
     var pBox = JitExpression.Parameter<SmokeRefBox>("box");
