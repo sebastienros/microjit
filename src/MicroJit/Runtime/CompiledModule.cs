@@ -2937,7 +2937,7 @@ public sealed unsafe class CompiledModule : IDisposable
                 }
                 else if (MicroJitFeatureSwitches.IsInterpreterEnabled)
                 {
-                    result = IrInterpreter.Execute(ExecIrModule, funcIndex, &ctx, host!, arg0, arg1, arg2, arg3);
+                    result = IrInterpreter.Execute(tierSlot.InterpretedIr ?? ExecIrModule, funcIndex, &ctx, host!, arg0, arg1, arg2, arg3);
                 }
                 else
                 {
@@ -3641,7 +3641,7 @@ public unsafe ref struct ExecutionSession
             else if (MicroJitFeatureSwitches.IsInterpreterEnabled)
             {
                 ranInterpreted = true;
-                result = IrInterpreter.Execute(_module.ExecIrModule, _funcIndex, pCtx, host, arg0, arg1, arg2, arg3);
+                result = IrInterpreter.Execute(_tierSlot?.InterpretedIr ?? _module.ExecIrModule, _funcIndex, pCtx, host, arg0, arg1, arg2, arg3);
             }
             else
             {

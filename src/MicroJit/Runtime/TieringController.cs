@@ -27,6 +27,7 @@ internal sealed class FunctionDispatchSlot
     public readonly bool NeedsTierPoll;
     public readonly bool IsFinalized;
     public readonly int[]? ReachableCallees;
+    public readonly IrModule? InterpretedIr;
 
     public FunctionDispatchSlot(
         int version,
@@ -38,7 +39,8 @@ internal sealed class FunctionDispatchSlot
         bool isInterpreted,
         bool needsTierPoll,
         bool isFinalized,
-        int[]? reachableCallees)
+        int[]? reachableCallees,
+        IrModule? interpretedIr = null)
     {
         Version = version;
         StdPtr = stdPtr;
@@ -50,6 +52,7 @@ internal sealed class FunctionDispatchSlot
         NeedsTierPoll = needsTierPoll;
         IsFinalized = isFinalized;
         ReachableCallees = reachableCallees;
+        InterpretedIr = isInterpreted ? interpretedIr : null;
     }
 
     public FunctionDispatchSlot WithFinalized() => new(
@@ -62,7 +65,8 @@ internal sealed class FunctionDispatchSlot
         IsInterpreted,
         needsTierPoll: false,
         isFinalized: true,
-        reachableCallees: null);
+        reachableCallees: null,
+        interpretedIr: IsInterpreted ? InterpretedIr : null);
 }
 
 internal readonly struct TierStep
@@ -180,7 +184,8 @@ internal sealed unsafe class TieringController
                 isInterpreted: step0.IsInterpreted,
                 needsTierPoll: needsPoll,
                 isFinalized: !needsPoll,
-                reachableCallees: needsPoll ? callees : null);
+                reachableCallees: needsPoll ? callees : null,
+                interpretedIr: step0.IsInterpreted ? sourceIr : null);
         }
     }
 
