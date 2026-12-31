@@ -124,17 +124,16 @@ internal static class MicroJitBenchmarkConfig
         if (string.Equals(mode, "pr", StringComparison.OrdinalIgnoreCase))
         {
             // Tuned out-of-process job for PR regression checks:
-            // fresh process isolation per benchmark, adaptive warmup (3..6), and 8 measured iterations
-            // (~100ms each) for Mann-Whitney U power.
+            // 2 independent process launches × 4 measured iterations = 8 samples (~100ms each) for Mann-Whitney U
+            // power while preventing single-launch ASLR/BTB alignment flukes from producing false p=0.0009 alarms.
             // Disable RyuJIT TieredCompilation/Dynamic PGO in PR mode so large compiler methods (X64BaselineCompiler,
             // IrOptimizer, Arm64BaselineCompiler) compile deterministically at Tier-1 during WorkloadJitting instead
             // of racing background Tier-0->Tier-1 recompilation or PGO bimodality across warmup/actual iterations.
             var prJob = Job.Default
                 .WithId("PR")
-                .WithLaunchCount(1)
-                .WithMinWarmupCount(3)
-                .WithMaxWarmupCount(6)
-                .WithIterationCount(8)
+                .WithLaunchCount(2)
+                .WithWarmupCount(2)
+                .WithIterationCount(4)
                 .WithMinIterationTime(TimeInterval.FromMilliseconds(100))
                 .WithArguments(buildArgs)
                 .WithEnvironmentVariable(BenchmarkPresets.ModeEnvVar, "pr")

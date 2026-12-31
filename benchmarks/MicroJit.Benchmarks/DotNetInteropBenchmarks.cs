@@ -1297,6 +1297,11 @@ public class DotNetInteropBenchmarks
 
         double expectedBatchLast = PromotedVec2Batch_4096_CSharp_Direct();
         BenchmarkWorkloads.VerifyParityF64Close("PromotedVec2Batch_InvokeBatch", PromotedVec2Batch_4096_MicroJit_InvokeBatch(), expectedBatchLast, 1e-9);
+
+        // Promote setup-allocated arrays and objects deterministically to Gen2 so write-barrier
+        // benchmarks (RefFieldMutate, RefArraySwap, Covariant*) observe identical GC generation
+        // state across process launches instead of depending on incidental setup GC triggers.
+        GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
     }
 
     [GlobalCleanup]

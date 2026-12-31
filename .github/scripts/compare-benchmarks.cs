@@ -377,13 +377,35 @@ else
 
 if (regressionCount > 0)
 {
-    md.AppendLine("### 🔴 Regressions");
-    md.AppendLine();
-    md.AppendLine($"| Metric | Benchmark | {baseCol} | {headCol} | Delta | Evidence |");
-    md.AppendLine("|---|---|---:|---:|---:|---|");
-    foreach (var f in findings.Where(x => x.Severity == Severity.Regression).OrderByDescending(x => x.IsBlockingPrGate))
-        md.AppendLine($"| {f.Category} | `{f.Name}` | {f.BaseVal} | {f.HeadVal} | **{f.Delta}** | {f.Evidence} |");
-    md.AppendLine();
+    bool splitAdvisory = failOnPrGate || failOnDeterministicOnly;
+    var blockingList = splitAdvisory
+        ? findings.Where(x => x.Severity == Severity.Regression && (failOnPrGate ? x.IsBlockingPrGate : x.Category is "Alloc" or "Code Size")).ToList()
+        : findings.Where(x => x.Severity == Severity.Regression).ToList();
+    var advisoryList = splitAdvisory
+        ? findings.Where(x => x.Severity == Severity.Regression && !blockingList.Contains(x)).ToList()
+        : new List<Finding>();
+
+    if (blockingList.Count > 0)
+    {
+        md.AppendLine("### 🔴 Regressions");
+        md.AppendLine();
+        md.AppendLine($"| Metric | Benchmark | {baseCol} | {headCol} | Delta | Evidence |");
+        md.AppendLine("|---|---|---:|---:|---:|---|");
+        foreach (var f in blockingList)
+            md.AppendLine($"| {f.Category} | `{f.Name}` | {f.BaseVal} | {f.HeadVal} | **{f.Delta}** | {f.Evidence} |");
+        md.AppendLine();
+    }
+
+    if (advisoryList.Count > 0)
+    {
+        md.AppendLine("### 🟠 Advisory Timing Swings (non-blocking)");
+        md.AppendLine();
+        md.AppendLine($"| Metric | Benchmark | {baseCol} | {headCol} | Delta | Evidence |");
+        md.AppendLine("|---|---|---:|---:|---:|---|");
+        foreach (var f in advisoryList)
+            md.AppendLine($"| {f.Category} | `{f.Name}` | {f.BaseVal} | {f.HeadVal} | **{f.Delta}** | {f.Evidence} |");
+        md.AppendLine();
+    }
 }
 
 if (warningCount > 0)
