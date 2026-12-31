@@ -212,8 +212,12 @@ internal sealed class CodeBytesColumn : IColumn
                 || method.Contains("PolymorphicScan", StringComparison.OrdinalIgnoreCase)
                 || method.Contains("PolymorphicOrderScan", StringComparison.OrdinalIgnoreCase)
                 || method.Contains("RefFieldMutate", StringComparison.OrdinalIgnoreCase)
+                || method.Contains("RefFieldClearNull", StringComparison.OrdinalIgnoreCase)
                 || method.Contains("RefArraySwap", StringComparison.OrdinalIgnoreCase)
-                || method.Contains("EmbeddedStructInClass", StringComparison.OrdinalIgnoreCase))
+                || method.Contains("CovariantInterfaceArraySwap", StringComparison.OrdinalIgnoreCase)
+                || method.Contains("CovariantObjectArrayStore", StringComparison.OrdinalIgnoreCase)
+                || method.Contains("EmbeddedStructInClass", StringComparison.OrdinalIgnoreCase)
+                || method.Contains("EmbeddedStructTransform", StringComparison.OrdinalIgnoreCase))
             {
                 level = OptimizationLevel.O2;
             }
@@ -275,12 +279,23 @@ internal sealed class CodeBytesColumn : IColumn
         if (method.Contains("PolymorphicOrderScan", StringComparison.OrdinalIgnoreCase)
             || (method.Contains("PolymorphicScan", StringComparison.OrdinalIgnoreCase) && (method.Contains("Gdv", StringComparison.OrdinalIgnoreCase) || method.Contains("MonoIc", StringComparison.OrdinalIgnoreCase))))
             return BenchmarkWorkloads.PolymorphicOrderScan;
-        if (method.Contains("RefFieldMutate", StringComparison.OrdinalIgnoreCase) && method.Contains("ObjStoreObj", StringComparison.OrdinalIgnoreCase))
+        if (method.Contains("RefFieldMutate", StringComparison.OrdinalIgnoreCase)
+            && (method.Contains("ObjStoreObj", StringComparison.OrdinalIgnoreCase) || method.Contains("Compile_", StringComparison.OrdinalIgnoreCase)))
             return BenchmarkWorkloads.RefFieldMutate;
-        if (method.Contains("RefArraySwap", StringComparison.OrdinalIgnoreCase) && method.Contains("WindowStoreObj", StringComparison.OrdinalIgnoreCase))
+        if (method.Contains("RefFieldClearNull", StringComparison.OrdinalIgnoreCase) && method.Contains("ObjStoreNull", StringComparison.OrdinalIgnoreCase))
+            return BenchmarkWorkloads.RefFieldClearNull;
+        if (method.Contains("RefArraySwap", StringComparison.OrdinalIgnoreCase)
+            && (method.Contains("WindowStoreObj", StringComparison.OrdinalIgnoreCase) || method.Contains("Compile_", StringComparison.OrdinalIgnoreCase)))
             return BenchmarkWorkloads.RefArraySwap;
-        if (method.Contains("EmbeddedStructInClass", StringComparison.OrdinalIgnoreCase) && method.Contains("ClassStruct", StringComparison.OrdinalIgnoreCase))
+        if (method.Contains("CovariantInterfaceArraySwap", StringComparison.OrdinalIgnoreCase) && method.Contains("WindowStoreObj", StringComparison.OrdinalIgnoreCase))
+            return BenchmarkWorkloads.CovariantInterfaceArraySwap;
+        if (method.Contains("CovariantObjectArrayStore", StringComparison.OrdinalIgnoreCase) && method.Contains("WindowStoreObj", StringComparison.OrdinalIgnoreCase))
+            return BenchmarkWorkloads.CovariantObjectArrayStore;
+        if (method.Contains("EmbeddedStructInClass", StringComparison.OrdinalIgnoreCase)
+            && (method.Contains("ClassStruct", StringComparison.OrdinalIgnoreCase) || method.Contains("Compile_", StringComparison.OrdinalIgnoreCase)))
             return BenchmarkWorkloads.EmbeddedStructInClass;
+        if (method.Contains("EmbeddedStructTransform", StringComparison.OrdinalIgnoreCase) && method.Contains("StoreStruct", StringComparison.OrdinalIgnoreCase))
+            return BenchmarkWorkloads.EmbeddedStructTransform;
         return null;
     }
 }
