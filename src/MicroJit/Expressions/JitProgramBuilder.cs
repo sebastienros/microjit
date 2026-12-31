@@ -259,13 +259,85 @@ public sealed class JitProgramBuilder
 
     private IrModule BuildIrModuleCore(bool verify)
     {
-        var invokeSink = new JitExpressionCompiler.InvokeHelperSink(_irBuilder, _helpers);
-        for (int i = 0; i < _functions.Count; i++)
+        int count = _functions.Count;
+        var directObj = new bool[count];
+        var usesHelper = new bool[count];
+        var callTargets = new List<int>?[count];
+
+        for (int i = 0; i < count; i++)
         {
             var body = _bodies[i]
                 ?? throw new InvalidOperationException($"Declared function '{_functions[i].Name}' was never defined via DefineFunction.");
+            JitExpressionCompiler.DetectDirectObjectUsage(
+                body.Body,
+                out directObj[i],
+                out usesHelper[i],
+                callTargets,
+                callerIndex: i);
+        }
+
+        // Propagate direct-object mode across CallLocal/TailCallLocal edges so caller and callee
+        // agree on IrType.ObjPtr vs IrType.I64 signatures, and validate helper exclusion.
+        bool changed = true;
+        while (changed)
+        {
+            changed = false;
+            for (int i = 0; i < count; i++)
+            {
+                var targets = callTargets[i];
+                if (targets is null) continue;
+                for (int t = 0; t < targets.Count; t++)
+                {
+                    int callee = targets[t];
+                    if ((uint)callee >= (uint)count) continue;
+                    if (directObj[i] && !directObj[callee])
+                    {
+                        directObj[callee] = true;
+                        changed = true;
+                    }
+                    if (directObj[callee] && !directObj[i])
+                    {
+                        directObj[i] = true;
+                        changed = true;
+                    }
+                    if (usesHelper[callee] && !usesHelper[i])
+                    {
+                        usesHelper[i] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        for (int i = 0; i < count; i++)
+        {
+            if (directObj[i] && usesHelper[i])
+                throw new NotSupportedException(
+                    $"Function '{_functions[i].Name}' combines direct managed object access (JitField.Class, string/array accessors) " +
+                    "with managed host helpers or JitExpression.Invoke, which is not permitted inside a cooperative no-GC region.");
+
+            if (directObj[i])
+            {
+                var sym = _functions[i];
+                bool hasObjectInSig = sym.ReturnType == JitType.Object;
+                for (int p = 0; !hasObjectInSig && p < sym.ParameterTypes.Length; p++)
+                    hasObjectInSig = sym.ParameterTypes[p] == JitType.Object;
+
+                if (hasObjectInSig)
+                {
+                    var irParams = new IrType[sym.ParameterTypes.Length];
+                    for (int p = 0; p < sym.ParameterTypes.Length; p++)
+                        irParams[p] = sym.ParameterTypes[p].ToIrType(useDirectObjectPtr: true);
+                    _irBuilder.ReplaceFunctionSignature(sym.Id, sym.ReturnType.ToIrType(useDirectObjectPtr: true), irParams);
+                }
+            }
+        }
+
+        var invokeSink = new JitExpressionCompiler.InvokeHelperSink(_irBuilder, _helpers);
+        for (int i = 0; i < count; i++)
+        {
             var fnBuilder = _irBuilder.GetBuilder(_functions[i].Id);
-            JitExpressionCompiler.LowerFunctionBody(fnBuilder, body, invokeSink);
+            JitExpressionCompiler.LowerFunctionBody(fnBuilder, _bodies[i]!, invokeSink, useDirectObjectPtr: directObj[i]);
         }
         return _irBuilder.Build(verify: verify);
     }

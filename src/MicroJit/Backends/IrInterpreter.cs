@@ -8,6 +8,77 @@ using MicroJit.Runtime;
 
 namespace MicroJit.Backends;
 
+internal struct InterpreterObjArgs8
+{
+    public object? A0;
+    public object? A1;
+    public object? A2;
+    public object? A3;
+    public object? A4;
+    public object? A5;
+    public object? A6;
+    public object? A7;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public InterpreterObjArgs8(object? a0)
+    {
+        A0 = a0;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public InterpreterObjArgs8(object? a0, object? a1)
+    {
+        A0 = a0;
+        A1 = a1;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public InterpreterObjArgs8(object? a0, object? a1, object? a2)
+    {
+        A0 = a0;
+        A1 = a1;
+        A2 = a2;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public InterpreterObjArgs8(object? a0, object? a1, object? a2, object? a3)
+    {
+        A0 = a0;
+        A1 = a1;
+        A2 = a2;
+        A3 = a3;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public InterpreterObjArgs8(object? a0, object? a1, object? a2, object? a3, object? a4, object? a5, object? a6, object? a7)
+    {
+        A0 = a0;
+        A1 = a1;
+        A2 = a2;
+        A3 = a3;
+        A4 = a4;
+        A5 = a5;
+        A6 = a6;
+        A7 = a7;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void Set(int index, object? value)
+    {
+        switch (index)
+        {
+            case 0: A0 = value; break;
+            case 1: A1 = value; break;
+            case 2: A2 = value; break;
+            case 3: A3 = value; break;
+            case 4: A4 = value; break;
+            case 5: A5 = value; break;
+            case 6: A6 = value; break;
+            case 7: A7 = value; break;
+        }
+    }
+}
+
 /// <summary>
 /// Reference IR interpreter backend.
 /// - Works everywhere (including iOS, WASM, and W^X-restricted environments).
@@ -25,21 +96,56 @@ internal static unsafe class IrInterpreter
         long arg2,
         long arg3)
     {
+        InterpreterObjArgs8 emptyObjArgs = default;
+        return Execute(module, funcIndex, ctx, host, arg0, arg1, arg2, arg3, in emptyObjArgs, out _);
+    }
+
+    public static long Execute(
+        IrModule module,
+        int funcIndex,
+        NativeExecContext* ctx,
+        ExecutionHost host,
+        long arg0,
+        long arg1,
+        long arg2,
+        long arg3,
+        in InterpreterObjArgs8 objArgs,
+        out object? objReturn)
+    {
         if (ctx->RecursionDepth >= ctx->MaxRecursionDepth)
         {
             ctx->TrapCode = (int)TrapKind.StackOverflow;
+            objReturn = null;
             return 0;
         }
 
         ctx->RecursionDepth++;
         try
         {
-            return ExecuteFunction(module, module.Functions[funcIndex], ctx, host, arg0, arg1, arg2, arg3);
+            return ExecuteFunction(module, module.Functions[funcIndex], ctx, host, arg0, arg1, arg2, arg3, in objArgs, out objReturn);
         }
         finally
         {
             ctx->RecursionDepth--;
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static object? GetObj(object?[]? objValues, int id)
+        => objValues is not null ? objValues[id] : null;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void SetObj(ref object?[]? objValues, int valueCount, int id, object? value)
+    {
+        objValues ??= new object?[valueCount];
+        objValues[id] = value;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ref byte GetObjFieldRef(object target, long byteOffset)
+    {
+        ref byte dataRef = ref Unsafe.As<ClrObjectLayout.RawObjectData>(target).Data;
+        return ref Unsafe.AddByteOffset(ref dataRef, (nint)(byteOffset - ClrObjectLayout.ObjectDataOffset));
     }
 
     private static long ExecuteFunction(
@@ -50,16 +156,32 @@ internal static unsafe class IrInterpreter
         long arg0,
         long arg1,
         long arg2,
-        long arg3)
+        long arg3,
+        in InterpreterObjArgs8 objArgs,
+        out object? objReturn)
     {
+        objReturn = null;
         long arg4 = ctx->ExtraArg4;
         long arg5 = ctx->ExtraArg5;
         long arg6 = ctx->ExtraArg6;
         long arg7 = ctx->ExtraArg7;
 
+        object? oArg0 = objArgs.A0;
+        object? oArg1 = objArgs.A1;
+        object? oArg2 = objArgs.A2;
+        object? oArg3 = objArgs.A3;
+        object? oArg4 = objArgs.A4;
+        object? oArg5 = objArgs.A5;
+        object? oArg6 = objArgs.A6;
+        object? oArg7 = objArgs.A7;
+
         long[] values = [];
         long[] locals = [];
         int[] labelIp = [];
+        object?[]? objValues = null;
+        object?[]? objLocals = null;
+        object?[]? windowObjs = null;
+        long[]? windowBaseOffsets = null;
 
         static float AsF32(long bits) => BitConverter.Int32BitsToSingle((int)bits);
         static long FromF32(float val) => (uint)BitConverter.SingleToInt32Bits(val);
@@ -82,12 +204,41 @@ internal static unsafe class IrInterpreter
         if (fn.ValueTypes.Length > values.Length)
             values = new long[fn.ValueTypes.Length];
 
+        if (objValues is not null)
+        {
+            if (objValues.Length < fn.ValueTypes.Length)
+                objValues = new object?[fn.ValueTypes.Length];
+            else
+                objValues.AsSpan(0, fn.ValueTypes.Length).Clear();
+        }
+
+        if (windowObjs is not null)
+        {
+            if (windowObjs.Length < fn.ValueTypes.Length)
+            {
+                windowObjs = new object?[fn.ValueTypes.Length];
+                windowBaseOffsets = new long[fn.ValueTypes.Length];
+            }
+            else
+            {
+                windowObjs.AsSpan(0, fn.ValueTypes.Length).Clear();
+            }
+        }
+
         if (fn.Locals.Length > 0)
         {
             if (locals.Length < fn.Locals.Length)
                 locals = new long[fn.Locals.Length];
             else
                 locals.AsSpan(0, fn.Locals.Length).Clear();
+
+            if (objLocals is not null)
+            {
+                if (objLocals.Length < fn.Locals.Length)
+                    objLocals = new object?[fn.Locals.Length];
+                else
+                    objLocals.AsSpan(0, fn.Locals.Length).Clear();
+            }
         }
 
         int ip = 0;
@@ -113,27 +264,60 @@ internal static unsafe class IrInterpreter
                     values[ins.Dest] = ins.Imm;
                     break;
 
+                case IrOp.ConstNullObj:
+                    SetObj(ref objValues, fn.ValueTypes.Length, ins.Dest, null);
+                    break;
+
                 case IrOp.Arg:
-                    values[ins.Dest] = ins.Src0 switch
+                    if (ins.ResultType == IrType.ObjPtr)
                     {
-                        0 => arg0,
-                        1 => arg1,
-                        2 => arg2,
-                        3 => arg3,
-                        4 => arg4,
-                        5 => arg5,
-                        6 => arg6,
-                        7 => arg7,
-                        _ => 0,
-                    };
+                        SetObj(ref objValues, fn.ValueTypes.Length, ins.Dest, ins.Src0 switch
+                        {
+                            0 => oArg0,
+                            1 => oArg1,
+                            2 => oArg2,
+                            3 => oArg3,
+                            4 => oArg4,
+                            5 => oArg5,
+                            6 => oArg6,
+                            7 => oArg7,
+                            _ => null,
+                        });
+                    }
+                    else
+                    {
+                        values[ins.Dest] = ins.Src0 switch
+                        {
+                            0 => arg0,
+                            1 => arg1,
+                            2 => arg2,
+                            3 => arg3,
+                            4 => arg4,
+                            5 => arg5,
+                            6 => arg6,
+                            7 => arg7,
+                            _ => 0,
+                        };
+                    }
                     break;
 
                 case IrOp.LoadLocal:
-                    values[ins.Dest] = locals[ins.Src0];
+                    if (ins.ResultType == IrType.ObjPtr)
+                        SetObj(ref objValues, fn.ValueTypes.Length, ins.Dest, objLocals is not null ? objLocals[ins.Src0] : null);
+                    else
+                        values[ins.Dest] = locals[ins.Src0];
                     break;
 
                 case IrOp.StoreLocal:
-                    locals[ins.Src0] = values[ins.Src1];
+                    if (fn.Locals[ins.Src0] == IrType.ObjPtr)
+                    {
+                        objLocals ??= new object?[fn.Locals.Length];
+                        objLocals[ins.Src0] = GetObj(objValues, ins.Src1);
+                    }
+                    else
+                    {
+                        locals[ins.Src0] = values[ins.Src1];
+                    }
                     break;
 
                 // --- Select ---
@@ -146,6 +330,10 @@ internal static unsafe class IrInterpreter
                     break;
                 case IrOp.SelectF32:
                     values[ins.Dest] = (int)values[ins.Src0] != 0 ? (uint)(int)values[ins.Src1] : (uint)(int)values[ins.Src2];
+                    break;
+                case IrOp.SelectObj:
+                    SetObj(ref objValues, fn.ValueTypes.Length, ins.Dest,
+                        (int)values[ins.Src0] != 0 ? GetObj(objValues, ins.Src1) : GetObj(objValues, ins.Src2));
                     break;
 
                 // --- I32 ---
@@ -375,6 +563,80 @@ internal static unsafe class IrInterpreter
                 case IrOp.GtF64: values[ins.Dest] = AsF64(values[ins.Src0]) > AsF64(values[ins.Src1]) ? 1 : 0; break;
                 case IrOp.GeF64: values[ins.Dest] = AsF64(values[ins.Src0]) >= AsF64(values[ins.Src1]) ? 1 : 0; break;
 
+                case IrOp.EqObj: values[ins.Dest] = ReferenceEquals(GetObj(objValues, ins.Src0), GetObj(objValues, ins.Src1)) ? 1 : 0; break;
+                case IrOp.NeObj: values[ins.Dest] = !ReferenceEquals(GetObj(objValues, ins.Src0), GetObj(objValues, ins.Src1)) ? 1 : 0; break;
+
+                // --- Cooperative Managed Object Access (GC-tracked interior refs) ---
+                case IrOp.CheckNotNull:
+                {
+                    object? o = GetObj(objValues, ins.Src0);
+                    if (o is null)
+                    {
+                        ctx->TrapCode = (int)TrapKind.NullReference;
+                        return 0;
+                    }
+                    SetObj(ref objValues, fn.ValueTypes.Length, ins.Dest, o);
+                    break;
+                }
+                case IrOp.ObjLoadU8:
+                    values[ins.Dest] = GetObjFieldRef(objValues![ins.Src0]!, ins.Imm);
+                    break;
+                case IrOp.ObjLoadU16:
+                    values[ins.Dest] = Unsafe.ReadUnaligned<ushort>(ref GetObjFieldRef(objValues![ins.Src0]!, ins.Imm));
+                    break;
+                case IrOp.ObjLoadI32:
+                    values[ins.Dest] = Unsafe.ReadUnaligned<int>(ref GetObjFieldRef(objValues![ins.Src0]!, ins.Imm));
+                    break;
+                case IrOp.ObjLoadF32:
+                    values[ins.Dest] = Unsafe.ReadUnaligned<uint>(ref GetObjFieldRef(objValues![ins.Src0]!, ins.Imm));
+                    break;
+                case IrOp.ObjLoadI64:
+                case IrOp.ObjLoadF64:
+                    values[ins.Dest] = Unsafe.ReadUnaligned<long>(ref GetObjFieldRef(objValues![ins.Src0]!, ins.Imm));
+                    break;
+                case IrOp.ObjLoadObj:
+                    SetObj(ref objValues, fn.ValueTypes.Length, ins.Dest,
+                        Unsafe.As<byte, object?>(ref GetObjFieldRef(objValues![ins.Src0]!, ins.Imm)));
+                    break;
+
+                case IrOp.ObjStoreU8:
+                    GetObjFieldRef(objValues![ins.Src0]!, ins.Imm) = (byte)values[ins.Src1];
+                    break;
+                case IrOp.ObjStoreU16:
+                    Unsafe.WriteUnaligned(ref GetObjFieldRef(objValues![ins.Src0]!, ins.Imm), (ushort)values[ins.Src1]);
+                    break;
+                case IrOp.ObjStoreI32:
+                case IrOp.ObjStoreF32:
+                    Unsafe.WriteUnaligned(ref GetObjFieldRef(objValues![ins.Src0]!, ins.Imm), (int)values[ins.Src1]);
+                    break;
+                case IrOp.ObjStoreI64:
+                case IrOp.ObjStoreF64:
+                    Unsafe.WriteUnaligned(ref GetObjFieldRef(objValues![ins.Src0]!, ins.Imm), values[ins.Src1]);
+                    break;
+
+                case IrOp.ObjSliceWindow:
+                {
+                    object target = objValues![ins.Src0]!;
+                    int idx = (int)values[ins.Src1];
+                    int sliceCount = ins.Aux;
+                    ClrObjectLayout.UnpackSliceOffsets(ins.Imm, out int lengthOffset, out int dataOffset);
+                    ClrObjectLayout.UnpackSliceMeta(ins.Src2, out int elemSize, out _, out _);
+                    int len = Unsafe.ReadUnaligned<int>(ref GetObjFieldRef(target, lengthOffset));
+                    if (idx < 0 || (long)idx + sliceCount > len)
+                    {
+                        ctx->TrapCode = (int)TrapKind.BufferOutOfBounds;
+                        return 0;
+                    }
+                    if (windowObjs is null)
+                    {
+                        windowObjs = new object?[fn.ValueTypes.Length];
+                        windowBaseOffsets = new long[fn.ValueTypes.Length];
+                    }
+                    windowObjs[ins.Dest] = target;
+                    windowBaseOffsets![ins.Dest] = (long)dataOffset + (long)idx * elemSize;
+                    break;
+                }
+
                 // --- Bounds-Checked Buffers ---
                 case IrOp.BufLen:
                 {
@@ -423,40 +685,72 @@ internal static unsafe class IrInterpreter
                     Unsafe.WriteUnaligned(wI64, values[ins.Src1]);
                     break;
 
-                // --- Hoisted Bounds-Checked Buffer Windows ---
+                // --- Hoisted Bounds-Checked Buffer & Object Slice Windows ---
                 case IrOp.CheckBufWindow:
                     if (!TryCheckBuf(ctx, ins.Aux, (int)values[ins.Src0], (int)ins.Imm, ins.Src1 != 0, out byte* pWin)) return 0;
                     values[ins.Dest] = (long)(nuint)pWin;
+                    if (windowObjs is not null) windowObjs[ins.Dest] = null;
                     break;
                 case IrOp.WindowLoadU8:
-                    values[ins.Dest] = *((byte*)(nuint)values[ins.Src0] + (int)ins.Imm);
+                    if (windowObjs is not null && windowObjs[ins.Src0] is { } wObjU8)
+                        values[ins.Dest] = GetObjFieldRef(wObjU8, windowBaseOffsets![ins.Src0] + ins.Imm);
+                    else
+                        values[ins.Dest] = *((byte*)(nuint)values[ins.Src0] + (int)ins.Imm);
                     break;
                 case IrOp.WindowLoadU16:
-                    values[ins.Dest] = Unsafe.ReadUnaligned<ushort>((byte*)(nuint)values[ins.Src0] + (int)ins.Imm);
+                    if (windowObjs is not null && windowObjs[ins.Src0] is { } wObjU16)
+                        values[ins.Dest] = Unsafe.ReadUnaligned<ushort>(ref GetObjFieldRef(wObjU16, windowBaseOffsets![ins.Src0] + ins.Imm));
+                    else
+                        values[ins.Dest] = Unsafe.ReadUnaligned<ushort>((byte*)(nuint)values[ins.Src0] + (int)ins.Imm);
                     break;
                 case IrOp.WindowLoadI32:
-                    values[ins.Dest] = Unsafe.ReadUnaligned<int>((byte*)(nuint)values[ins.Src0] + (int)ins.Imm);
+                    if (windowObjs is not null && windowObjs[ins.Src0] is { } wObjI32)
+                        values[ins.Dest] = Unsafe.ReadUnaligned<int>(ref GetObjFieldRef(wObjI32, windowBaseOffsets![ins.Src0] + ins.Imm));
+                    else
+                        values[ins.Dest] = Unsafe.ReadUnaligned<int>((byte*)(nuint)values[ins.Src0] + (int)ins.Imm);
                     break;
                 case IrOp.WindowLoadF32:
-                    values[ins.Dest] = Unsafe.ReadUnaligned<uint>((byte*)(nuint)values[ins.Src0] + (int)ins.Imm);
+                    if (windowObjs is not null && windowObjs[ins.Src0] is { } wObjF32)
+                        values[ins.Dest] = Unsafe.ReadUnaligned<uint>(ref GetObjFieldRef(wObjF32, windowBaseOffsets![ins.Src0] + ins.Imm));
+                    else
+                        values[ins.Dest] = Unsafe.ReadUnaligned<uint>((byte*)(nuint)values[ins.Src0] + (int)ins.Imm);
                     break;
                 case IrOp.WindowLoadI64:
                 case IrOp.WindowLoadF64:
-                    values[ins.Dest] = Unsafe.ReadUnaligned<long>((byte*)(nuint)values[ins.Src0] + (int)ins.Imm);
+                    if (windowObjs is not null && windowObjs[ins.Src0] is { } wObjI64)
+                        values[ins.Dest] = Unsafe.ReadUnaligned<long>(ref GetObjFieldRef(wObjI64, windowBaseOffsets![ins.Src0] + ins.Imm));
+                    else
+                        values[ins.Dest] = Unsafe.ReadUnaligned<long>((byte*)(nuint)values[ins.Src0] + (int)ins.Imm);
+                    break;
+                case IrOp.WindowLoadObj:
+                    SetObj(ref objValues, fn.ValueTypes.Length, ins.Dest,
+                        Unsafe.As<byte, object?>(ref GetObjFieldRef(windowObjs![ins.Src0]!, windowBaseOffsets![ins.Src0] + ins.Imm)));
                     break;
                 case IrOp.WindowStoreU8:
-                    *((byte*)(nuint)values[ins.Src0] + (int)ins.Imm) = (byte)values[ins.Src1];
+                    if (windowObjs is not null && windowObjs[ins.Src0] is { } wsObjU8)
+                        GetObjFieldRef(wsObjU8, windowBaseOffsets![ins.Src0] + ins.Imm) = (byte)values[ins.Src1];
+                    else
+                        *((byte*)(nuint)values[ins.Src0] + (int)ins.Imm) = (byte)values[ins.Src1];
                     break;
                 case IrOp.WindowStoreU16:
-                    Unsafe.WriteUnaligned((byte*)(nuint)values[ins.Src0] + (int)ins.Imm, (ushort)values[ins.Src1]);
+                    if (windowObjs is not null && windowObjs[ins.Src0] is { } wsObjU16)
+                        Unsafe.WriteUnaligned(ref GetObjFieldRef(wsObjU16, windowBaseOffsets![ins.Src0] + ins.Imm), (ushort)values[ins.Src1]);
+                    else
+                        Unsafe.WriteUnaligned((byte*)(nuint)values[ins.Src0] + (int)ins.Imm, (ushort)values[ins.Src1]);
                     break;
                 case IrOp.WindowStoreI32:
                 case IrOp.WindowStoreF32:
-                    Unsafe.WriteUnaligned((byte*)(nuint)values[ins.Src0] + (int)ins.Imm, (int)values[ins.Src1]);
+                    if (windowObjs is not null && windowObjs[ins.Src0] is { } wsObjI32)
+                        Unsafe.WriteUnaligned(ref GetObjFieldRef(wsObjI32, windowBaseOffsets![ins.Src0] + ins.Imm), (int)values[ins.Src1]);
+                    else
+                        Unsafe.WriteUnaligned((byte*)(nuint)values[ins.Src0] + (int)ins.Imm, (int)values[ins.Src1]);
                     break;
                 case IrOp.WindowStoreI64:
                 case IrOp.WindowStoreF64:
-                    Unsafe.WriteUnaligned((byte*)(nuint)values[ins.Src0] + (int)ins.Imm, values[ins.Src1]);
+                    if (windowObjs is not null && windowObjs[ins.Src0] is { } wsObjI64)
+                        Unsafe.WriteUnaligned(ref GetObjFieldRef(wsObjI64, windowBaseOffsets![ins.Src0] + ins.Imm), values[ins.Src1]);
+                    else
+                        Unsafe.WriteUnaligned((byte*)(nuint)values[ins.Src0] + (int)ins.Imm, values[ins.Src1]);
                     break;
 
                 // --- Const Data ---
@@ -612,6 +906,11 @@ internal static unsafe class IrInterpreter
                     return 0;
 
                 case IrOp.Return:
+                    if (fn.Signature.ReturnType == IrType.ObjPtr)
+                    {
+                        objReturn = GetObj(objValues, ins.Src0);
+                        return 0;
+                    }
                     return ins.Src0 >= 0 ? values[ins.Src0] : 0;
 
                 // --- Calls ---
@@ -629,9 +928,25 @@ internal static unsafe class IrInterpreter
                         ctx->ExtraArg6 = argIds.Length > 6 ? values[argIds[6]] : 0;
                         ctx->ExtraArg7 = argIds.Length > 7 ? values[argIds[7]] : 0;
                     }
-                    long res = Execute(module, ins.Aux, ctx, host, ca0, ca1, ca2, ca3);
+                    InterpreterObjArgs8 callObjArgs = default;
+                    if (objValues is not null)
+                    {
+                        var calleeParams = module.Functions[ins.Aux].Signature.Parameters;
+                        for (int a = 0; a < argIds.Length; a++)
+                        {
+                            if (calleeParams[a] == IrType.ObjPtr)
+                                callObjArgs.Set(a, objValues[argIds[a]]);
+                        }
+                    }
+                    long res = Execute(module, ins.Aux, ctx, host, ca0, ca1, ca2, ca3, in callObjArgs, out object? calleeObjRet);
                     if (ctx->TrapCode != 0) return 0;
-                    if (ins.Dest >= 0) values[ins.Dest] = res;
+                    if (ins.Dest >= 0)
+                    {
+                        if (ins.ResultType == IrType.ObjPtr)
+                            SetObj(ref objValues, fn.ValueTypes.Length, ins.Dest, calleeObjRet);
+                        else
+                            values[ins.Dest] = res;
+                    }
                     break;
                 }
 
@@ -657,9 +972,27 @@ internal static unsafe class IrInterpreter
                     long na6 = argIds.Length > 6 ? values[argIds[6]] : 0;
                     long na7 = argIds.Length > 7 ? values[argIds[7]] : 0;
 
+                    var targetFn = module.Functions[ins.Aux];
+                    if (objValues is not null)
+                    {
+                        var calleeParams = targetFn.Signature.Parameters;
+                        oArg0 = argIds.Length > 0 && calleeParams[0] == IrType.ObjPtr ? objValues[argIds[0]] : null;
+                        oArg1 = argIds.Length > 1 && calleeParams[1] == IrType.ObjPtr ? objValues[argIds[1]] : null;
+                        oArg2 = argIds.Length > 2 && calleeParams[2] == IrType.ObjPtr ? objValues[argIds[2]] : null;
+                        oArg3 = argIds.Length > 3 && calleeParams[3] == IrType.ObjPtr ? objValues[argIds[3]] : null;
+                        oArg4 = argIds.Length > 4 && calleeParams[4] == IrType.ObjPtr ? objValues[argIds[4]] : null;
+                        oArg5 = argIds.Length > 5 && calleeParams[5] == IrType.ObjPtr ? objValues[argIds[5]] : null;
+                        oArg6 = argIds.Length > 6 && calleeParams[6] == IrType.ObjPtr ? objValues[argIds[6]] : null;
+                        oArg7 = argIds.Length > 7 && calleeParams[7] == IrType.ObjPtr ? objValues[argIds[7]] : null;
+                    }
+                    else
+                    {
+                        oArg0 = oArg1 = oArg2 = oArg3 = oArg4 = oArg5 = oArg6 = oArg7 = null;
+                    }
+
                     arg0 = na0; arg1 = na1; arg2 = na2; arg3 = na3;
                     arg4 = na4; arg5 = na5; arg6 = na6; arg7 = na7;
-                    fn = module.Functions[ins.Aux];
+                    fn = targetFn;
                     goto TailEntry;
                 }
 

@@ -276,6 +276,64 @@ double total = handle.InvokeF64WithReadOnlySpan<OrderLine>(orderLines, BitConver
 
 For single structs, two-buffer pipelines (`ReadOnlySpan<TIn>` → `Span<TOut>`), and in-place mutations, use `InvokeDoubleWithReadOnlyStruct<T>(in value)` / `InvokeDoubleWithStruct<T>(ref value)`, `InvokeVoid<T>(Span<T>)`, `InvokeInt32<TRead, TWrite>(readSpan, writeSpan)`, or the corresponding `ExecutionHandle` / `ExecutionSession` / `CompiledFunction` `InvokeWithReadOnlySpan<T>`, `InvokeWithSpan<T>`, `InvokeWithReadOnlyStruct<T>`, `InvokeWithStruct<T>`, and `InvokeWithReadAndWriteSpans<TRead, TWrite>` overloads.
 
+## Zero-Reflection .NET Class, String & Array Accessors
+
+`MicroJit.Expressions` also compiles direct, GC-safe field reads, primitive field mutations, `string` reads, and `T[]` array loops over managed .NET reference types (`class`, `string`, `T[]`) straight into native x64/ARM64 machine code — with **zero reflection**, **zero hardcoded CLR internal offsets**, **zero managed-transition callbacks**, and **100% NativeAOT compatibility**.
+
+### 1. Probing Runtime Class & Layout Offsets (`JitField.Class` & `ClrObjectLayout`)
+
+- **`JitField.Class<TClass, TField>` / `JitField.ReadOnlyClass<TClass, TField>`**: Probes the exact runtime byte offset from the managed object reference address (`MethodTable*` / `EEType*` at `+0`) using `Unsafe.ByteOffset` across live sample instances, supporting primitives, `bool`, `enum`s, nested unmanaged struct scalar sub-fields (`c => ref c.Bounds.Width`), inheritance, and nested `ObjectRef` class/string/array references. For classes without a parameterless constructor, pass a sample instance to `JitField.Class(sample, c => ref c.Field)`.
+- **Auto-properties on .NET 8+**: Pair `[UnsafeAccessor(UnsafeAccessorKind.Field, Name = "<Prop>k__BackingField")]` with `JitField.Class` to access C# auto-property backing fields with zero reflection and full NativeAOT safety.
+- **`ClrObjectLayout`**: Dynamically probes and caches `ObjectDataOffset`, `StringLengthOffset`, `StringFirstCharOffset`, and per-type `GetArrayLayout<T>()` offsets at startup with zero hardcoded CLR constants.
+
+```csharp
+sealed class Customer { public string Name { get; set; } = ""; }
+sealed class OrderLine
+{
+    public Customer Customer = null!;
+    public double UnitPrice;
+    public int Quantity;
+    public bool IsTaxable;
+}
+
+[UnsafeAccessor(UnsafeAccessorKind.Field, Name = "<Name>k__BackingField")]
+static extern ref string CustomerNameRef(Customer c);
+
+static readonly JitField<Customer, string>    FCustName = JitField.Class((Customer c) => ref CustomerNameRef(c), "Name");
+static readonly JitField<OrderLine, Customer> FCustomer = JitField.Class((OrderLine o) => ref o.Customer, "Customer");
+static readonly JitField<OrderLine, double>   FPrice    = JitField.Class((OrderLine o) => ref o.UnitPrice, "UnitPrice");
+static readonly JitField<OrderLine, int>      FQty      = JitField.Class((OrderLine o) => ref o.Quantity, "Quantity");
+static readonly JitField<OrderLine, bool>     FTaxable  = JitField.Class((OrderLine o) => ref o.IsTaxable, "IsTaxable");
+```
+
+### 2. Direct Class Fields, Strings, Arrays & Cooperative-GC Execution
+
+- **Null safety + GVN elimination**: Every dereference (`Field`, `StringLength`, `StringChar`, `ArrayLength`, `ArrayGet`, `ArraySet`, `ForEachArray`, or explicit `CheckNotNull`) is verified by `IrVerifier` to be dominated by a `CheckNotNull` instruction trapping cleanly with `TrapKind.NullReference`. At `O1+`, GVN collapses repeated null checks on the same object to a single check.
+- **Zero-copy `string` & `T[]` slices**: `StringLength(s)`, `StringChar(s, i)`, `UsingStringSlice(s, start, count, win => ...)` (enabling 4-char `WindowLoadInt64` bulk UTF-16 reads), `ArrayLength<T>(a)`, `ArrayGet<T>(a, i)`, `ArraySet<T>(a, i, val)`, `UsingArraySlice<T>`, `UsingArrayElement<TStruct>`, and `ForEachArray<T>` lower to hoisted `ObjSliceWindow` range checks.
+- **GC-sound cooperative execution**: Functions using direct managed object access automatically compile to cooperative no-GC `IrType.ObjPtr` mode (`[SuppressGCTransition]` with pinned root arguments and stack-rooted `ReturnObjectSlot` for returned objects), executing with **0 bytes allocated per call** via `Func<...>` delegates, `ExecutionHandle.Invoke*WithObject`, or `ExecutionSession.Invoke*WithObject` (including `InvokeWithCharsAndObject` for zero-copy template rendering directly into `Span<char>`).
+- **Current safety boundaries**: Because direct object access runs inside a cooperative no-GC region without GC safepoints or card-table write barriers, combining `JitField.Class`/string/array accessors with managed host helpers (`JitExpression.Invoke` / `AddHelper`) in the same function is disallowed, and writes to managed reference fields or reference-type array elements throw `NotSupportedException` (scheduled for Phase 4 GC write barriers).
+
+```csharp
+var linesParam = JitExpression.Parameter<OrderLine[]>("lines");
+var total = JitExpression.Variable<double>("total");
+
+var scanExpr = JitExpression.Func<OrderLine[], double>(
+    JitExpression.Block(
+        [total],
+        JitExpression.ForEachArray<OrderLine>(linesParam, line =>
+            JitExpression.AddAssign(
+                total,
+                JitExpression.Field(line, FPrice)
+                * JitExpression.Convert(JitExpression.Field(line, FQty), JitType.Double)
+                * JitExpression.Condition(JitExpression.Field(line, FTaxable), 1.0825, 1.0)
+                + JitExpression.Convert(JitExpression.StringLength(JitExpression.Field(JitExpression.Field(line, FCustomer), FCustName)), JitType.Double))),
+        total),
+    linesParam);
+
+using var compiled = scanExpr.Compile();
+double sum = compiled.Delegate(orderLines); // Zero HandleTable, zero reflection, 0 B allocated!
+```
+
 ## AST Rewriting with `JitExpressionVisitor`
 
 Subclass `JitExpressionVisitor` to inspect, optimize, constant-fold, or substitute parameters before lowering to IR:

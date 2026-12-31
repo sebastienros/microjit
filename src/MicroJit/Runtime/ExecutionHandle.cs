@@ -159,10 +159,11 @@ internal static class FastExecutionGuard
 /// int result = (int)handle.InvokeWithReadOnlyChars("hello world", 0);
 /// </code>
 /// </example>
-public sealed unsafe class ExecutionHandle : IDisposable
+public sealed unsafe partial class ExecutionHandle : IDisposable
 {
     private readonly CompiledModule _module;
     private readonly int _funcIndex;
+    private readonly bool _requiresObjectInvocation;
     private readonly int _dataCount;
     private readonly NativeDataDescriptor* _nativeDataDescriptors;
     private readonly nint* _builtInHelpers;
@@ -213,6 +214,7 @@ public sealed unsafe class ExecutionHandle : IDisposable
     {
         _module = module;
         _funcIndex = funcIndex;
+        _requiresObjectInvocation = module.UsesDirectObjectAbi(funcIndex);
         _fnPtr = fnPtr;
         _directPtr = directPtr;
         _directKind = directKind;
@@ -294,6 +296,7 @@ public sealed unsafe class ExecutionHandle : IDisposable
     private long InvokeCore(NativeBufferDescriptor* buffers, int bufferCount, long arg0, long arg1, long arg2, long arg3)
     {
         if (_disposed != 0) ThrowDisposed();
+        if (_requiresObjectInvocation) CompiledModule.ThrowRequiresObjectInvocation();
 
 #if NET8_0_OR_GREATER
         if (_tiering is not null)
@@ -362,6 +365,7 @@ public sealed unsafe class ExecutionHandle : IDisposable
         long arg7)
     {
         if (_disposed != 0) ThrowDisposed();
+        if (_requiresObjectInvocation) CompiledModule.ThrowRequiresObjectInvocation();
 
 #if NET8_0_OR_GREATER
         if (_tiering is not null)

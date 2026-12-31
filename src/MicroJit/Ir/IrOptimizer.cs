@@ -453,7 +453,7 @@ internal static class IrOptimizer
         return op switch
         {
             // No SSA operands
-            IrOp.Nop or IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64
+            IrOp.Nop or IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64 or IrOp.ConstNullObj
                 or IrOp.Arg or IrOp.LoadLocal or IrOp.BufLen or IrOp.DataLen
                 or IrOp.Label or IrOp.Jump or IrOp.CheckFuel or IrOp.Trap
                 or IrOp.CallLocal or IrOp.TailCallLocal or IrOp.CallHelper => 0,
@@ -464,8 +464,11 @@ internal static class IrOptimizer
             // Only Src0 is SSA (Src1 is label ID, writable flag, or unused)
             IrOp.BranchIfTrue or IrOp.BranchIfFalse or IrOp.Switch
                 or IrOp.CheckBufWindow
+                or IrOp.CheckNotNull
+                or IrOp.ObjLoadU8 or IrOp.ObjLoadU16 or IrOp.ObjLoadI32
+                or IrOp.ObjLoadI64 or IrOp.ObjLoadF32 or IrOp.ObjLoadF64 or IrOp.ObjLoadObj
                 or IrOp.WindowLoadU8 or IrOp.WindowLoadU16 or IrOp.WindowLoadI32
-                or IrOp.WindowLoadI64 or IrOp.WindowLoadF32 or IrOp.WindowLoadF64
+                or IrOp.WindowLoadI64 or IrOp.WindowLoadF32 or IrOp.WindowLoadF64 or IrOp.WindowLoadObj
                 or IrOp.BufLoadU8 or IrOp.BufLoadU16 or IrOp.BufLoadI32
                 or IrOp.BufLoadI64 or IrOp.BufLoadF32 or IrOp.BufLoadF64
                 or IrOp.DataLoadU8 or IrOp.DataLoadU16 or IrOp.DataLoadF32 or IrOp.DataLoadI64
@@ -487,13 +490,14 @@ internal static class IrOptimizer
             IrOp.Return => isVoidReturn ? 0 : 0b001,
 
             // Src0, Src1, Src2 are SSA
-            IrOp.SelectI32 or IrOp.SelectI64 or IrOp.SelectF32 or IrOp.SelectF64
+            IrOp.SelectI32 or IrOp.SelectI64 or IrOp.SelectF32 or IrOp.SelectF64 or IrOp.SelectObj
                 or IrOp.FmaF32 or IrOp.FmaF64
                 or IrOp.MatchBytes or IrOp.CopyDataToBuf
                 or IrOp.FindCharRangeU16 or IrOp.SkipCharRangeU16 => 0b111,
 
-            // All remaining ops are binary (Src0, Src1 are SSA):
-            // ALU, Div/Rem, Bitwise, Shifts, Min/Max/Pow/Atan2, Comparisons, BufStore*, WindowStore*, FindCharU16, FindByteU8
+            // All remaining ops are binary (Src0, Src1 are SSA; note ObjSliceWindow packs metadata in Src2):
+            // ALU, Div/Rem, Bitwise, Shifts, Min/Max/Pow/Atan2, Comparisons (incl. EqObj/NeObj),
+            // BufStore*, WindowStore*, ObjStore*, ObjSliceWindow, FindCharU16, FindByteU8
             _ => 0b011,
         };
     }
@@ -521,7 +525,7 @@ internal static class IrOptimizer
     {
         return op switch
         {
-            IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64 or IrOp.Arg or IrOp.DataLen
+            IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64 or IrOp.ConstNullObj or IrOp.Arg or IrOp.DataLen
                 or IrOp.AddI32 or IrOp.SubI32 or IrOp.MulI32 or IrOp.NegI32
                 or IrOp.AndI32 or IrOp.OrI32 or IrOp.XorI32 or IrOp.ShlI32 or IrOp.ShrSI32 or IrOp.ShrUI32
                 or IrOp.ClzI32 or IrOp.CtzI32 or IrOp.PopcntI32
@@ -549,7 +553,8 @@ internal static class IrOptimizer
                 or IrOp.LtUI64 or IrOp.LeUI64 or IrOp.GtUI64 or IrOp.GeUI64
                 or IrOp.EqF32 or IrOp.NeF32 or IrOp.LtF32 or IrOp.LeF32 or IrOp.GtF32 or IrOp.GeF32
                 or IrOp.EqF64 or IrOp.NeF64 or IrOp.LtF64 or IrOp.LeF64 or IrOp.GtF64 or IrOp.GeF64
-                or IrOp.SelectI32 or IrOp.SelectI64 or IrOp.SelectF32 or IrOp.SelectF64 => true,
+                or IrOp.EqObj or IrOp.NeObj
+                or IrOp.SelectI32 or IrOp.SelectI64 or IrOp.SelectF32 or IrOp.SelectF64 or IrOp.SelectObj => true,
             _ => false,
         };
     }
@@ -557,7 +562,12 @@ internal static class IrOptimizer
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsWindowLoad(IrOp op)
         => op is IrOp.WindowLoadU8 or IrOp.WindowLoadU16 or IrOp.WindowLoadI32
-            or IrOp.WindowLoadI64 or IrOp.WindowLoadF32 or IrOp.WindowLoadF64;
+            or IrOp.WindowLoadI64 or IrOp.WindowLoadF32 or IrOp.WindowLoadF64 or IrOp.WindowLoadObj;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsObjLoad(IrOp op)
+        => op is IrOp.ObjLoadU8 or IrOp.ObjLoadU16 or IrOp.ObjLoadI32
+            or IrOp.ObjLoadI64 or IrOp.ObjLoadF32 or IrOp.ObjLoadF64 or IrOp.ObjLoadObj;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsBufLoad(IrOp op)
@@ -572,16 +582,17 @@ internal static class IrOptimizer
     private static bool MayMutateBufferMemory(IrOp op)
         => op is IrOp.BufStoreU8 or IrOp.BufStoreU16 or IrOp.BufStoreI32 or IrOp.BufStoreI64 or IrOp.BufStoreF32 or IrOp.BufStoreF64
             or IrOp.WindowStoreU8 or IrOp.WindowStoreU16 or IrOp.WindowStoreI32 or IrOp.WindowStoreI64 or IrOp.WindowStoreF32 or IrOp.WindowStoreF64
+            or IrOp.ObjStoreU8 or IrOp.ObjStoreU16 or IrOp.ObjStoreI32 or IrOp.ObjStoreI64 or IrOp.ObjStoreF32 or IrOp.ObjStoreF64
             or IrOp.CopyDataToBuf or IrOp.CallLocal or IrOp.CallHelper or IrOp.TailCallLocal;
 
     /// <summary>
     /// Returns true if the instruction is dead-code-eliminable when its destination SSA value has zero uses.
-    /// Includes all pure trap-free ops plus <see cref="IrOp.LoadLocal"/> and <see cref="IrOp.WindowLoadU8"/>..F64
+    /// Includes all pure trap-free ops plus <see cref="IrOp.LoadLocal"/>, <c>WindowLoad*</c>, and <c>ObjLoad*</c>
     /// (which are statically proved never to trap and have no side effects).
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool CanDeleteIfUnused(IrOp op)
-        => IsPureTrapFree(op) || op == IrOp.LoadLocal || IsWindowLoad(op);
+        => IsPureTrapFree(op) || op == IrOp.LoadLocal || IsWindowLoad(op) || IsObjLoad(op);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool CanTrapOrHaveSideEffect(IrOp op)
@@ -1460,7 +1471,7 @@ internal static class IrOptimizer
                     ins = RewriteOperands(in ins, alias!, initialValCount, isVoid, callArgs);
 
                 // Track constants
-                if (ins.Op is IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64)
+                if (ins.Op is IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64 or IrOp.ConstNullObj)
                 {
                     int pos = outBuf is not null ? outCount : i;
                     if ((uint)ins.Dest < (uint)initialValCount)
@@ -1667,7 +1678,7 @@ internal static class IrOptimizer
                             if ((uint)replacement.Dest < (uint)initialValCount)
                             {
                                 defInstrIdx[replacement.Dest] = pos;
-                                if (replacement.Op is IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64)
+                                if (replacement.Op is IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64 or IrOp.ConstNullObj)
                                 {
                                     isConst[replacement.Dest] = true;
                                     constVal[replacement.Dest] = replacement.Imm;
@@ -1917,11 +1928,15 @@ internal static class IrOptimizer
             case IrOp.GtF64: result = AsF64(a) > AsF64(b) ? 1 : 0; return true;
             case IrOp.GeF64: result = AsF64(a) >= AsF64(b) ? 1 : 0; return true;
 
+            case IrOp.EqObj: result = a == b ? 1 : 0; return true;
+            case IrOp.NeObj: result = a != b ? 1 : 0; return true;
+
             // Select
             case IrOp.SelectI32:
             case IrOp.SelectI64:
             case IrOp.SelectF32:
             case IrOp.SelectF64:
+            case IrOp.SelectObj:
                 result = (int)a != 0 ? b : c;
                 return true;
 
@@ -1970,8 +1985,30 @@ internal static class IrOptimizer
             case IrOp.SelectI64:
             case IrOp.SelectF32:
             case IrOp.SelectF64:
+            case IrOp.SelectObj:
                 if (c0) { aliasTarget = (int)v0 != 0 ? ins.Src1 : ins.Src2; return true; }
                 if (ins.Src1 == ins.Src2) { aliasTarget = ins.Src1; return true; }
+                return false;
+
+            // --- Managed Object Reference Comparisons ---
+            case IrOp.EqObj:
+                if (ins.Src0 == ins.Src1) { hasReplacement = MakeConst(IrType.I32, 1, out replacement); return true; }
+                if ((c1 && v1 == 0 && (uint)ins.Src0 < (uint)valLimit && defInstrIdx[ins.Src0] >= 0 && defSource[defInstrIdx[ins.Src0]].Op == IrOp.CheckNotNull)
+                    || (c0 && v0 == 0 && (uint)ins.Src1 < (uint)valLimit && defInstrIdx[ins.Src1] >= 0 && defSource[defInstrIdx[ins.Src1]].Op == IrOp.CheckNotNull))
+                {
+                    hasReplacement = MakeConst(IrType.I32, 0, out replacement);
+                    return true;
+                }
+                return false;
+
+            case IrOp.NeObj:
+                if (ins.Src0 == ins.Src1) { hasReplacement = MakeConst(IrType.I32, 0, out replacement); return true; }
+                if ((c1 && v1 == 0 && (uint)ins.Src0 < (uint)valLimit && defInstrIdx[ins.Src0] >= 0 && defSource[defInstrIdx[ins.Src0]].Op == IrOp.CheckNotNull)
+                    || (c0 && v0 == 0 && (uint)ins.Src1 < (uint)valLimit && defInstrIdx[ins.Src1] >= 0 && defSource[defInstrIdx[ins.Src1]].Op == IrOp.CheckNotNull))
+                {
+                    hasReplacement = MakeConst(IrType.I32, 1, out replacement);
+                    return true;
+                }
                 return false;
 
             // --- I32 Arithmetic ---
@@ -3517,6 +3554,55 @@ internal static class IrOptimizer
         }
     }
 
+    private readonly struct ObjSliceWindowKey : IEquatable<ObjSliceWindowKey>
+    {
+        public readonly int ObjVal;
+        public readonly int IdxVal;
+        public readonly long OffsetsImm;
+        public readonly int ElemSize;
+
+        public ObjSliceWindowKey(int objVal, int idxVal, long offsetsImm, int elemSize)
+        {
+            ObjVal = objVal;
+            IdxVal = idxVal;
+            OffsetsImm = offsetsImm;
+            ElemSize = elemSize;
+        }
+
+        public bool Equals(ObjSliceWindowKey other)
+            => ObjVal == other.ObjVal && IdxVal == other.IdxVal && OffsetsImm == other.OffsetsImm && ElemSize == other.ElemSize;
+
+        public override bool Equals(object? obj) => obj is ObjSliceWindowKey other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var hc = new HashCode();
+            hc.Add(ObjVal);
+            hc.Add(IdxVal);
+            hc.Add(OffsetsImm);
+            hc.Add(ElemSize);
+            return hc.ToHashCode();
+        }
+    }
+
+    private readonly struct ObjSliceWindowEntry
+    {
+        public readonly int ValId;
+        public readonly int SliceCount;
+        public readonly bool Writable;
+        public readonly bool AllowObjLoad;
+        public readonly int DefIdx;
+
+        public ObjSliceWindowEntry(int valId, int sliceCount, bool writable, bool allowObjLoad, int defIdx)
+        {
+            ValId = valId;
+            SliceCount = sliceCount;
+            Writable = writable;
+            AllowObjLoad = allowObjLoad;
+            DefIdx = defIdx;
+        }
+    }
+
     private static bool RunGvnAndLoadCse(MutableFunction fn, ref CfgInfo cfg)
     {
         if (fn.InstrCount < 2 || cfg.BlockCount == 0)
@@ -3541,6 +3627,10 @@ internal static class IrOptimizer
 
         Dictionary<WindowKey, List<WindowEntry>>? winTable = null;
         Stack<WindowKey>? winUndo = null;
+        Dictionary<int, (int ValId, int DefIdx)>? nonNullTable = null;
+        Stack<(int Key, (int ValId, int DefIdx) PrevVal, bool HadPrev)>? nonNullUndo = null;
+        Dictionary<ObjSliceWindowKey, List<ObjSliceWindowEntry>>? objWinTable = null;
+        Stack<ObjSliceWindowKey>? objWinUndo = null;
 
         bool changed = false;
         var instrs = fn.Instrs;
@@ -3578,6 +3668,8 @@ internal static class IrOptimizer
             {
                 int domMark = domNodeCount;
                 int winMark = winUndo?.Count ?? 0;
+                int nonNullMark = nonNullUndo?.Count ?? 0;
+                int objWinMark = objWinUndo?.Count ?? 0;
                 ClearLocalLoads();
 
                 int start = blockStart[b];
@@ -3602,6 +3694,30 @@ internal static class IrOptimizer
 
                     if (ins.Dest < 0)
                         continue;
+
+                    // Dominator-scoped redundant CheckNotNull elimination:
+                    // Both CheckNotNull(x) dominated by CheckNotNull(x) and CheckNotNull(CheckNotNull(x))
+                    // alias directly to the dominating CheckNotNull output when linearly before i (preserving IrVerifier linear dominance).
+                    if (ins.Op == IrOp.CheckNotNull)
+                    {
+                        nonNullTable ??= new Dictionary<int, (int ValId, int DefIdx)>(16);
+                        nonNullUndo ??= new Stack<(int Key, (int ValId, int DefIdx) PrevVal, bool HadPrev)>(16);
+
+                        bool hadPrevSrc = nonNullTable.TryGetValue(ins.Src0, out var prevSrc);
+                        if (hadPrevSrc && prevSrc.DefIdx < i)
+                        {
+                            RecordAlias(ins.Dest, prevSrc.ValId);
+                            instrs[i] = NopInstr;
+                            continue;
+                        }
+
+                        nonNullUndo.Push((ins.Src0, prevSrc, hadPrevSrc));
+                        nonNullTable[ins.Src0] = (ins.Dest, i);
+                        bool hadPrevDest = nonNullTable.TryGetValue(ins.Dest, out var prevDest);
+                        nonNullUndo.Push((ins.Dest, prevDest, hadPrevDest));
+                        nonNullTable[ins.Dest] = (ins.Dest, i);
+                        continue;
+                    }
 
                     // Dominating stronger CheckBufWindow CSE
                     if (ins.Op == IrOp.CheckBufWindow)
@@ -3633,8 +3749,40 @@ internal static class IrOptimizer
                         continue;
                     }
 
-                    // Intra-block BufLoad* / WindowLoad* CSE (cleared on any buffer write or call)
-                    if (IsBufLoad(ins.Op) || IsWindowLoad(ins.Op))
+                    // Dominating stronger ObjSliceWindow CSE (array/string length & base are immutable in cooperative region)
+                    if (ins.Op == IrOp.ObjSliceWindow)
+                    {
+                        objWinTable ??= new Dictionary<ObjSliceWindowKey, List<ObjSliceWindowEntry>>(8);
+                        objWinUndo ??= new Stack<ObjSliceWindowKey>(16);
+
+                        ClrObjectLayout.UnpackSliceMeta(ins.Src2, out int elemSize, out bool rw, out bool allowObjLoad);
+                        var owk = new ObjSliceWindowKey(ins.Src0, ins.Src1, ins.Imm, elemSize);
+                        int sliceCount = ins.Aux;
+                        if (objWinTable.TryGetValue(owk, out var oEntries))
+                        {
+                            for (int e = 0; e < oEntries.Count; e++)
+                            {
+                                var ent = oEntries[e];
+                                if (ent.DefIdx < i && ent.SliceCount >= sliceCount && (!rw || ent.Writable) && (!allowObjLoad || ent.AllowObjLoad))
+                                {
+                                    RecordAlias(ins.Dest, ent.ValId);
+                                    instrs[i] = NopInstr;
+                                    goto NextInstr;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            oEntries = new List<ObjSliceWindowEntry>(2);
+                            objWinTable[owk] = oEntries;
+                        }
+                        oEntries.Add(new ObjSliceWindowEntry(ins.Dest, sliceCount, rw, allowObjLoad, i));
+                        objWinUndo.Push(owk);
+                        continue;
+                    }
+
+                    // Intra-block BufLoad* / WindowLoad* / ObjLoad* CSE (cleared on any memory write or call)
+                    if (IsBufLoad(ins.Op) || IsWindowLoad(ins.Op) || IsObjLoad(ins.Op))
                     {
                         if (loadBuckets is null)
                         {
@@ -3736,6 +3884,30 @@ internal static class IrOptimizer
                             winTable.Remove(wk);
                     }
                 }
+
+                if (nonNullUndo is not null && nonNullTable is not null)
+                {
+                    while (nonNullUndo.Count > nonNullMark)
+                    {
+                        var entry = nonNullUndo.Pop();
+                        if (entry.HadPrev)
+                            nonNullTable[entry.Key] = entry.PrevVal;
+                        else
+                            nonNullTable.Remove(entry.Key);
+                    }
+                }
+
+                if (objWinUndo is not null && objWinTable is not null)
+                {
+                    while (objWinUndo.Count > objWinMark)
+                    {
+                        var owk = objWinUndo.Pop();
+                        var list = objWinTable[owk];
+                        list.RemoveAt(list.Count - 1);
+                        if (list.Count == 0)
+                            objWinTable.Remove(owk);
+                    }
+                }
             }
 
             VisitBlock(0);
@@ -3766,7 +3938,8 @@ internal static class IrOptimizer
         if (op is IrOp.AddI32 or IrOp.MulI32 or IrOp.AndI32 or IrOp.OrI32 or IrOp.XorI32 or IrOp.EqI32 or IrOp.NeI32
             or IrOp.AddI64 or IrOp.MulI64 or IrOp.AndI64 or IrOp.OrI64 or IrOp.XorI64 or IrOp.EqI64 or IrOp.NeI64
             or IrOp.AddF32 or IrOp.MulF32 or IrOp.EqF32 or IrOp.NeF32
-            or IrOp.AddF64 or IrOp.MulF64 or IrOp.EqF64 or IrOp.NeF64)
+            or IrOp.AddF64 or IrOp.MulF64 or IrOp.EqF64 or IrOp.NeF64
+            or IrOp.EqObj or IrOp.NeObj)
         {
             if (s0 > s1) (s0, s1) = (s1, s0);
         }
@@ -4069,7 +4242,7 @@ internal static class IrOptimizer
                         if (erasedInstrs[i]) continue;
                         var op = instrs[i].Op;
                         if (op is IrOp.Nop or IrOp.Label or IrOp.LoadLocal) continue;
-                        if (IsPureTrapFree(op) || IsWindowLoad(op)) continue;
+                        if (IsPureTrapFree(op) || IsWindowLoad(op) || IsObjLoad(op)) continue;
                         headerTrapCutoff = i;
                         break;
                     }
@@ -4100,11 +4273,11 @@ internal static class IrOptimizer
                             {
                                 hoistable = !writtenLocals[ins.Src0];
                             }
-                            else if (IsWindowLoad(ins.Op))
+                            else if (IsWindowLoad(ins.Op) || IsObjLoad(ins.Op))
                             {
                                 hoistable = !hasBufWriteOrCall;
                             }
-                            else if ((ins.Op == IrOp.BufLen || IsDataLoad(ins.Op)) && b == header && i <= headerTrapCutoff)
+                            else if ((ins.Op == IrOp.BufLen || IsDataLoad(ins.Op) || ins.Op == IrOp.CheckNotNull) && b == header && i <= headerTrapCutoff)
                             {
                                 hoistable = true;
                             }
@@ -4134,7 +4307,7 @@ internal static class IrOptimizer
                                 {
                                     if (erasedInstrs[m]) continue;
                                     var kop = instrs[m].Op;
-                                    if (kop is IrOp.Nop or IrOp.Label or IrOp.LoadLocal || IsPureTrapFree(kop) || IsWindowLoad(kop))
+                                    if (kop is IrOp.Nop or IrOp.Label or IrOp.LoadLocal || IsPureTrapFree(kop) || IsWindowLoad(kop) || IsObjLoad(kop))
                                         continue;
                                     headerTrapCutoff = m;
                                     break;
@@ -5248,6 +5421,7 @@ internal static class IrOptimizer
         IrType.I64 => IrOp.ConstI64,
         IrType.F32 => IrOp.ConstF32,
         IrType.F64 => IrOp.ConstF64,
+        IrType.ObjPtr => IrOp.ConstNullObj,
         _ => throw new InvalidOperationException($"Unsupported constant type {type}."),
     };
 
@@ -5261,6 +5435,7 @@ internal static class IrOptimizer
         IrType.I64 => IrOp.SelectI64,
         IrType.F32 => IrOp.SelectF32,
         IrType.F64 => IrOp.SelectF64,
+        IrType.ObjPtr => IrOp.SelectObj,
         _ => throw new InvalidOperationException($"Unsupported select type {type}."),
     };
 

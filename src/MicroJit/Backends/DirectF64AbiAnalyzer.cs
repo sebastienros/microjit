@@ -45,8 +45,13 @@ internal static class DirectF64AbiAnalyzer
         hasLibmCalls = false;
 
         var parms = fn.Signature.Parameters;
-        if (parms.Length > 4)
+        if (parms.Length > 4 || fn.Signature.ReturnType == IrType.ObjPtr)
             return DirectAbiKind.None;
+        for (int p = 0; p < parms.Length; p++)
+        {
+            if (parms[p] == IrType.ObjPtr)
+                return DirectAbiKind.None;
+        }
 
         var instrs = fn.Instructions;
         int labelCount = fn.LabelCount;
@@ -98,7 +103,7 @@ internal static class DirectF64AbiAnalyzer
                     break;
                 }
 
-                // Disallowed: any instruction that can trap, access buffers/data, call helpers/locals, or check fuel
+                // Disallowed: any instruction that can trap, access buffers/data/managed objects, call helpers/locals, or check fuel
                 case IrOp.BufLen:
                 case IrOp.BufLoadU8:
                 case IrOp.BufLoadU16:
@@ -119,15 +124,36 @@ internal static class DirectF64AbiAnalyzer
                 case IrOp.WindowLoadI64:
                 case IrOp.WindowLoadF32:
                 case IrOp.WindowLoadF64:
+                case IrOp.WindowLoadObj:
                 case IrOp.WindowStoreU8:
                 case IrOp.WindowStoreU16:
                 case IrOp.WindowStoreI32:
                 case IrOp.WindowStoreI64:
                 case IrOp.WindowStoreF32:
                 case IrOp.WindowStoreF64:
+                case IrOp.ConstNullObj:
+                case IrOp.EqObj:
+                case IrOp.NeObj:
+                case IrOp.SelectObj:
+                case IrOp.CheckNotNull:
+                case IrOp.ObjLoadU8:
+                case IrOp.ObjLoadU16:
+                case IrOp.ObjLoadI32:
+                case IrOp.ObjLoadI64:
+                case IrOp.ObjLoadF32:
+                case IrOp.ObjLoadF64:
+                case IrOp.ObjLoadObj:
+                case IrOp.ObjStoreU8:
+                case IrOp.ObjStoreU16:
+                case IrOp.ObjStoreI32:
+                case IrOp.ObjStoreI64:
+                case IrOp.ObjStoreF32:
+                case IrOp.ObjStoreF64:
+                case IrOp.ObjSliceWindow:
                 case IrOp.DataLen:
                 case IrOp.DataLoadU8:
                 case IrOp.DataLoadU16:
+                case IrOp.DataLoadF32:
                 case IrOp.DataLoadI64:
                 case IrOp.MatchBytes:
                 case IrOp.CopyDataToBuf:
@@ -413,6 +439,28 @@ internal static class DirectF64AbiAnalyzer
         return false;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsObjPtrOp(IrOp op)
+        => op is IrOp.ConstNullObj or IrOp.EqObj or IrOp.NeObj or IrOp.SelectObj
+            or IrOp.CheckNotNull
+            or IrOp.ObjLoadU8 or IrOp.ObjLoadU16 or IrOp.ObjLoadI32 or IrOp.ObjLoadI64
+            or IrOp.ObjLoadF32 or IrOp.ObjLoadF64 or IrOp.ObjLoadObj
+            or IrOp.ObjStoreU8 or IrOp.ObjStoreU16 or IrOp.ObjStoreI32 or IrOp.ObjStoreI64
+            or IrOp.ObjStoreF32 or IrOp.ObjStoreF64
+            or IrOp.ObjSliceWindow or IrOp.WindowLoadObj;
+
+    private static bool HasObjPtrSignatureOrLocals(IrFunction fn)
+    {
+        if (fn.Signature.ReturnType == IrType.ObjPtr) return true;
+        var parms = fn.Signature.Parameters;
+        for (int i = 0; i < parms.Length; i++)
+            if (parms[i] == IrType.ObjPtr) return true;
+        var locs = fn.Locals;
+        for (int i = 0; i < locs.Length; i++)
+            if (locs[i] == IrType.ObjPtr) return true;
+        return false;
+    }
+
     /// <summary>
     /// Ultra-fast single-pass conservative variant of <see cref="AnalyzeCallFlags"/> for <see cref="OptimizationLevel.O0"/>:
     /// skips basic-block partitioning and 3-color fuel-cycle DFS while preserving all safety invariants.
@@ -436,6 +484,7 @@ internal static class DirectF64AbiAnalyzer
 
         bool moduleAnyManaged = !hasNativeCodeBlock;
         bool moduleAnyScan = false;
+        bool moduleAnyObj = false;
 
         for (int f = 0; f < fnCount; f++)
         {
@@ -443,6 +492,7 @@ internal static class DirectF64AbiAnalyzer
             var instrs = fn.Instructions;
             bool noManaged = hasNativeCodeBlock;
             bool usesScan = false;
+            bool usesObj = HasObjPtrSignatureOrLocals(fn);
             bool extraArgs = false;
             bool needsRec = false;
             bool hasControlFlowOrCall = fn.LabelCount > 0;
@@ -450,6 +500,9 @@ internal static class DirectF64AbiAnalyzer
             for (int i = 0; i < instrs.Length; i++)
             {
                 ref readonly var ins = ref instrs[i];
+                if (IsObjPtrOp(ins.Op))
+                    usesObj = true;
+
                 switch (ins.Op)
                 {
                     case IrOp.Arg:
@@ -518,6 +571,7 @@ internal static class DirectF64AbiAnalyzer
 
             if (!noManaged) moduleAnyManaged = true;
             if (usesScan) moduleAnyScan = true;
+            if (usesObj) moduleAnyObj = true;
 
             FunctionCallFlags flags = FunctionCallFlags.None;
             if (!hasControlFlowOrCall && noManaged && !usesScan)
@@ -534,6 +588,8 @@ internal static class DirectF64AbiAnalyzer
                 flags |= FunctionCallFlags.UsesExtraArgs;
             if (needsRec)
                 flags |= FunctionCallFlags.NeedsRecursionGuard;
+            if (usesObj)
+                flags |= FunctionCallFlags.RequiresCooperativeGc;
             result[f] = flags;
         }
 
@@ -546,6 +602,7 @@ internal static class DirectF64AbiAnalyzer
             {
                 if (moduleAnyManaged) result[f] &= ~FunctionCallFlags.NoManagedCallbacks;
                 if (moduleAnyScan) result[f] |= FunctionCallFlags.UsesScanIntrinsics;
+                if (moduleAnyObj) result[f] |= FunctionCallFlags.RequiresCooperativeGc;
             }
         }
 
@@ -572,6 +629,7 @@ internal static class DirectF64AbiAnalyzer
 
         var localNoManaged = new bool[fnCount];
         var localUsesScan = new bool[fnCount];
+        var localUsesObj = new bool[fnCount];
         var localIntraCycles = new bool[fnCount];
         var localIntraFuelBounded = new bool[fnCount];
         var entryChecksFuel = new bool[fnCount];
@@ -590,6 +648,7 @@ internal static class DirectF64AbiAnalyzer
             var instrs = fn.Instructions;
             bool noManaged = hasNativeCodeBlock;
             bool usesScan = false;
+            bool usesObj = HasObjPtrSignatureOrLocals(fn);
             bool extraArgs = false;
             bool selfTailZeroFuel = false;
             bool selfTailAny = false;
@@ -610,6 +669,9 @@ internal static class DirectF64AbiAnalyzer
             for (int i = 0; i < instrs.Length; i++)
             {
                 ref readonly var ins = ref instrs[i];
+                if (IsObjPtrOp(ins.Op))
+                    usesObj = true;
+
                 switch (ins.Op)
                 {
                     case IrOp.Arg:
@@ -727,6 +789,7 @@ internal static class DirectF64AbiAnalyzer
 
             localNoManaged[f] = noManaged;
             localUsesScan[f] = usesScan;
+            localUsesObj[f] = usesObj;
             usesExtraArgs[f] = extraArgs;
             entryChecksFuel[f] = entryFuel;
 
@@ -755,12 +818,13 @@ internal static class DirectF64AbiAnalyzer
 
             bool noManaged = localNoManaged[f];
             bool usesScan = localUsesScan[f];
+            bool usesObj = localUsesObj[f];
             bool hasCycles = localIntraCycles[f] || hasSelfCall[f];
             bool fuelBounded = localIntraFuelBounded[f] && (!hasSelfCall[f] || entryChecksFuel[f]);
 
             if (callEdges is not null && callEdges[f] is not null)
             {
-                // Reachability check for noManaged / usesScan / intraCycles
+                // Reachability check for noManaged / usesScan / usesObj / intraCycles
                 reachable.Clear();
                 int sp = 0;
                 reachable[f] = 1;
@@ -779,6 +843,7 @@ internal static class DirectF64AbiAnalyzer
                             stack[sp++] = v;
                             if (!localNoManaged[v]) noManaged = false;
                             if (localUsesScan[v]) usesScan = true;
+                            if (localUsesObj[v]) usesObj = true;
                             if (localIntraCycles[v]) hasCycles = true;
                             if (!localIntraFuelBounded[v]) fuelBounded = false;
                         }
@@ -814,6 +879,7 @@ internal static class DirectF64AbiAnalyzer
             if (usesScan) flags |= FunctionCallFlags.UsesScanIntrinsics;
             if (usesExtraArgs[f]) flags |= FunctionCallFlags.UsesExtraArgs;
             if (hasCallLocal[f] || hasCrossTailCall[f] || isCallLocalTarget[f]) flags |= FunctionCallFlags.NeedsRecursionGuard;
+            if (usesObj) flags |= FunctionCallFlags.RequiresCooperativeGc;
             result[f] = flags;
         }
 
@@ -1022,4 +1088,6 @@ internal enum FunctionCallFlags : byte
     UsesExtraArgs = 1 << 5,
     /// <summary>Reads/writes <c>NativeExecContext.RecursionDepth</c> and <c>MaxRecursionDepth</c>.</summary>
     NeedsRecursionGuard = 1 << 6,
+    /// <summary>Transitively accesses managed object pointers (<see cref="IrType.ObjPtr"/>) and must execute in cooperative no-GC mode on native JIT.</summary>
+    RequiresCooperativeGc = 1 << 7,
 }

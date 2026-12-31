@@ -49,6 +49,7 @@ internal static class WasmBaselineCompiler
     private const uint CtxOffsetData = 36;              // i32 (NativeDataDescriptor*)
     // BuiltInHelpers=40, LocalFunctions=44, ManagedStateHandle=48, UserHelpers=52
     private const uint CtxOffsetExtraArgs = 56;         // i64[4] (ExtraArg4..ExtraArg7 at +56, +64, +72, +80)
+    private const uint CtxOffsetReturnObjectSlot = 88;  // i32 (void** on wasm32)
 
     private const int BufDescSize = 12;                 // { ptr:i32, len:i32, flags:i32 }
     private const uint BufOffsetPtr = 0;
@@ -355,16 +356,17 @@ internal static class WasmBaselineCompiler
         IrType.F32 => WasmValType.F32,
         IrType.F64 => WasmValType.F64,
         IrType.Ptr => WasmValType.I32, // wasm32 linear-memory address
+        IrType.ObjPtr => WasmValType.I32, // wasm32 linear-memory object address
         _ => throw new NotSupportedException($"Unsupported Wasm value type: {t}"),
     };
 
     private static bool CanForwardProducerOnWasmStack(IrOp op) => op is not (
-        IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64
+        IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64 or IrOp.ConstNullObj
         or IrOp.CallLocal or IrOp.CallHelper
         or IrOp.MatchBytes or IrOp.FindCharU16 or IrOp.FindCharRangeU16 or IrOp.FindCharBitmapU16
         or IrOp.SkipCharRangeU16 or IrOp.SkipCharBitmapU16 or IrOp.FindByteU8);
 
-    private static bool ConsumesAsFirstWasmOperand(in IrInstruction next, int v, bool isDirect, bool needsRecursionGuard)
+    private static bool ConsumesAsFirstWasmOperand(in IrInstruction next, int v, bool isDirect, bool needsRecursionGuard, bool returnsObjPtr)
     {
         switch (next.Op)
         {
@@ -374,9 +376,10 @@ internal static class WasmBaselineCompiler
             case IrOp.SelectI64:
             case IrOp.SelectF32:
             case IrOp.SelectF64:
+            case IrOp.SelectObj:
                 return next.Src1 == v;
             case IrOp.Return:
-                return (isDirect || !needsRecursionGuard) && next.Src0 == v;
+                return !returnsObjPtr && (isDirect || !needsRecursionGuard) && next.Src0 == v;
             case IrOp.AddI32: case IrOp.SubI32: case IrOp.MulI32:
             case IrOp.AndI32: case IrOp.OrI32: case IrOp.XorI32:
             case IrOp.ShlI32: case IrOp.ShrSI32: case IrOp.ShrUI32:
@@ -411,13 +414,20 @@ internal static class WasmBaselineCompiler
             case IrOp.GtUI64: case IrOp.GeUI64:
             case IrOp.EqF32: case IrOp.NeF32: case IrOp.LtF32: case IrOp.LeF32: case IrOp.GtF32: case IrOp.GeF32:
             case IrOp.EqF64: case IrOp.NeF64: case IrOp.LtF64: case IrOp.LeF64: case IrOp.GtF64: case IrOp.GeF64:
+            case IrOp.EqObj: case IrOp.NeObj:
+            case IrOp.CheckNotNull:
+            case IrOp.ObjLoadU8: case IrOp.ObjLoadU16: case IrOp.ObjLoadI32: case IrOp.ObjLoadI64:
+            case IrOp.ObjLoadF32: case IrOp.ObjLoadF64: case IrOp.ObjLoadObj:
+            case IrOp.ObjStoreU8: case IrOp.ObjStoreU16: case IrOp.ObjStoreI32: case IrOp.ObjStoreI64:
+            case IrOp.ObjStoreF32: case IrOp.ObjStoreF64:
+            case IrOp.ObjSliceWindow:
             case IrOp.BufLoadU8: case IrOp.BufLoadU16: case IrOp.BufLoadI32: case IrOp.BufLoadI64:
             case IrOp.BufLoadF32: case IrOp.BufLoadF64:
             case IrOp.BufStoreU8: case IrOp.BufStoreU16: case IrOp.BufStoreI32: case IrOp.BufStoreI64:
             case IrOp.BufStoreF32: case IrOp.BufStoreF64:
             case IrOp.CheckBufWindow:
             case IrOp.WindowLoadU8: case IrOp.WindowLoadU16: case IrOp.WindowLoadI32: case IrOp.WindowLoadI64:
-            case IrOp.WindowLoadF32: case IrOp.WindowLoadF64:
+            case IrOp.WindowLoadF32: case IrOp.WindowLoadF64: case IrOp.WindowLoadObj:
             case IrOp.WindowStoreU8: case IrOp.WindowStoreU16: case IrOp.WindowStoreI32: case IrOp.WindowStoreI64:
             case IrOp.WindowStoreF32: case IrOp.WindowStoreF64:
             case IrOp.DataLoadU8: case IrOp.DataLoadU16: case IrOp.DataLoadI64: case IrOp.DataLoadF32:
@@ -659,17 +669,23 @@ internal static class WasmBaselineCompiler
                         break;
                     }
                     case IrOp.Arg: case IrOp.LoadLocal: case IrOp.Label: case IrOp.Jump:
-                    case IrOp.ConstI32: case IrOp.ConstI64: case IrOp.ConstF32: case IrOp.ConstF64:
+                    case IrOp.ConstI32: case IrOp.ConstI64: case IrOp.ConstF32: case IrOp.ConstF64: case IrOp.ConstNullObj:
                     case IrOp.BufLen: case IrOp.DataLen: case IrOp.CheckFuel: case IrOp.Trap: case IrOp.Nop:
                         break;
                     case IrOp.BranchIfTrue: case IrOp.BranchIfFalse: case IrOp.Switch: case IrOp.Return:
                     case IrOp.CheckBufWindow:
                     case IrOp.WindowLoadU8: case IrOp.WindowLoadU16: case IrOp.WindowLoadI32: case IrOp.WindowLoadI64:
-                    case IrOp.WindowLoadF32: case IrOp.WindowLoadF64:
+                    case IrOp.WindowLoadF32: case IrOp.WindowLoadF64: case IrOp.WindowLoadObj:
+                    case IrOp.CheckNotNull:
+                    case IrOp.ObjLoadU8: case IrOp.ObjLoadU16: case IrOp.ObjLoadI32: case IrOp.ObjLoadI64:
+                    case IrOp.ObjLoadF32: case IrOp.ObjLoadF64: case IrOp.ObjLoadObj:
                         IncUse(useCount, ins.Src0);
                         break;
                     case IrOp.WindowStoreU8: case IrOp.WindowStoreU16: case IrOp.WindowStoreI32: case IrOp.WindowStoreI64:
                     case IrOp.WindowStoreF32: case IrOp.WindowStoreF64:
+                    case IrOp.ObjStoreU8: case IrOp.ObjStoreU16: case IrOp.ObjStoreI32: case IrOp.ObjStoreI64:
+                    case IrOp.ObjStoreF32: case IrOp.ObjStoreF64:
+                    case IrOp.ObjSliceWindow:
                         IncUse(useCount, ins.Src0);
                         IncUse(useCount, ins.Src1);
                         break;
@@ -682,12 +698,14 @@ internal static class WasmBaselineCompiler
             }
         }
 
+        bool returnsObjPtr = fn.Signature.ReturnType == IrType.ObjPtr;
+
         for (int i = 0; i < instrs.Length; i++)
         {
             ref readonly var ins = ref instrs[i];
             if (ins.Dest < 0) continue;
 
-            if (ins.Op is IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64)
+            if (ins.Op is IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64 or IrOp.ConstNullObj)
             {
                 valLocalIdx[ins.Dest] = ~i;
                 continue;
@@ -704,9 +722,9 @@ internal static class WasmBaselineCompiler
                 if (uses == 1 && CanForwardProducerOnWasmStack(ins.Op))
                 {
                     int nextIdx = i + 1;
-                    while (nextIdx < instrs.Length && instrs[nextIdx].Op is IrOp.Nop or IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64)
+                    while (nextIdx < instrs.Length && instrs[nextIdx].Op is IrOp.Nop or IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64 or IrOp.ConstNullObj)
                         nextIdx++;
-                    if (nextIdx < instrs.Length && ConsumesAsFirstWasmOperand(in instrs[nextIdx], ins.Dest, isDirect, needsRecursionGuard))
+                    if (nextIdx < instrs.Length && ConsumesAsFirstWasmOperand(in instrs[nextIdx], ins.Dest, isDirect, needsRecursionGuard, returnsObjPtr))
                     {
                         valLocalIdx[ins.Dest] = StackForwardedSlot;
                         continue;
@@ -761,6 +779,7 @@ internal static class WasmBaselineCompiler
                     case IrType.I64: w.I64Const(imm); break;
                     case IrType.F32: w.F32ConstBits((int)imm); break;
                     case IrType.F64: w.F64ConstBits(imm); break;
+                    case IrType.ObjPtr: w.I32Const((int)imm); break;
                     default: throw new InvalidOperationException();
                 }
             }
@@ -779,6 +798,7 @@ internal static class WasmBaselineCompiler
                 case IrType.I64: break;
                 case IrType.F32: w.I32ReinterpretF32(); w.I64ExtendI32U(); break;
                 case IrType.F64: w.I64ReinterpretF64(); break;
+                case IrType.ObjPtr: w.I64ExtendI32U(); break;
                 default: throw new InvalidOperationException();
             }
         }
@@ -791,6 +811,7 @@ internal static class WasmBaselineCompiler
                 case IrType.I64: break;
                 case IrType.F32: w.I32WrapI64(); w.F32ReinterpretI32(); break;
                 case IrType.F64: w.F64ReinterpretI64(); break;
+                case IrType.ObjPtr: w.I32WrapI64(); break;
                 default: throw new InvalidOperationException();
             }
         }
@@ -1130,6 +1151,7 @@ internal static class WasmBaselineCompiler
                 case IrOp.ConstI64:
                 case IrOp.ConstF32:
                 case IrOp.ConstF64:
+                case IrOp.ConstNullObj:
                     break;
 
                 case IrOp.Label:
@@ -1439,6 +1461,7 @@ internal static class WasmBaselineCompiler
                 case IrOp.SelectI64:
                 case IrOp.SelectF32:
                 case IrOp.SelectF64:
+                case IrOp.SelectObj:
                     EmitGetVal(ins.Src1);
                     EmitGetVal(ins.Src2);
                     EmitGetVal(ins.Src0);
@@ -1501,6 +1524,9 @@ internal static class WasmBaselineCompiler
                 case IrOp.LeF64: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.F64Le(); EmitSetDest(ins.Dest); break;
                 case IrOp.GtF64: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.F64Gt(); EmitSetDest(ins.Dest); break;
                 case IrOp.GeF64: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.F64Ge(); EmitSetDest(ins.Dest); break;
+
+                case IrOp.EqObj: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I32Eq(); EmitSetDest(ins.Dest); break;
+                case IrOp.NeObj: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I32Ne(); EmitSetDest(ins.Dest); break;
 
                 // --- Bounds-Checked Buffers ---
                 case IrOp.BufLen:
@@ -1612,12 +1638,95 @@ internal static class WasmBaselineCompiler
                 case IrOp.WindowLoadI64: EmitGetVal(ins.Src0); w.I64Load((uint)ins.Imm);    EmitSetDest(ins.Dest); break;
                 case IrOp.WindowLoadF32: EmitGetVal(ins.Src0); w.F32Load((uint)ins.Imm);    EmitSetDest(ins.Dest); break;
                 case IrOp.WindowLoadF64: EmitGetVal(ins.Src0); w.F64Load((uint)ins.Imm);    EmitSetDest(ins.Dest); break;
+                case IrOp.WindowLoadObj: EmitGetVal(ins.Src0); w.I32Load((uint)ins.Imm);    EmitSetDest(ins.Dest); break;
                 case IrOp.WindowStoreU8:  EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I32Store8((uint)ins.Imm);  break;
                 case IrOp.WindowStoreU16: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I32Store16((uint)ins.Imm); break;
                 case IrOp.WindowStoreI32: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I32Store((uint)ins.Imm);   break;
                 case IrOp.WindowStoreI64: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I64Store((uint)ins.Imm);   break;
                 case IrOp.WindowStoreF32: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.F32Store((uint)ins.Imm);   break;
                 case IrOp.WindowStoreF64: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.F64Store((uint)ins.Imm);   break;
+
+                // --- Managed Object Access (Phase 2) ---
+                case IrOp.CheckNotNull:
+                {
+                    int objLoc = GetTmpI32A();
+                    EmitGetVal(ins.Src0);
+                    w.LocalTee(objLoc);
+                    w.I32Eqz();
+                    w.If();
+                    EmitTrapAndReturn(TrapKind.NullReference);
+                    w.End();
+                    w.LocalGet(objLoc);
+                    EmitSetDest(ins.Dest);
+                    break;
+                }
+                case IrOp.ObjLoadU8:  EmitGetVal(ins.Src0); w.I32Load8U((uint)ins.Imm);  EmitSetDest(ins.Dest); break;
+                case IrOp.ObjLoadU16: EmitGetVal(ins.Src0); w.I32Load16U((uint)ins.Imm); EmitSetDest(ins.Dest); break;
+                case IrOp.ObjLoadI32: EmitGetVal(ins.Src0); w.I32Load((uint)ins.Imm);    EmitSetDest(ins.Dest); break;
+                case IrOp.ObjLoadI64: EmitGetVal(ins.Src0); w.I64Load((uint)ins.Imm);    EmitSetDest(ins.Dest); break;
+                case IrOp.ObjLoadF32: EmitGetVal(ins.Src0); w.F32Load((uint)ins.Imm);    EmitSetDest(ins.Dest); break;
+                case IrOp.ObjLoadF64: EmitGetVal(ins.Src0); w.F64Load((uint)ins.Imm);    EmitSetDest(ins.Dest); break;
+                case IrOp.ObjLoadObj: EmitGetVal(ins.Src0); w.I32Load((uint)ins.Imm);    EmitSetDest(ins.Dest); break;
+                case IrOp.ObjStoreU8:  EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I32Store8((uint)ins.Imm);  break;
+                case IrOp.ObjStoreU16: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I32Store16((uint)ins.Imm); break;
+                case IrOp.ObjStoreI32: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I32Store((uint)ins.Imm);   break;
+                case IrOp.ObjStoreI64: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.I64Store((uint)ins.Imm);   break;
+                case IrOp.ObjStoreF32: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.F32Store((uint)ins.Imm);   break;
+                case IrOp.ObjStoreF64: EmitGetVal(ins.Src0); EmitGetVal(ins.Src1); w.F64Store((uint)ins.Imm);   break;
+                case IrOp.ObjSliceWindow:
+                {
+                    ClrObjectLayout.UnpackSliceOffsets(ins.Imm, out int lenOff, out int dataOff);
+                    ClrObjectLayout.UnpackSliceMeta(ins.Src2, out int elemSize, out _, out _);
+                    int sliceCount = ins.Aux;
+
+                    int objLoc = GetTmpI32A();
+                    int idxLoc = GetTmpI32B();
+                    EmitGetVal(ins.Src0);
+                    w.LocalSet(objLoc);
+                    EmitGetVal(ins.Src1);
+                    w.LocalSet(idxLoc);
+
+                    if (sliceCount == 1)
+                    {
+                        w.LocalGet(idxLoc);
+                        w.LocalGet(objLoc);
+                        w.I32Load((uint)lenOff);
+                        w.I32GeU();
+                        w.If();
+                        EmitTrapAndReturn(TrapKind.BufferOutOfBounds);
+                        w.End();
+                    }
+                    else
+                    {
+                        w.LocalGet(idxLoc);
+                        w.I64ExtendI32U();
+                        w.I64Const(sliceCount);
+                        w.I64Add();
+                        w.LocalGet(objLoc);
+                        w.I32Load((uint)lenOff);
+                        w.I64ExtendI32U();
+                        w.I64GtU();
+                        w.If();
+                        EmitTrapAndReturn(TrapKind.BufferOutOfBounds);
+                        w.End();
+                    }
+
+                    w.LocalGet(objLoc);
+                    if (dataOff != 0)
+                    {
+                        w.I32Const(dataOff);
+                        w.I32Add();
+                    }
+                    w.LocalGet(idxLoc);
+                    if (elemSize != 1)
+                    {
+                        w.I32Const(elemSize);
+                        w.I32Mul();
+                    }
+                    w.I32Add();
+                    EmitSetDest(ins.Dest);
+                    break;
+                }
 
                 // --- Read-Only Constant Data ---
                 case IrOp.DataLen:
@@ -1836,7 +1945,32 @@ internal static class WasmBaselineCompiler
                     else
                     {
                         EmitDecRecursionDepth();
-                        if (ins.Src0 >= 0) EmitGetValAsI64(ins.Src0);
+                        if (ins.Src0 >= 0)
+                        {
+                            if (returnsObjPtr)
+                            {
+                                int retObjLoc = GetTmpI32A();
+                                int slotLoc = GetTmpI32B();
+                                EmitGetVal(ins.Src0);
+                                w.LocalSet(retObjLoc);
+
+                                w.LocalGet(paramCtx);
+                                w.I32Load(CtxOffsetReturnObjectSlot);
+                                w.LocalTee(slotLoc);
+                                w.If();
+                                w.LocalGet(slotLoc);
+                                w.LocalGet(retObjLoc);
+                                w.I32Store();
+                                w.End();
+
+                                w.LocalGet(retObjLoc);
+                                w.I64ExtendI32U();
+                            }
+                            else
+                            {
+                                EmitGetValAsI64(ins.Src0);
+                            }
+                        }
                         else w.I64Const(0);
                         w.Return();
                     }

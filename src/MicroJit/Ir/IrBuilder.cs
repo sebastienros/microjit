@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using MicroJit.Runtime;
 
 namespace MicroJit.Ir;
 
@@ -91,6 +92,13 @@ public sealed class IrModuleBuilder
     internal HelperId DeclareHelperSignature(IrFunctionSignature signature)
     {
         EnsureNotBuilt();
+        if (signature.ReturnType == IrType.ObjPtr)
+            throw new ArgumentException("Host helpers cannot return IrType.ObjPtr (managed callbacks cannot run inside a cooperative no-GC object-access region).", nameof(signature));
+        for (int i = 0; i < signature.Parameters.Length; i++)
+        {
+            if (signature.Parameters[i] == IrType.ObjPtr)
+                throw new ArgumentException($"Host helper parameter {i} cannot be IrType.ObjPtr (managed callbacks cannot run inside a cooperative no-GC object-access region).", nameof(signature));
+        }
         _declaredHelpers ??= new();
         var id = _declaredHelpers.Count;
         _declaredHelpers.Add(signature);
@@ -196,6 +204,12 @@ public sealed class IrModuleBuilder
     }
 
     internal IrFunctionSignature GetFunctionSignature(FuncId funcId) => _functions[funcId.Index].Signature;
+    internal void ReplaceFunctionSignature(FuncId funcId, IrType returnType, IrType[] parameterTypes)
+    {
+        EnsureNotBuilt();
+        var existing = _functions[funcId.Index];
+        _functions[funcId.Index] = new IrFunctionBuilder(this, funcId.Index, existing.Name, new IrFunctionSignature(returnType, parameterTypes));
+    }
     internal IrFunctionSignature GetHelperSignature(HelperId helperId)
     {
         if (_declaredHelpers is null || (uint)helperId.Index >= (uint)_declaredHelpers.Count)
@@ -300,6 +314,13 @@ public sealed class IrFunctionBuilder
         return new ValF64(dest, Id);
     }
 
+    private ValObj EmitObj(IrOp op, int src0 = -1, int src1 = -1, int src2 = -1, int aux = 0, long imm = 0)
+    {
+        int dest = AllocValue(IrType.ObjPtr);
+        _instructions.Add(new IrInstruction { Op = op, ResultType = IrType.ObjPtr, Dest = dest, Src0 = src0, Src1 = src1, Src2 = src2, Aux = aux, Imm = imm });
+        return new ValObj(dest, Id);
+    }
+
     private void EmitVoid(IrOp op, int src0 = -1, int src1 = -1, int src2 = -1, int aux = 0, long imm = 0)
     {
         _instructions.Add(new IrInstruction { Op = op, ResultType = IrType.Void, Dest = -1, Src0 = src0, Src1 = src1, Src2 = src2, Aux = aux, Imm = imm });
@@ -343,6 +364,15 @@ public sealed class IrFunctionBuilder
         return EmitF64(IrOp.Arg, src0: index);
     }
 
+    /// <summary>Loads the <see cref="IrType.ObjPtr"/> parameter at zero-based <paramref name="index"/>.</summary>
+    /// <param name="index">Zero-based parameter index.</param>
+    /// <returns>The managed object reference parameter handle.</returns>
+    public ValObj ArgObj(int index)
+    {
+        ValidateArg(index, IrType.ObjPtr);
+        return EmitObj(IrOp.Arg, src0: index);
+    }
+
     private void ValidateArg(int index, IrType expected)
     {
         if ((uint)index >= (uint)Signature.Parameters.Length)
@@ -371,6 +401,10 @@ public sealed class IrFunctionBuilder
     /// <returns>An <see cref="IrType.F64"/> value handle.</returns>
     public ValF64 ConstF64(double value) => EmitF64(IrOp.ConstF64, imm: BitConverter.DoubleToInt64Bits(value));
 
+    /// <summary>Emits a <see langword="null"/> managed object reference constant (<see cref="IrType.ObjPtr"/>).</summary>
+    /// <returns>A <see langword="null"/> <see cref="ValObj"/> handle.</returns>
+    public ValObj ConstNullObj() => EmitObj(IrOp.ConstNullObj);
+
     // --- Locals ---
 
     /// <summary>Declares a mutable <see cref="IrType.I32"/> local variable (zero-initialized on function entry).</summary>
@@ -388,6 +422,10 @@ public sealed class IrFunctionBuilder
     /// <summary>Declares a mutable <see cref="IrType.F64"/> local variable (zero-initialized on function entry).</summary>
     /// <returns>A typed local variable handle.</returns>
     public LocalF64 DeclareLocalF64() { _locals ??= new(); int idx = _locals.Count; _locals.Add(IrType.F64); return new LocalF64(idx, Id); }
+
+    /// <summary>Declares a mutable <see cref="IrType.ObjPtr"/> local variable (initialized to <see langword="null"/> on function entry).</summary>
+    /// <returns>A typed local object variable handle.</returns>
+    public LocalObj DeclareLocalObj() { _locals ??= new(); int idx = _locals.Count; _locals.Add(IrType.ObjPtr); return new LocalObj(idx, Id); }
 
     /// <summary>Loads the current value of an <see cref="IrType.I32"/> local variable.</summary>
     /// <param name="local">The local variable to read.</param>
@@ -409,6 +447,11 @@ public sealed class IrFunctionBuilder
     /// <returns>The loaded value handle.</returns>
     public ValF64 LoadLocal(LocalF64 local) { CheckFn(local.FunctionId); return EmitF64(IrOp.LoadLocal, src0: local.Index); }
 
+    /// <summary>Loads the current value of an <see cref="IrType.ObjPtr"/> local variable.</summary>
+    /// <param name="local">The local variable to read.</param>
+    /// <returns>The loaded managed object reference handle.</returns>
+    public ValObj LoadLocal(LocalObj local) { CheckFn(local.FunctionId); return EmitObj(IrOp.LoadLocal, src0: local.Index); }
+
     /// <summary>Stores <paramref name="value"/> into an <see cref="IrType.I32"/> local variable.</summary>
     /// <param name="local">Target local variable.</param>
     /// <param name="value">Value to store.</param>
@@ -428,6 +471,11 @@ public sealed class IrFunctionBuilder
     /// <param name="local">Target local variable.</param>
     /// <param name="value">Value to store.</param>
     public void StoreLocal(LocalF64 local, ValF64 value) { CheckFn(local.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.StoreLocal, src0: local.Index, src1: value.Id); }
+
+    /// <summary>Stores <paramref name="value"/> into an <see cref="IrType.ObjPtr"/> local variable.</summary>
+    /// <param name="local">Target local variable.</param>
+    /// <param name="value">Managed object reference to store.</param>
+    public void StoreLocal(LocalObj local, ValObj value) { CheckFn(local.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.StoreLocal, src0: local.Index, src1: value.Id); }
 
     // --- I32 Arithmetic & Bitwise ---
 
@@ -1782,6 +1830,204 @@ public sealed class IrFunctionBuilder
 
     /// <summary>Bounds-checked load of an IEEE-754 single from constant data blob <paramref name="data"/> at <paramref name="byteOffset"/>.</summary>
     public ValF32 DataLoadF32(DataId data, ValI32 byteOffset) { CheckFn(byteOffset.FunctionId); return EmitF32(IrOp.DataLoadF32, byteOffset.Id, aux: data.Index); }
+
+    // --- Cooperative Managed Object Operations (ObjPtr) ---
+
+    /// <summary>Returns an <see cref="IrType.ObjPtr"/> value from this function.</summary>
+    /// <param name="value">Managed object reference to return.</param>
+    public void Return(ValObj value)
+    {
+        CheckFn(value.FunctionId);
+        if (Signature.ReturnType != IrType.ObjPtr)
+            throw new InvalidOperationException($"Function '{Name}' returns {Signature.ReturnType}, not ObjPtr.");
+        EmitVoid(IrOp.Return, src0: value.Id);
+    }
+
+    /// <summary>Calls a local function returning <see cref="IrType.ObjPtr"/>.</summary>
+    /// <param name="callee">Target function identifier.</param>
+    /// <param name="args">Arguments matching the callee's signature.</param>
+    /// <returns>The <see cref="ValObj"/> returned by <paramref name="callee"/>.</returns>
+    public ValObj CallLocalObj(FuncId callee, params IrValue[] args)
+    {
+        var v = CallLocal(callee, args);
+        if (v.Type != IrType.ObjPtr) throw new InvalidOperationException($"Expected ObjPtr return, got {v.Type}.");
+        return new ValObj(v.Id, Id);
+    }
+
+    /// <summary>Reference equality comparison (<c>ReferenceEquals(a, b)</c>), returning <c>1</c> or <c>0</c>.</summary>
+    /// <param name="a">Left object reference.</param>
+    /// <param name="b">Right object reference.</param>
+    /// <returns><c>1</c> if both references point to the same object (or are both <see langword="null"/>), otherwise <c>0</c>.</returns>
+    public ValI32 Eq(ValObj a, ValObj b) { CheckFn(a.FunctionId); CheckFn(b.FunctionId); return EmitI32(IrOp.EqObj, a.Id, b.Id); }
+
+    /// <summary>Reference inequality comparison (<c>!ReferenceEquals(a, b)</c>), returning <c>1</c> or <c>0</c>.</summary>
+    /// <param name="a">Left object reference.</param>
+    /// <param name="b">Right object reference.</param>
+    /// <returns><c>1</c> if references differ, otherwise <c>0</c>.</returns>
+    public ValI32 Ne(ValObj a, ValObj b) { CheckFn(a.FunctionId); CheckFn(b.FunctionId); return EmitI32(IrOp.NeObj, a.Id, b.Id); }
+
+    /// <summary>Emits a branchless <see cref="IrType.ObjPtr"/> conditional select (<c>condition != 0 ? ifTrue : ifFalse</c>).</summary>
+    /// <param name="condition">Condition value (<c>!= 0</c> selects <paramref name="ifTrue"/>).</param>
+    /// <param name="ifTrue">Object reference when condition is non-zero.</param>
+    /// <param name="ifFalse">Object reference when condition is zero.</param>
+    /// <returns>The selected object reference.</returns>
+    public ValObj Select(ValI32 condition, ValObj ifTrue, ValObj ifFalse)
+    {
+        CheckFn(condition.FunctionId); CheckFn(ifTrue.FunctionId); CheckFn(ifFalse.FunctionId);
+        return EmitObj(IrOp.SelectObj, condition.Id, ifTrue.Id, ifFalse.Id);
+    }
+
+    /// <summary>
+    /// Verifies that <paramref name="obj"/> is non-null, trapping with <see cref="TrapKind.NullReference"/> if null,
+    /// and returns a verified non-null <see cref="ValObj"/> handle required by <c>ObjLoad*</c>, <c>ObjStore*</c>, and <see cref="ObjSliceWindow"/>.
+    /// </summary>
+    /// <param name="obj">Object reference to null-check.</param>
+    /// <returns>A dominating non-null object reference handle.</returns>
+    public ValObj CheckNotNull(ValObj obj)
+    {
+        CheckFn(obj.FunctionId);
+        return EmitObj(IrOp.CheckNotNull, obj.Id);
+    }
+
+    /// <summary>Loads an unsigned 8-bit byte from verified non-null object <paramref name="nonNullObj"/> at runtime-measured <paramref name="byteOffset"/>.</summary>
+    /// <param name="nonNullObj">Dominating non-null object handle returned by <see cref="CheckNotNull"/>.</param>
+    /// <param name="byteOffset">Byte offset measured from the managed object reference address.</param>
+    /// <returns>The zero-extended byte as <see cref="IrType.I32"/>.</returns>
+    public ValI32 ObjLoadU8(ValObj nonNullObj, int byteOffset) { CheckFn(nonNullObj.FunctionId); return EmitI32(IrOp.ObjLoadU8, nonNullObj.Id, imm: byteOffset); }
+
+    /// <summary>Loads an unsigned 16-bit integer (e.g. <see cref="char"/> or <see cref="ushort"/>) from verified non-null object <paramref name="nonNullObj"/> at <paramref name="byteOffset"/>.</summary>
+    /// <param name="nonNullObj">Dominating non-null object handle returned by <see cref="CheckNotNull"/>.</param>
+    /// <param name="byteOffset">Byte offset measured from the managed object reference address.</param>
+    /// <returns>The zero-extended 16-bit value as <see cref="IrType.I32"/>.</returns>
+    public ValI32 ObjLoadU16(ValObj nonNullObj, int byteOffset) { CheckFn(nonNullObj.FunctionId); return EmitI32(IrOp.ObjLoadU16, nonNullObj.Id, imm: byteOffset); }
+
+    /// <summary>Loads a 32-bit integer from verified non-null object <paramref name="nonNullObj"/> at <paramref name="byteOffset"/>.</summary>
+    /// <param name="nonNullObj">Dominating non-null object handle returned by <see cref="CheckNotNull"/>.</param>
+    /// <param name="byteOffset">Byte offset measured from the managed object reference address.</param>
+    /// <returns>The loaded 32-bit integer.</returns>
+    public ValI32 ObjLoadI32(ValObj nonNullObj, int byteOffset) { CheckFn(nonNullObj.FunctionId); return EmitI32(IrOp.ObjLoadI32, nonNullObj.Id, imm: byteOffset); }
+
+    /// <summary>Loads a 64-bit integer from verified non-null object <paramref name="nonNullObj"/> at <paramref name="byteOffset"/>.</summary>
+    /// <param name="nonNullObj">Dominating non-null object handle returned by <see cref="CheckNotNull"/>.</param>
+    /// <param name="byteOffset">Byte offset measured from the managed object reference address.</param>
+    /// <returns>The loaded 64-bit integer.</returns>
+    public ValI64 ObjLoadI64(ValObj nonNullObj, int byteOffset) { CheckFn(nonNullObj.FunctionId); return EmitI64(IrOp.ObjLoadI64, nonNullObj.Id, imm: byteOffset); }
+
+    /// <summary>Loads an IEEE-754 single from verified non-null object <paramref name="nonNullObj"/> at <paramref name="byteOffset"/>.</summary>
+    /// <param name="nonNullObj">Dominating non-null object handle returned by <see cref="CheckNotNull"/>.</param>
+    /// <param name="byteOffset">Byte offset measured from the managed object reference address.</param>
+    /// <returns>The loaded single-precision float.</returns>
+    public ValF32 ObjLoadF32(ValObj nonNullObj, int byteOffset) { CheckFn(nonNullObj.FunctionId); return EmitF32(IrOp.ObjLoadF32, nonNullObj.Id, imm: byteOffset); }
+
+    /// <summary>Loads an IEEE-754 double from verified non-null object <paramref name="nonNullObj"/> at <paramref name="byteOffset"/>.</summary>
+    /// <param name="nonNullObj">Dominating non-null object handle returned by <see cref="CheckNotNull"/>.</param>
+    /// <param name="byteOffset">Byte offset measured from the managed object reference address.</param>
+    /// <returns>The loaded double-precision float.</returns>
+    public ValF64 ObjLoadF64(ValObj nonNullObj, int byteOffset) { CheckFn(nonNullObj.FunctionId); return EmitF64(IrOp.ObjLoadF64, nonNullObj.Id, imm: byteOffset); }
+
+    /// <summary>Loads a nested managed object reference (<see cref="IrType.ObjPtr"/>) from verified non-null object <paramref name="nonNullObj"/> at pointer-aligned <paramref name="byteOffset"/>.</summary>
+    /// <param name="nonNullObj">Dominating non-null object handle returned by <see cref="CheckNotNull"/>.</param>
+    /// <param name="byteOffset">Pointer-aligned byte offset measured from the managed object reference address.</param>
+    /// <returns>The loaded nested managed object reference (may be <see langword="null"/>; call <see cref="CheckNotNull"/> before dereferencing).</returns>
+    public ValObj ObjLoadObj(ValObj nonNullObj, int byteOffset) { CheckFn(nonNullObj.FunctionId); return EmitObj(IrOp.ObjLoadObj, nonNullObj.Id, imm: byteOffset); }
+
+    /// <summary>Stores an 8-bit primitive value into verified non-null object <paramref name="nonNullObj"/> at <paramref name="byteOffset"/>.</summary>
+    /// <param name="nonNullObj">Dominating non-null object handle returned by <see cref="CheckNotNull"/>.</param>
+    /// <param name="byteOffset">Byte offset measured from the managed object reference address.</param>
+    /// <param name="value">Byte value (low 8 bits) to store.</param>
+    public void ObjStoreU8(ValObj nonNullObj, int byteOffset, ValI32 value) { CheckFn(nonNullObj.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.ObjStoreU8, nonNullObj.Id, value.Id, imm: byteOffset); }
+
+    /// <summary>Stores a 16-bit primitive value into verified non-null object <paramref name="nonNullObj"/> at <paramref name="byteOffset"/>.</summary>
+    /// <param name="nonNullObj">Dominating non-null object handle returned by <see cref="CheckNotNull"/>.</param>
+    /// <param name="byteOffset">Byte offset measured from the managed object reference address.</param>
+    /// <param name="value">16-bit value (low 16 bits) to store.</param>
+    public void ObjStoreU16(ValObj nonNullObj, int byteOffset, ValI32 value) { CheckFn(nonNullObj.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.ObjStoreU16, nonNullObj.Id, value.Id, imm: byteOffset); }
+
+    /// <summary>Stores a 32-bit primitive integer into verified non-null object <paramref name="nonNullObj"/> at <paramref name="byteOffset"/>.</summary>
+    /// <param name="nonNullObj">Dominating non-null object handle returned by <see cref="CheckNotNull"/>.</param>
+    /// <param name="byteOffset">Byte offset measured from the managed object reference address.</param>
+    /// <param name="value">32-bit integer to store.</param>
+    public void ObjStoreI32(ValObj nonNullObj, int byteOffset, ValI32 value) { CheckFn(nonNullObj.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.ObjStoreI32, nonNullObj.Id, value.Id, imm: byteOffset); }
+
+    /// <summary>Stores a 64-bit primitive integer into verified non-null object <paramref name="nonNullObj"/> at <paramref name="byteOffset"/>.</summary>
+    /// <param name="nonNullObj">Dominating non-null object handle returned by <see cref="CheckNotNull"/>.</param>
+    /// <param name="byteOffset">Byte offset measured from the managed object reference address.</param>
+    /// <param name="value">64-bit integer to store.</param>
+    public void ObjStoreI64(ValObj nonNullObj, int byteOffset, ValI64 value) { CheckFn(nonNullObj.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.ObjStoreI64, nonNullObj.Id, value.Id, imm: byteOffset); }
+
+    /// <summary>Stores a 32-bit IEEE-754 single into verified non-null object <paramref name="nonNullObj"/> at <paramref name="byteOffset"/>.</summary>
+    /// <param name="nonNullObj">Dominating non-null object handle returned by <see cref="CheckNotNull"/>.</param>
+    /// <param name="byteOffset">Byte offset measured from the managed object reference address.</param>
+    /// <param name="value">Single-precision float to store.</param>
+    public void ObjStoreF32(ValObj nonNullObj, int byteOffset, ValF32 value) { CheckFn(nonNullObj.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.ObjStoreF32, nonNullObj.Id, value.Id, imm: byteOffset); }
+
+    /// <summary>Stores a 64-bit IEEE-754 double into verified non-null object <paramref name="nonNullObj"/> at <paramref name="byteOffset"/>.</summary>
+    /// <param name="nonNullObj">Dominating non-null object handle returned by <see cref="CheckNotNull"/>.</param>
+    /// <param name="byteOffset">Byte offset measured from the managed object reference address.</param>
+    /// <param name="value">Double-precision float to store.</param>
+    public void ObjStoreF64(ValObj nonNullObj, int byteOffset, ValF64 value) { CheckFn(nonNullObj.FunctionId); CheckFn(value.FunctionId); EmitVoid(IrOp.ObjStoreF64, nonNullObj.Id, value.Id, imm: byteOffset); }
+
+    /// <summary>
+    /// Validates once at runtime that <paramref name="sliceElementCount"/> contiguous elements starting at
+    /// <paramref name="startElementIndex"/> lie within a verified non-null <see cref="string"/> or <c>T[]</c> object,
+    /// returning a statically-bounded <see cref="ValWindow"/> handle usable with zero-bounds-check <c>WindowLoad*</c> / <c>WindowStore*</c>.
+    /// </summary>
+    /// <param name="nonNullObj">Dominating non-null <see cref="string"/> or <c>T[]</c> handle returned by <see cref="CheckNotNull"/>.</param>
+    /// <param name="startElementIndex">Zero-based element index of the slice start.</param>
+    /// <param name="sliceElementCount">Compile-time constant element count (&gt; 0) of the slice to validate.</param>
+    /// <param name="lengthOffset">Runtime-measured byte offset of the 32-bit length field (from <see cref="ClrObjectLayout"/>).</param>
+    /// <param name="dataOffset">Runtime-measured byte offset of element 0 (from <see cref="ClrObjectLayout"/>).</param>
+    /// <param name="elementSize">Element size in bytes (&gt; 0).</param>
+    /// <param name="writable">When <see langword="true"/>, permits primitive <c>WindowStore*</c> writes (must be <see langword="false"/> when <paramref name="allowObjLoad"/> is <see langword="true"/>).</param>
+    /// <param name="allowObjLoad">When <see langword="true"/>, permits <see cref="WindowLoadObj"/> for reference-type arrays (must be <see langword="false"/> when <paramref name="writable"/> is <see langword="true"/>).</param>
+    /// <returns>A statically-bounded <see cref="ValWindow"/> handle spanning <c>sliceElementCount * elementSize</c> bytes.</returns>
+    public ValWindow ObjSliceWindow(
+        ValObj nonNullObj,
+        ValI32 startElementIndex,
+        int sliceElementCount,
+        int lengthOffset,
+        int dataOffset,
+        int elementSize,
+        bool writable = false,
+        bool allowObjLoad = false)
+    {
+        CheckFn(nonNullObj.FunctionId);
+        CheckFn(startElementIndex.FunctionId);
+        if (sliceElementCount <= 0)
+            throw new ArgumentOutOfRangeException(nameof(sliceElementCount), "Slice element count must be > 0.");
+        if (elementSize <= 0)
+            throw new ArgumentOutOfRangeException(nameof(elementSize), "Element size must be > 0.");
+        long byteLen64 = (long)sliceElementCount * elementSize;
+        if (byteLen64 > int.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(sliceElementCount), "Window byte length exceeds Int32.MaxValue.");
+
+        int dest = AllocValue(IrType.Ptr);
+        _instructions.Add(new IrInstruction
+        {
+            Op = IrOp.ObjSliceWindow,
+            ResultType = IrType.Ptr,
+            Dest = dest,
+            Src0 = nonNullObj.Id,
+            Src1 = startElementIndex.Id,
+            Src2 = ClrObjectLayout.PackSliceMeta(elementSize, writable, allowObjLoad),
+            Aux = sliceElementCount,
+            Imm = ClrObjectLayout.PackSliceOffsets(lengthOffset, dataOffset),
+        });
+        return new ValWindow(dest, Id, (int)byteLen64, writable);
+    }
+
+    /// <summary>
+    /// Zero-bounds-check load of a managed object reference (<see cref="IrType.ObjPtr"/>) from a reference-array
+    /// <see cref="ValWindow"/> created with <c>allowObjLoad: true</c> at pointer-aligned <paramref name="constByteOffset"/>.
+    /// </summary>
+    /// <param name="window">Dominating <see cref="ValWindow"/> created by <see cref="ObjSliceWindow"/> with <c>allowObjLoad: true</c>.</param>
+    /// <param name="constByteOffset">Pointer-aligned compile-time constant byte offset within the window.</param>
+    /// <returns>The loaded managed object reference (may be <see langword="null"/>; call <see cref="CheckNotNull"/> before dereferencing).</returns>
+    public ValObj WindowLoadObj(ValWindow window, int constByteOffset)
+    {
+        CheckFn(window.FunctionId);
+        return EmitObj(IrOp.WindowLoadObj, window.Id, imm: constByteOffset);
+    }
 
     private IrValue EmitCall(IrOp op, int targetId, IrFunctionSignature sig, IrValue[] args)
     {

@@ -413,6 +413,35 @@ public enum JitExpressionType
 
     /// <summary>Writes scalar fields of a struct value into a writable scoped struct window (<see cref="JitStoreStructExpression"/>).</summary>
     StoreStruct,
+
+    // --- .NET Reference-Type (Class, String & Array) Accessors ---
+
+    /// <summary>Explicitly null-checks a managed object reference, trapping with <see cref="TrapKind.NullReference"/> when <see langword="null"/> (<see cref="JitCheckNotNullExpression"/>).</summary>
+    CheckNotNull,
+
+    /// <summary>Reads the UTF-16 character length of a managed <see cref="string"/> (<see cref="JitStringLengthExpression"/>).</summary>
+    StringLength,
+
+    /// <summary>Bounds-checked UTF-16 code unit load from a managed <see cref="string"/> (<see cref="JitStringCharExpression"/>).</summary>
+    StringChar,
+
+    /// <summary>Lexically scoped hoisted bounds-checked read-only UTF-16 slice window over a managed <see cref="string"/> (<see cref="JitStringSliceScopeExpression"/>).</summary>
+    StringSliceScope,
+
+    /// <summary>Reads the 32-bit element length of a managed single-dimensional array <c>T[]</c> (<see cref="JitArrayLengthExpression"/>).</summary>
+    ArrayLength,
+
+    /// <summary>Bounds-checked element load from a managed single-dimensional array <c>T[]</c> (<see cref="JitArrayGetExpression"/>).</summary>
+    ArrayGet,
+
+    /// <summary>Bounds-checked scalar element store into a managed single-dimensional array <c>T[]</c> (<see cref="JitArraySetExpression"/>).</summary>
+    ArraySet,
+
+    /// <summary>Lexically scoped hoisted bounds-checked element slice window over a managed single-dimensional unmanaged array <c>T[]</c> (<see cref="JitArraySliceScopeExpression"/>).</summary>
+    ArraySliceScope,
+
+    /// <summary>Bounds-checked loop over every element of a managed single-dimensional array <c>T[]</c> (<see cref="JitForEachArrayExpression"/>).</summary>
+    ForEachArray,
 }
 
 /// <summary>
@@ -673,6 +702,9 @@ internal static class JitTypeHelpers
         JitType.Object => IrType.I64,
         _ => throw new ArgumentOutOfRangeException(nameof(type), type, "Unknown JitType."),
     };
+
+    public static IrType ToIrType(this JitType type, bool useDirectObjectPtr)
+        => type == JitType.Object && useDirectObjectPtr ? IrType.ObjPtr : type.ToIrType();
 
     public static bool IsScalarValue(this JitType type) =>
         type is JitType.Bool or JitType.Int32 or JitType.Int64 or JitType.Single or JitType.Double;

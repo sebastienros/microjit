@@ -690,17 +690,23 @@ internal static class Arm64BaselineCompiler
                     break;
                 }
                 case IrOp.Arg: case IrOp.LoadLocal: case IrOp.Label: case IrOp.Jump:
-                case IrOp.ConstI32: case IrOp.ConstI64: case IrOp.ConstF32: case IrOp.ConstF64:
+                case IrOp.ConstI32: case IrOp.ConstI64: case IrOp.ConstF32: case IrOp.ConstF64: case IrOp.ConstNullObj:
                 case IrOp.BufLen: case IrOp.DataLen: case IrOp.CheckFuel: case IrOp.Trap: case IrOp.Nop:
                     break;
                 case IrOp.BranchIfTrue: case IrOp.BranchIfFalse: case IrOp.Switch: case IrOp.Return:
                 case IrOp.CheckBufWindow:
                 case IrOp.WindowLoadU8: case IrOp.WindowLoadU16: case IrOp.WindowLoadI32: case IrOp.WindowLoadI64:
-                case IrOp.WindowLoadF32: case IrOp.WindowLoadF64:
+                case IrOp.WindowLoadF32: case IrOp.WindowLoadF64: case IrOp.WindowLoadObj:
+                case IrOp.CheckNotNull:
+                case IrOp.ObjLoadU8: case IrOp.ObjLoadU16: case IrOp.ObjLoadI32: case IrOp.ObjLoadI64:
+                case IrOp.ObjLoadF32: case IrOp.ObjLoadF64: case IrOp.ObjLoadObj:
                     MarkUse(ins.Src0, i, vals, lastUseIndex, valWeights, curWeight);
                     break;
                 case IrOp.WindowStoreU8: case IrOp.WindowStoreU16: case IrOp.WindowStoreI32: case IrOp.WindowStoreI64:
                 case IrOp.WindowStoreF32: case IrOp.WindowStoreF64:
+                case IrOp.ObjStoreU8: case IrOp.ObjStoreU16: case IrOp.ObjStoreI32: case IrOp.ObjStoreI64:
+                case IrOp.ObjStoreF32: case IrOp.ObjStoreF64:
+                case IrOp.ObjSliceWindow:
                     MarkUse(ins.Src0, i, vals, lastUseIndex, valWeights, curWeight);
                     MarkUse(ins.Src1, i, vals, lastUseIndex, valWeights, curWeight);
                     break;
@@ -917,7 +923,7 @@ internal static class Arm64BaselineCompiler
             {
                 int defIdx = defIndex[v];
                 if (defIdx >= 0 && vals[v].RemainingUses > 0
-                    && instrs[defIdx].Op is not (IrOp.Arg or IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64))
+                    && instrs[defIdx].Op is not (IrOp.Arg or IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64 or IrOp.ConstNullObj))
                 {
                     vals[v].MustHome = true;
                     vals[v].SpOffset = nextSpOff;
@@ -1008,7 +1014,7 @@ internal static class Arm64BaselineCompiler
                     }
 
                     var lt = fn.Locals[loc];
-                    if (lt is IrType.I32 or IrType.I64 && pinGprIdx < pinGprPool.Length)
+                    if (lt is IrType.I32 or IrType.I64 or IrType.ObjPtr && pinGprIdx < pinGprPool.Length)
                     {
                         var r = pinGprPool[pinGprIdx++];
                         localHomes[loc] = new LocalHome { Kind = LocalHomeKind.PinnedGpr, Reg = (byte)r };
@@ -1044,7 +1050,7 @@ internal static class Arm64BaselineCompiler
                 if (defIdx >= 0 && lastUseIndex[v] > defIdx)
                 {
                     var defOp = instrs[defIdx].Op;
-                    if (defOp is IrOp.Arg or IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64)
+                    if (defOp is IrOp.Arg or IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64 or IrOp.ConstNullObj)
                         continue;
 
                     if (barrierPrefix[lastUseIndex[v]] != barrierPrefix[defIdx + 1])
@@ -1063,7 +1069,7 @@ internal static class Arm64BaselineCompiler
                 if (ins.Dest >= 0 && vals[ins.Dest].RemainingUses > 0 && !vals[ins.Dest].MustHome)
                 {
                     bool needsGprSlot = ins.ResultType is not (IrType.F64 or IrType.F32)
-                        && ins.Op is not (IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64 or IrOp.Arg);
+                        && ins.Op is not (IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64 or IrOp.ConstNullObj or IrOp.Arg);
                     if (needsGprSlot)
                     {
                         isTrackedLive[ins.Dest] = true;
@@ -1087,17 +1093,23 @@ internal static class Arm64BaselineCompiler
                         break;
                     }
                     case IrOp.Arg: case IrOp.LoadLocal: case IrOp.Label: case IrOp.Jump:
-                    case IrOp.ConstI32: case IrOp.ConstI64: case IrOp.ConstF32: case IrOp.ConstF64:
+                    case IrOp.ConstI32: case IrOp.ConstI64: case IrOp.ConstF32: case IrOp.ConstF64: case IrOp.ConstNullObj:
                     case IrOp.BufLen: case IrOp.DataLen: case IrOp.CheckFuel: case IrOp.Trap: case IrOp.Nop:
                         break;
                     case IrOp.BranchIfTrue: case IrOp.BranchIfFalse: case IrOp.Switch: case IrOp.Return:
                     case IrOp.CheckBufWindow:
                     case IrOp.WindowLoadU8: case IrOp.WindowLoadU16: case IrOp.WindowLoadI32: case IrOp.WindowLoadI64:
-                    case IrOp.WindowLoadF32: case IrOp.WindowLoadF64:
+                    case IrOp.WindowLoadF32: case IrOp.WindowLoadF64: case IrOp.WindowLoadObj:
+                    case IrOp.CheckNotNull:
+                    case IrOp.ObjLoadU8: case IrOp.ObjLoadU16: case IrOp.ObjLoadI32: case IrOp.ObjLoadI64:
+                    case IrOp.ObjLoadF32: case IrOp.ObjLoadF64: case IrOp.ObjLoadObj:
                         ReleaseGprTracking(ins.Src0, i, valCount, isTrackedLive, lastUseIndex, ref curLiveGprs);
                         break;
                     case IrOp.WindowStoreU8: case IrOp.WindowStoreU16: case IrOp.WindowStoreI32: case IrOp.WindowStoreI64:
                     case IrOp.WindowStoreF32: case IrOp.WindowStoreF64:
+                    case IrOp.ObjStoreU8: case IrOp.ObjStoreU16: case IrOp.ObjStoreI32: case IrOp.ObjStoreI64:
+                    case IrOp.ObjStoreF32: case IrOp.ObjStoreF64:
+                    case IrOp.ObjSliceWindow:
                         ReleaseGprTracking(ins.Src0, i, valCount, isTrackedLive, lastUseIndex, ref curLiveGprs);
                         ReleaseGprTracking(ins.Src1, i, valCount, isTrackedLive, lastUseIndex, ref curLiveGprs);
                         break;
@@ -1299,7 +1311,7 @@ internal static class Arm64BaselineCompiler
             {
                 int defIdx = defIndex[v];
                 if (!vals[v].MustHome && vals[v].GlobalRegPlusOne == 0 && vals[v].RemainingUses > 0
-                    && (defIdx < 0 || instrs[defIdx].Op is not (IrOp.Arg or IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64)))
+                    && (defIdx < 0 || instrs[defIdx].Op is not (IrOp.Arg or IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64 or IrOp.ConstNullObj)))
                 {
                     vals[v].SpOffset = nextSpOff;
                     nextSpOff += 8;
@@ -1377,6 +1389,7 @@ internal static class Arm64BaselineCompiler
         int lblTrapBufOob = asm.CreateLabel();
         int lblTrapDataOob = asm.CreateLabel();
         int lblTrapFuel = asm.CreateLabel();
+        int lblTrapNullRef = asm.CreateLabel();
 
         var gprOwner = cacheGprs.Length == 0 ? Array.Empty<int>() : new int[cacheGprs.Length];
         var fpOwner = cacheFps.Length == 0 ? Array.Empty<int>() : new int[cacheFps.Length];
@@ -2427,7 +2440,7 @@ internal static class Arm64BaselineCompiler
             var vt = fn.ValueTypes[v];
             if (vt == IrType.F64) { LoadFpInto(v, FpTmp0); asm.FmovToGpr(targetReg, FpTmp0); }
             else if (vt == IrType.F32) { LoadFp32Into(v, FpTmp0); asm.FmovGpr32FromF32(targetReg, FpTmp0); }
-            else if (vt == IrType.I64) { LoadGprInto(v, targetReg, true); }
+            else if (vt is IrType.I64 or IrType.ObjPtr) { LoadGprInto(v, targetReg, true); }
             else if (IsConstI32(v, out int cArg)) { FreeValueIfDead(v); asm.MovImm64(targetReg, cArg); }
             else { LoadGprInto(v, targetReg, false); asm.Sxtw(targetReg, targetReg); }
         }
@@ -2437,7 +2450,7 @@ internal static class Arm64BaselineCompiler
             var vt = fn.ValueTypes[v];
             if (vt == IrType.F64) { LoadFpInto(v, FpTmp0); asm.StrF64(FpTmp0, Arm64Reg.Sp, spOff); }
             else if (vt == IrType.F32) { LoadFp32Into(v, FpTmp0); asm.FmovGpr32FromF32(Tmp0, FpTmp0); asm.Str64(Tmp0, Arm64Reg.Sp, spOff); }
-            else if (vt == IrType.I64) { var src = GetGprOrLoad(v, Tmp0, true); asm.Str64(src, Arm64Reg.Sp, spOff); }
+            else if (vt is IrType.I64 or IrType.ObjPtr) { var src = GetGprOrLoad(v, Tmp0, true); asm.Str64(src, Arm64Reg.Sp, spOff); }
             else { LoadGprInto(v, Tmp0, false); asm.Sxtw(Tmp0, Tmp0); asm.Str64(Tmp0, Arm64Reg.Sp, spOff); }
         }
 
@@ -2453,6 +2466,7 @@ internal static class Arm64BaselineCompiler
                 case IrOp.ConstI64: DefineConstI64(ins.Dest, ins.Imm); break;
                 case IrOp.ConstF32: DefineConstF32(ins.Dest, BitConverter.Int32BitsToSingle((int)ins.Imm)); break;
                 case IrOp.ConstF64: DefineConstF64(ins.Dest, BitConverter.Int64BitsToDouble(ins.Imm)); break;
+                case IrOp.ConstNullObj: DefineConstI64(ins.Dest, 0); break;
 
                 case IrOp.Arg:
                 {
@@ -2472,7 +2486,7 @@ internal static class Arm64BaselineCompiler
                                 LoadStackF32((Arm64FpReg)gReg, argOff);
                                 vals[ins.Dest].Kind = ValKind.FixedFp;
                             }
-                            else if (ins.ResultType == IrType.I64)
+                            else if (ins.ResultType is IrType.I64 or IrType.ObjPtr)
                             {
                                 LoadStack64((Arm64Reg)gReg, argOff);
                                 vals[ins.Dest].Kind = ValKind.FixedGpr;
@@ -2505,7 +2519,7 @@ internal static class Arm64BaselineCompiler
                         }
                         else
                         {
-                            DefineGprResult(ins.Dest, (Arm64Reg)lh.Reg, ins.ResultType == IrType.I64);
+                            DefineGprResult(ins.Dest, (Arm64Reg)lh.Reg, ins.ResultType is IrType.I64 or IrType.ObjPtr);
                         }
                     }
                     else if (lh.Kind == LocalHomeKind.PinnedFp)
@@ -2522,7 +2536,7 @@ internal static class Arm64BaselineCompiler
                     }
                     else if (ins.ResultType == IrType.F64) { LoadStackF64(FpTmp0, lh.SpOffset); DefineFpResult(ins.Dest, FpTmp0); }
                     else if (ins.ResultType == IrType.F32) { LoadStackF32(FpTmp0, lh.SpOffset); DefineFpResult(ins.Dest, FpTmp0); }
-                    else if (ins.ResultType == IrType.I64) { LoadStack64(Tmp0, lh.SpOffset); DefineGprResult(ins.Dest, Tmp0, true); }
+                    else if (ins.ResultType is IrType.I64 or IrType.ObjPtr) { LoadStack64(Tmp0, lh.SpOffset); DefineGprResult(ins.Dest, Tmp0, true); }
                     else { LoadStack32(Tmp0, lh.SpOffset); DefineGprResult(ins.Dest, Tmp0, false); }
                     break;
                 }
@@ -2531,7 +2545,7 @@ internal static class Arm64BaselineCompiler
                 {
                     ref readonly var lh = ref localHomes[ins.Src0];
                     var t = fn.Locals[ins.Src0];
-                    if (lh.Kind == LocalHomeKind.PinnedGpr) LoadGprInto(ins.Src1, (Arm64Reg)lh.Reg, t == IrType.I64);
+                    if (lh.Kind == LocalHomeKind.PinnedGpr) LoadGprInto(ins.Src1, (Arm64Reg)lh.Reg, t is IrType.I64 or IrType.ObjPtr);
                     else if (lh.Kind == LocalHomeKind.PinnedFp)
                     {
                         if (t == IrType.F32) LoadFp32Into(ins.Src1, (Arm64FpReg)lh.Reg);
@@ -2539,7 +2553,7 @@ internal static class Arm64BaselineCompiler
                     }
                     else if (t == IrType.F64) { LoadFpInto(ins.Src1, FpTmp0); StoreStackF64(FpTmp0, lh.SpOffset); }
                     else if (t == IrType.F32) { LoadFp32Into(ins.Src1, FpTmp0); StoreStackF32(FpTmp0, lh.SpOffset); }
-                    else if (t == IrType.I64) { var src = GetGprOrLoad(ins.Src1, Tmp0, true); StoreStack64(src, lh.SpOffset); }
+                    else if (t is IrType.I64 or IrType.ObjPtr) { var src = GetGprOrLoad(ins.Src1, Tmp0, true); StoreStack64(src, lh.SpOffset); }
                     else { var src = GetGprOrLoad(ins.Src1, Tmp0, false); StoreStack32(src, lh.SpOffset); }
                     break;
                 }
@@ -3349,8 +3363,9 @@ internal static class Arm64BaselineCompiler
                 // --- Branchless Select ---
                 case IrOp.SelectI32:
                 case IrOp.SelectI64:
+                case IrOp.SelectObj:
                 {
-                    bool is64 = ins.Op == IrOp.SelectI64;
+                    bool is64 = ins.Op is IrOp.SelectI64 or IrOp.SelectObj;
                     if (IsConstI32(ins.Src0, out int selCond))
                     {
                         FreeValueIfDead(ins.Src0);
@@ -3507,13 +3522,15 @@ internal static class Arm64BaselineCompiler
                     }
                     break;
                 }
-                case IrOp.EqI64: case IrOp.NeI64: case IrOp.LtSI64: case IrOp.LeSI64:
+                case IrOp.EqI64: case IrOp.NeI64: case IrOp.EqObj: case IrOp.NeObj:
+                case IrOp.LtSI64: case IrOp.LeSI64:
                 case IrOp.GtSI64: case IrOp.GeSI64:
                 case IrOp.LtUI64: case IrOp.LeUI64: case IrOp.GtUI64: case IrOp.GeUI64:
                 {
                     var cond = ins.Op switch
                     {
-                        IrOp.EqI64 => Arm64Cond.Eq, IrOp.NeI64 => Arm64Cond.Ne,
+                        IrOp.EqI64 or IrOp.EqObj => Arm64Cond.Eq,
+                        IrOp.NeI64 or IrOp.NeObj => Arm64Cond.Ne,
                         IrOp.LtSI64 => Arm64Cond.Lt, IrOp.LeSI64 => Arm64Cond.Le,
                         IrOp.GtSI64 => Arm64Cond.Gt, IrOp.GeSI64 => Arm64Cond.Ge,
                         IrOp.LtUI64 => Arm64Cond.Cc, IrOp.LeUI64 => Arm64Cond.Ls,
@@ -3524,7 +3541,7 @@ internal static class Arm64BaselineCompiler
                         && instrs[i + 1].Src0 == ins.Dest
                         && vals[ins.Dest].RemainingUses == 1;
 
-                    if (fused && enablePeepholes && ins.Op is IrOp.EqI64 or IrOp.NeI64)
+                    if (fused && enablePeepholes && ins.Op is IrOp.EqI64 or IrOp.NeI64 or IrOp.EqObj or IrOp.NeObj)
                     {
                         bool src1Zero = IsConstI64(ins.Src1, out long z1) && z1 == 0;
                         bool src0Zero = !src1Zero && IsConstI64(ins.Src0, out long z0) && z0 == 0;
@@ -3537,7 +3554,7 @@ internal static class Arm64BaselineCompiler
                             stillInDominatingEntry = false;
                             ref readonly var br = ref instrs[++i];
                             vals[ins.Dest].RemainingUses = 0;
-                            bool branchOnZero = (ins.Op == IrOp.EqI64) == (br.Op == IrOp.BranchIfTrue);
+                            bool branchOnZero = (ins.Op is IrOp.EqI64 or IrOp.EqObj) == (br.Op == IrOp.BranchIfTrue);
                             if (branchOnZero) asm.Cbz(true, reg, irLabels[br.Src1]);
                             else asm.Cbnz(true, reg, irLabels[br.Src1]);
                             break;
@@ -3871,6 +3888,13 @@ internal static class Arm64BaselineCompiler
                     DefineFpResult(ins.Dest, FpTmp0);
                     break;
                 }
+                case IrOp.WindowLoadObj:
+                {
+                    var (b, off) = PrepareWindowAddr(ins.Src0, (int)ins.Imm, 8);
+                    asm.Ldr64(Tmp0, b, off);
+                    DefineGprResult(ins.Dest, Tmp0, true);
+                    break;
+                }
                 case IrOp.WindowStoreU8:
                 {
                     var src = GetGprOrLoad(ins.Src1, Tmp0, false);
@@ -3911,6 +3935,238 @@ internal static class Arm64BaselineCompiler
                     LoadFpInto(ins.Src1, FpTmp0);
                     var (b, off) = PrepareWindowAddr(ins.Src0, (int)ins.Imm, 8);
                     asm.StrF64(FpTmp0, b, off);
+                    break;
+                }
+
+                // --- Managed Object Access (Phase 2) ---
+                case IrOp.CheckNotNull:
+                {
+                    if (IsConstI64(ins.Src0, out long nullCheckConst))
+                    {
+                        FreeValueIfDead(ins.Src0);
+                        if (nullCheckConst == 0)
+                            asm.B(lblTrapNullRef);
+                        DefineConstI64(ins.Dest, nullCheckConst);
+                        break;
+                    }
+                    var objReg = GetGprOrLoad(ins.Src0, Tmp0, true);
+                    asm.Cbz(true, objReg, lblTrapNullRef);
+                    DefineGprResult(ins.Dest, objReg, true);
+                    break;
+                }
+                case IrOp.ObjLoadU8:
+                {
+                    var (b, off) = PrepareWindowAddr(ins.Src0, (int)ins.Imm, 1);
+                    asm.LdrU8(Tmp0, b, off);
+                    DefineGprResult(ins.Dest, Tmp0, false);
+                    break;
+                }
+                case IrOp.ObjLoadU16:
+                {
+                    var (b, off) = PrepareWindowAddr(ins.Src0, (int)ins.Imm, 2);
+                    asm.LdrU16(Tmp0, b, off);
+                    DefineGprResult(ins.Dest, Tmp0, false);
+                    break;
+                }
+                case IrOp.ObjLoadI32:
+                {
+                    var (b, off) = PrepareWindowAddr(ins.Src0, (int)ins.Imm, 4);
+                    asm.Ldr32(Tmp0, b, off);
+                    DefineGprResult(ins.Dest, Tmp0, false);
+                    break;
+                }
+                case IrOp.ObjLoadI64:
+                {
+                    var (b, off) = PrepareWindowAddr(ins.Src0, (int)ins.Imm, 8);
+                    asm.Ldr64(Tmp0, b, off);
+                    DefineGprResult(ins.Dest, Tmp0, true);
+                    break;
+                }
+                case IrOp.ObjLoadF32:
+                {
+                    var (b, off) = PrepareWindowAddr(ins.Src0, (int)ins.Imm, 4);
+                    asm.LdrF32(FpTmp0, b, off);
+                    DefineFpResult(ins.Dest, FpTmp0);
+                    break;
+                }
+                case IrOp.ObjLoadF64:
+                {
+                    var (b, off) = PrepareWindowAddr(ins.Src0, (int)ins.Imm, 8);
+                    asm.LdrF64(FpTmp0, b, off);
+                    DefineFpResult(ins.Dest, FpTmp0);
+                    break;
+                }
+                case IrOp.ObjLoadObj:
+                {
+                    var (b, off) = PrepareWindowAddr(ins.Src0, (int)ins.Imm, 8);
+                    asm.Ldr64(Tmp0, b, off);
+                    DefineGprResult(ins.Dest, Tmp0, true);
+                    break;
+                }
+                case IrOp.ObjStoreU8:
+                {
+                    var src = GetGprOrLoad(ins.Src1, Tmp0, false);
+                    var (b, off) = PrepareWindowAddr(ins.Src0, (int)ins.Imm, 1);
+                    asm.Str8(src, b, off);
+                    break;
+                }
+                case IrOp.ObjStoreU16:
+                {
+                    var src = GetGprOrLoad(ins.Src1, Tmp0, false);
+                    var (b, off) = PrepareWindowAddr(ins.Src0, (int)ins.Imm, 2);
+                    asm.Str16(src, b, off);
+                    break;
+                }
+                case IrOp.ObjStoreI32:
+                {
+                    var src = GetGprOrLoad(ins.Src1, Tmp0, false);
+                    var (b, off) = PrepareWindowAddr(ins.Src0, (int)ins.Imm, 4);
+                    asm.Str32(src, b, off);
+                    break;
+                }
+                case IrOp.ObjStoreI64:
+                {
+                    var src = GetGprOrLoad(ins.Src1, Tmp0, true);
+                    var (b, off) = PrepareWindowAddr(ins.Src0, (int)ins.Imm, 8);
+                    asm.Str64(src, b, off);
+                    break;
+                }
+                case IrOp.ObjStoreF32:
+                {
+                    LoadFp32Into(ins.Src1, FpTmp0);
+                    var (b, off) = PrepareWindowAddr(ins.Src0, (int)ins.Imm, 4);
+                    asm.StrF32(FpTmp0, b, off);
+                    break;
+                }
+                case IrOp.ObjStoreF64:
+                {
+                    LoadFpInto(ins.Src1, FpTmp0);
+                    var (b, off) = PrepareWindowAddr(ins.Src0, (int)ins.Imm, 8);
+                    asm.StrF64(FpTmp0, b, off);
+                    break;
+                }
+                case IrOp.ObjSliceWindow:
+                {
+                    ClrObjectLayout.UnpackSliceOffsets(ins.Imm, out int lenOff, out int dataOff);
+                    ClrObjectLayout.UnpackSliceMeta(ins.Src2, out int elemSize, out _, out _);
+                    int sliceCount = ins.Aux;
+
+                    var objReg = GetGprOrLoad(ins.Src0, Tmp3, true);
+                    if ((lenOff & 3) == 0 && (lenOff >> 2) <= 4095)
+                    {
+                        asm.Ldr32(Tmp0, objReg, lenOff);
+                    }
+                    else
+                    {
+                        if (lenOff <= 4095)
+                            asm.AddImm64(Tmp4, objReg, lenOff);
+                        else
+                        {
+                            asm.MovImm64(Tmp4, lenOff);
+                            asm.Add(true, Tmp4, objReg, Tmp4);
+                        }
+                        asm.Ldr32(Tmp0, Tmp4, 0);
+                    }
+
+                    if (IsConstI32(ins.Src1, out int constIdx))
+                    {
+                        FreeValueIfDead(ins.Src1);
+                        if (constIdx < 0)
+                        {
+                            asm.B(lblTrapBufOob);
+                            DefineConstI64(ins.Dest, 0);
+                            break;
+                        }
+                        long reqLen = (long)constIdx + sliceCount;
+                        if (reqLen > int.MaxValue)
+                        {
+                            asm.B(lblTrapBufOob);
+                            DefineConstI64(ins.Dest, 0);
+                            break;
+                        }
+                        int reqLen32 = (int)reqLen;
+                        if (reqLen32 <= 4095)
+                            asm.CmpImm(false, Tmp0, reqLen32);
+                        else
+                        {
+                            asm.MovImm32(Tmp1, reqLen32);
+                            asm.Cmp(false, Tmp0, Tmp1);
+                        }
+                        asm.BCond(Arm64Cond.Cc, lblTrapBufOob);
+
+                        if (ins.Dest >= 0 && vals[ins.Dest].RemainingUses > 0)
+                        {
+                            long byteOff = (long)dataOff + (long)constIdx * elemSize;
+                            if (byteOff == 0)
+                                asm.Mov64(Tmp0, objReg);
+                            else if ((ulong)byteOff <= 4095UL)
+                                asm.AddImm64(Tmp0, objReg, (int)byteOff);
+                            else
+                            {
+                                asm.MovImm64(Tmp1, byteOff);
+                                asm.Add(true, Tmp0, objReg, Tmp1);
+                            }
+                            DefineGprResult(ins.Dest, Tmp0, true);
+                        }
+                        break;
+                    }
+
+                    LoadGprInto(ins.Src1, Tmp1, false);
+                    if (sliceCount == 1)
+                    {
+                        asm.Cmp(false, Tmp1, Tmp0);
+                        asm.BCond(Arm64Cond.Cs, lblTrapBufOob);
+                    }
+                    else
+                    {
+                        asm.Mov32(Tmp1, Tmp1);
+                        if (sliceCount <= 4095)
+                            asm.AddImm64(Tmp2, Tmp1, sliceCount);
+                        else
+                        {
+                            asm.MovImm64(Tmp2, sliceCount);
+                            asm.Add(true, Tmp2, Tmp1, Tmp2);
+                        }
+                        asm.Cmp(true, Tmp2, Tmp0);
+                        asm.BCond(Arm64Cond.Hi, lblTrapBufOob);
+                    }
+
+                    if (ins.Dest >= 0 && vals[ins.Dest].RemainingUses > 0)
+                    {
+                        if (dataOff == 0)
+                            asm.Mov64(Tmp0, objReg);
+                        else if (dataOff <= 4095)
+                            asm.AddImm64(Tmp0, objReg, dataOff);
+                        else
+                        {
+                            asm.MovImm64(Tmp2, dataOff);
+                            asm.Add(true, Tmp0, objReg, Tmp2);
+                        }
+
+                        if (elemSize == 1)
+                            asm.Add64Uxtw(Tmp0, Tmp0, Tmp1, 0);
+                        else if (elemSize == 2)
+                            asm.Add64Uxtw(Tmp0, Tmp0, Tmp1, 1);
+                        else if (elemSize == 4)
+                            asm.Add64Uxtw(Tmp0, Tmp0, Tmp1, 2);
+                        else if (elemSize == 8)
+                            asm.Add64Uxtw(Tmp0, Tmp0, Tmp1, 3);
+                        else if ((elemSize & (elemSize - 1)) == 0)
+                        {
+                            int shift = BitOperations.TrailingZeroCount((uint)elemSize);
+                            asm.Mov32(Tmp1, Tmp1);
+                            asm.LslImm(true, Tmp1, Tmp1, shift);
+                            asm.Add(true, Tmp0, Tmp0, Tmp1);
+                        }
+                        else
+                        {
+                            asm.Mov32(Tmp1, Tmp1);
+                            asm.MovImm64(Tmp2, elemSize);
+                            asm.Mul(true, Tmp1, Tmp1, Tmp2);
+                            asm.Add(true, Tmp0, Tmp0, Tmp1);
+                        }
+                        DefineGprResult(ins.Dest, Tmp0, true);
+                    }
                     break;
                 }
 
@@ -4093,7 +4349,18 @@ internal static class Arm64BaselineCompiler
                     {
                         if (fn.Signature.ReturnType == IrType.F64) { LoadFpInto(ins.Src0, FpTmp0); asm.FmovToGpr(Arm64Reg.X0, FpTmp0); }
                         else if (fn.Signature.ReturnType == IrType.F32) { LoadFp32Into(ins.Src0, FpTmp0); asm.FmovGpr32FromF32(Arm64Reg.X0, FpTmp0); }
-                        else if (fn.Signature.ReturnType == IrType.I64) { LoadGprInto(ins.Src0, Arm64Reg.X0, true); }
+                        else if (fn.Signature.ReturnType is IrType.I64 or IrType.ObjPtr)
+                        {
+                            LoadGprInto(ins.Src0, Arm64Reg.X0, true);
+                            if (fn.Signature.ReturnType == IrType.ObjPtr)
+                            {
+                                int lblNoObjSlot = asm.CreateLabel();
+                                asm.Ldr64(Tmp4, RegCtx, NativeExecContext.OffsetReturnObjectSlot);
+                                asm.Cbz(true, Tmp4, lblNoObjSlot);
+                                asm.Str64(Arm64Reg.X0, Tmp4, 0);
+                                asm.BindLabel(lblNoObjSlot);
+                            }
+                        }
                         else { LoadGprInto(ins.Src0, Arm64Reg.X0, false); asm.Sxtw(Arm64Reg.X0, Arm64Reg.X0); }
                     }
                     else
@@ -4143,7 +4410,7 @@ internal static class Arm64BaselineCompiler
                     {
                         if (ins.ResultType == IrType.F64) { asm.FmovFromGpr(FpTmp0, Arm64Reg.X0); DefineFpResult(ins.Dest, FpTmp0); }
                         else if (ins.ResultType == IrType.F32) { asm.FmovF32FromGpr32(FpTmp0, Arm64Reg.X0); DefineFpResult(ins.Dest, FpTmp0); }
-                        else DefineGprResult(ins.Dest, Arm64Reg.X0, ins.ResultType == IrType.I64);
+                        else DefineGprResult(ins.Dest, Arm64Reg.X0, ins.ResultType is IrType.I64 or IrType.ObjPtr);
                     }
                     break;
                 }
@@ -4328,7 +4595,8 @@ internal static class Arm64BaselineCompiler
             + (asm.IsLabelReferenced(lblTrapReadOnlyBuf) ? 1 : 0)
             + (asm.IsLabelReferenced(lblTrapBufOob) ? 1 : 0)
             + (asm.IsLabelReferenced(lblTrapDataOob) ? 1 : 0)
-            + (asm.IsLabelReferenced(lblTrapFuel) ? 1 : 0);
+            + (asm.IsLabelReferenced(lblTrapFuel) ? 1 : 0)
+            + (asm.IsLabelReferenced(lblTrapNullRef) ? 1 : 0);
 
         if (opt.ShareTrapStubs && referencedDecTraps >= 2)
         {
@@ -4353,6 +4621,7 @@ internal static class Arm64BaselineCompiler
             EmitCompactTrapStub(lblTrapBufOob, TrapKind.BufferOutOfBounds);
             EmitCompactTrapStub(lblTrapDataOob, TrapKind.DataOutOfBounds);
             EmitCompactTrapStub(lblTrapFuel, TrapKind.FuelExhausted);
+            EmitCompactTrapStub(lblTrapNullRef, TrapKind.NullReference);
         }
         else
         {
@@ -4363,6 +4632,7 @@ internal static class Arm64BaselineCompiler
             EmitTrapStub(lblTrapBufOob, TrapKind.BufferOutOfBounds, true);
             EmitTrapStub(lblTrapDataOob, TrapKind.DataOutOfBounds, true);
             EmitTrapStub(lblTrapFuel, TrapKind.FuelExhausted, true);
+            EmitTrapStub(lblTrapNullRef, TrapKind.NullReference, true);
         }
 
         // --- Switch Jump Tables ---

@@ -1164,19 +1164,21 @@ public abstract partial class JitExpression
     {
         Func<Runtime.CompiledModule, Runtime.ExecutionOptions, Func<TResult>> factory =
             JitTypeHelpers.IsObjectType<TResult>()
-                ? static (m, o) => () =>
-                {
-                    var handles = JitTypeHelpers.RentHandleTable();
-                    try
+                ? static (m, o) => m.UsesDirectObjectAbi(0)
+                    ? () => m.ExecuteDirectObject0<TResult>(o)
+                    : () =>
                     {
-                        long raw = m.ExecuteWithHandles(handles, 0, 0, 0, 0, o);
-                        return JitTypeHelpers.MarshalIn<TResult>(handles, raw);
+                        var handles = JitTypeHelpers.RentHandleTable();
+                        try
+                        {
+                            long raw = m.ExecuteWithHandles(handles, 0, 0, 0, 0, o);
+                            return JitTypeHelpers.MarshalIn<TResult>(handles, raw);
+                        }
+                        finally
+                        {
+                            JitTypeHelpers.ReturnHandleTable(handles);
+                        }
                     }
-                    finally
-                    {
-                        JitTypeHelpers.ReturnHandleTable(handles);
-                    }
-                }
                 : typeof(TResult) == typeof(double)
                     ? static (m, o) => (Func<TResult>)(Delegate)(Func<double>)(() => m.ExecuteF64(0, 0, 0, 0, 0, o))
                     : typeof(TResult) == typeof(float)
@@ -1191,19 +1193,21 @@ public abstract partial class JitExpression
     {
         Func<Runtime.CompiledModule, Runtime.ExecutionOptions, Func<T1, TResult>> factory =
             JitTypeHelpers.IsObjectType<T1>() || JitTypeHelpers.IsObjectType<TResult>()
-                ? static (m, o) => a0 =>
-                {
-                    var handles = JitTypeHelpers.RentHandleTable();
-                    try
+                ? static (m, o) => m.UsesDirectObjectAbi(0)
+                    ? a0 => m.ExecuteDirectObject<T1, TResult>(a0, o)
+                    : a0 =>
                     {
-                        long raw = m.ExecuteWithHandles(handles, JitTypeHelpers.MarshalOut(handles, a0), 0, 0, 0, o);
-                        return JitTypeHelpers.MarshalIn<TResult>(handles, raw);
+                        var handles = JitTypeHelpers.RentHandleTable();
+                        try
+                        {
+                            long raw = m.ExecuteWithHandles(handles, JitTypeHelpers.MarshalOut(handles, a0), 0, 0, 0, o);
+                            return JitTypeHelpers.MarshalIn<TResult>(handles, raw);
+                        }
+                        finally
+                        {
+                            JitTypeHelpers.ReturnHandleTable(handles);
+                        }
                     }
-                    finally
-                    {
-                        JitTypeHelpers.ReturnHandleTable(handles);
-                    }
-                }
                 : typeof(T1) == typeof(double) && typeof(TResult) == typeof(double)
                     ? static (m, o) => (Func<T1, TResult>)(Delegate)(Func<double, double>)(a0 => m.ExecuteF64(0, a0, 0, 0, 0, o))
                     : typeof(T1) == typeof(double) && typeof(TResult) == typeof(bool)
@@ -1222,23 +1226,25 @@ public abstract partial class JitExpression
     {
         Func<Runtime.CompiledModule, Runtime.ExecutionOptions, Func<T1, T2, TResult>> factory =
             JitTypeHelpers.IsObjectType<T1>() || JitTypeHelpers.IsObjectType<T2>() || JitTypeHelpers.IsObjectType<TResult>()
-                ? static (m, o) => (a0, a1) =>
-                {
-                    var handles = JitTypeHelpers.RentHandleTable();
-                    try
+                ? static (m, o) => m.UsesDirectObjectAbi(0)
+                    ? (a0, a1) => m.ExecuteDirectObject<T1, T2, TResult>(a0, a1, o)
+                    : (a0, a1) =>
                     {
-                        long raw = m.ExecuteWithHandles(
-                            handles,
-                            JitTypeHelpers.MarshalOut(handles, a0),
-                            JitTypeHelpers.MarshalOut(handles, a1),
-                            0, 0, o);
-                        return JitTypeHelpers.MarshalIn<TResult>(handles, raw);
+                        var handles = JitTypeHelpers.RentHandleTable();
+                        try
+                        {
+                            long raw = m.ExecuteWithHandles(
+                                handles,
+                                JitTypeHelpers.MarshalOut(handles, a0),
+                                JitTypeHelpers.MarshalOut(handles, a1),
+                                0, 0, o);
+                            return JitTypeHelpers.MarshalIn<TResult>(handles, raw);
+                        }
+                        finally
+                        {
+                            JitTypeHelpers.ReturnHandleTable(handles);
+                        }
                     }
-                    finally
-                    {
-                        JitTypeHelpers.ReturnHandleTable(handles);
-                    }
-                }
                 : typeof(T1) == typeof(double) && typeof(T2) == typeof(double) && typeof(TResult) == typeof(double)
                     ? static (m, o) => (Func<T1, T2, TResult>)(Delegate)(Func<double, double, double>)((a0, a1) => m.ExecuteF64(0, a0, a1, 0, 0, o))
                     : typeof(T1) == typeof(double) && typeof(T2) == typeof(double) && typeof(TResult) == typeof(bool)
@@ -1257,24 +1263,26 @@ public abstract partial class JitExpression
     {
         Func<Runtime.CompiledModule, Runtime.ExecutionOptions, Func<T1, T2, T3, TResult>> factory =
             JitTypeHelpers.IsObjectType<T1>() || JitTypeHelpers.IsObjectType<T2>() || JitTypeHelpers.IsObjectType<T3>() || JitTypeHelpers.IsObjectType<TResult>()
-                ? static (m, o) => (a0, a1, a2) =>
-                {
-                    var handles = JitTypeHelpers.RentHandleTable();
-                    try
+                ? static (m, o) => m.UsesDirectObjectAbi(0)
+                    ? (a0, a1, a2) => m.ExecuteDirectObject<T1, T2, T3, TResult>(a0, a1, a2, o)
+                    : (a0, a1, a2) =>
                     {
-                        long raw = m.ExecuteWithHandles(
-                            handles,
-                            JitTypeHelpers.MarshalOut(handles, a0),
-                            JitTypeHelpers.MarshalOut(handles, a1),
-                            JitTypeHelpers.MarshalOut(handles, a2),
-                            0, o);
-                        return JitTypeHelpers.MarshalIn<TResult>(handles, raw);
+                        var handles = JitTypeHelpers.RentHandleTable();
+                        try
+                        {
+                            long raw = m.ExecuteWithHandles(
+                                handles,
+                                JitTypeHelpers.MarshalOut(handles, a0),
+                                JitTypeHelpers.MarshalOut(handles, a1),
+                                JitTypeHelpers.MarshalOut(handles, a2),
+                                0, o);
+                            return JitTypeHelpers.MarshalIn<TResult>(handles, raw);
+                        }
+                        finally
+                        {
+                            JitTypeHelpers.ReturnHandleTable(handles);
+                        }
                     }
-                    finally
-                    {
-                        JitTypeHelpers.ReturnHandleTable(handles);
-                    }
-                }
                 : typeof(T1) == typeof(double) && typeof(T2) == typeof(double) && typeof(T3) == typeof(double) && typeof(TResult) == typeof(double)
                     ? static (m, o) => (Func<T1, T2, T3, TResult>)(Delegate)(Func<double, double, double, double>)((a0, a1, a2) => m.ExecuteF64(0, a0, a1, a2, 0, o))
                     : typeof(T1) == typeof(double) && typeof(T2) == typeof(double) && typeof(T3) == typeof(double) && typeof(TResult) == typeof(bool)
@@ -1294,24 +1302,26 @@ public abstract partial class JitExpression
     {
         Func<Runtime.CompiledModule, Runtime.ExecutionOptions, Func<T1, T2, T3, T4, TResult>> factory =
             JitTypeHelpers.IsObjectType<T1>() || JitTypeHelpers.IsObjectType<T2>() || JitTypeHelpers.IsObjectType<T3>() || JitTypeHelpers.IsObjectType<T4>() || JitTypeHelpers.IsObjectType<TResult>()
-                ? static (m, o) => (a0, a1, a2, a3) =>
-                {
-                    var handles = JitTypeHelpers.RentHandleTable();
-                    try
+                ? static (m, o) => m.UsesDirectObjectAbi(0)
+                    ? (a0, a1, a2, a3) => m.ExecuteDirectObject<T1, T2, T3, T4, TResult>(a0, a1, a2, a3, o)
+                    : (a0, a1, a2, a3) =>
                     {
-                        long raw = m.ExecuteWithHandles(
-                            handles,
-                            JitTypeHelpers.MarshalOut(handles, a0),
-                            JitTypeHelpers.MarshalOut(handles, a1),
-                            JitTypeHelpers.MarshalOut(handles, a2),
-                            JitTypeHelpers.MarshalOut(handles, a3), o);
-                        return JitTypeHelpers.MarshalIn<TResult>(handles, raw);
+                        var handles = JitTypeHelpers.RentHandleTable();
+                        try
+                        {
+                            long raw = m.ExecuteWithHandles(
+                                handles,
+                                JitTypeHelpers.MarshalOut(handles, a0),
+                                JitTypeHelpers.MarshalOut(handles, a1),
+                                JitTypeHelpers.MarshalOut(handles, a2),
+                                JitTypeHelpers.MarshalOut(handles, a3), o);
+                            return JitTypeHelpers.MarshalIn<TResult>(handles, raw);
+                        }
+                        finally
+                        {
+                            JitTypeHelpers.ReturnHandleTable(handles);
+                        }
                     }
-                    finally
-                    {
-                        JitTypeHelpers.ReturnHandleTable(handles);
-                    }
-                }
                 : typeof(T1) == typeof(double) && typeof(T2) == typeof(double) && typeof(T3) == typeof(double) && typeof(T4) == typeof(double) && typeof(TResult) == typeof(double)
                     ? static (m, o) => (Func<T1, T2, T3, T4, TResult>)(Delegate)(Func<double, double, double, double, double>)((a0, a1, a2, a3) => m.ExecuteF64(0, a0, a1, a2, a3, o))
                     : typeof(T1) == typeof(double) && typeof(T2) == typeof(double) && typeof(T3) == typeof(double) && typeof(T4) == typeof(double) && typeof(TResult) == typeof(bool)
@@ -1335,20 +1345,22 @@ public abstract partial class JitExpression
         Func<Runtime.CompiledModule, Runtime.ExecutionOptions, Func<T1, T2, T3, T4, T5, TResult>> factory =
             JitTypeHelpers.IsObjectType<T1>() || JitTypeHelpers.IsObjectType<T2>() || JitTypeHelpers.IsObjectType<T3>()
             || JitTypeHelpers.IsObjectType<T4>() || JitTypeHelpers.IsObjectType<T5>() || JitTypeHelpers.IsObjectType<TResult>()
-                ? static (m, o) => (a0, a1, a2, a3, a4) =>
-                {
-                    var handles = JitTypeHelpers.RentHandleTable();
-                    try
+                ? static (m, o) => m.UsesDirectObjectAbi(0)
+                    ? (a0, a1, a2, a3, a4) => m.ExecuteDirectObject<T1, T2, T3, T4, T5, TResult>(a0, a1, a2, a3, a4, o)
+                    : (a0, a1, a2, a3, a4) =>
                     {
-                        long raw = m.ExecuteWithHandles8(
-                            handles,
-                            JitTypeHelpers.MarshalOut(handles, a0), JitTypeHelpers.MarshalOut(handles, a1),
-                            JitTypeHelpers.MarshalOut(handles, a2), JitTypeHelpers.MarshalOut(handles, a3),
-                            JitTypeHelpers.MarshalOut(handles, a4), 0, 0, 0, o);
-                        return JitTypeHelpers.MarshalIn<TResult>(handles, raw);
+                        var handles = JitTypeHelpers.RentHandleTable();
+                        try
+                        {
+                            long raw = m.ExecuteWithHandles8(
+                                handles,
+                                JitTypeHelpers.MarshalOut(handles, a0), JitTypeHelpers.MarshalOut(handles, a1),
+                                JitTypeHelpers.MarshalOut(handles, a2), JitTypeHelpers.MarshalOut(handles, a3),
+                                JitTypeHelpers.MarshalOut(handles, a4), 0, 0, 0, o);
+                            return JitTypeHelpers.MarshalIn<TResult>(handles, raw);
+                        }
+                        finally { JitTypeHelpers.ReturnHandleTable(handles); }
                     }
-                    finally { JitTypeHelpers.ReturnHandleTable(handles); }
-                }
                 : static (m, o) => (a0, a1, a2, a3, a4) => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar8(
                     JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), JitTypeHelpers.ToRaw(a3),
                     JitTypeHelpers.ToRaw(a4), 0, 0, 0, o));
@@ -1369,20 +1381,22 @@ public abstract partial class JitExpression
             JitTypeHelpers.IsObjectType<T1>() || JitTypeHelpers.IsObjectType<T2>() || JitTypeHelpers.IsObjectType<T3>()
             || JitTypeHelpers.IsObjectType<T4>() || JitTypeHelpers.IsObjectType<T5>() || JitTypeHelpers.IsObjectType<T6>()
             || JitTypeHelpers.IsObjectType<TResult>()
-                ? static (m, o) => (a0, a1, a2, a3, a4, a5) =>
-                {
-                    var handles = JitTypeHelpers.RentHandleTable();
-                    try
+                ? static (m, o) => m.UsesDirectObjectAbi(0)
+                    ? (a0, a1, a2, a3, a4, a5) => m.ExecuteDirectObject<T1, T2, T3, T4, T5, T6, TResult>(a0, a1, a2, a3, a4, a5, o)
+                    : (a0, a1, a2, a3, a4, a5) =>
                     {
-                        long raw = m.ExecuteWithHandles8(
-                            handles,
-                            JitTypeHelpers.MarshalOut(handles, a0), JitTypeHelpers.MarshalOut(handles, a1),
-                            JitTypeHelpers.MarshalOut(handles, a2), JitTypeHelpers.MarshalOut(handles, a3),
-                            JitTypeHelpers.MarshalOut(handles, a4), JitTypeHelpers.MarshalOut(handles, a5), 0, 0, o);
-                        return JitTypeHelpers.MarshalIn<TResult>(handles, raw);
+                        var handles = JitTypeHelpers.RentHandleTable();
+                        try
+                        {
+                            long raw = m.ExecuteWithHandles8(
+                                handles,
+                                JitTypeHelpers.MarshalOut(handles, a0), JitTypeHelpers.MarshalOut(handles, a1),
+                                JitTypeHelpers.MarshalOut(handles, a2), JitTypeHelpers.MarshalOut(handles, a3),
+                                JitTypeHelpers.MarshalOut(handles, a4), JitTypeHelpers.MarshalOut(handles, a5), 0, 0, o);
+                            return JitTypeHelpers.MarshalIn<TResult>(handles, raw);
+                        }
+                        finally { JitTypeHelpers.ReturnHandleTable(handles); }
                     }
-                    finally { JitTypeHelpers.ReturnHandleTable(handles); }
-                }
                 : static (m, o) => (a0, a1, a2, a3, a4, a5) => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar8(
                     JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), JitTypeHelpers.ToRaw(a3),
                     JitTypeHelpers.ToRaw(a4), JitTypeHelpers.ToRaw(a5), 0, 0, o));
@@ -1403,21 +1417,23 @@ public abstract partial class JitExpression
             JitTypeHelpers.IsObjectType<T1>() || JitTypeHelpers.IsObjectType<T2>() || JitTypeHelpers.IsObjectType<T3>()
             || JitTypeHelpers.IsObjectType<T4>() || JitTypeHelpers.IsObjectType<T5>() || JitTypeHelpers.IsObjectType<T6>()
             || JitTypeHelpers.IsObjectType<T7>() || JitTypeHelpers.IsObjectType<TResult>()
-                ? static (m, o) => (a0, a1, a2, a3, a4, a5, a6) =>
-                {
-                    var handles = JitTypeHelpers.RentHandleTable();
-                    try
+                ? static (m, o) => m.UsesDirectObjectAbi(0)
+                    ? (a0, a1, a2, a3, a4, a5, a6) => m.ExecuteDirectObject<T1, T2, T3, T4, T5, T6, T7, TResult>(a0, a1, a2, a3, a4, a5, a6, o)
+                    : (a0, a1, a2, a3, a4, a5, a6) =>
                     {
-                        long raw = m.ExecuteWithHandles8(
-                            handles,
-                            JitTypeHelpers.MarshalOut(handles, a0), JitTypeHelpers.MarshalOut(handles, a1),
-                            JitTypeHelpers.MarshalOut(handles, a2), JitTypeHelpers.MarshalOut(handles, a3),
-                            JitTypeHelpers.MarshalOut(handles, a4), JitTypeHelpers.MarshalOut(handles, a5),
-                            JitTypeHelpers.MarshalOut(handles, a6), 0, o);
-                        return JitTypeHelpers.MarshalIn<TResult>(handles, raw);
+                        var handles = JitTypeHelpers.RentHandleTable();
+                        try
+                        {
+                            long raw = m.ExecuteWithHandles8(
+                                handles,
+                                JitTypeHelpers.MarshalOut(handles, a0), JitTypeHelpers.MarshalOut(handles, a1),
+                                JitTypeHelpers.MarshalOut(handles, a2), JitTypeHelpers.MarshalOut(handles, a3),
+                                JitTypeHelpers.MarshalOut(handles, a4), JitTypeHelpers.MarshalOut(handles, a5),
+                                JitTypeHelpers.MarshalOut(handles, a6), 0, o);
+                            return JitTypeHelpers.MarshalIn<TResult>(handles, raw);
+                        }
+                        finally { JitTypeHelpers.ReturnHandleTable(handles); }
                     }
-                    finally { JitTypeHelpers.ReturnHandleTable(handles); }
-                }
                 : static (m, o) => (a0, a1, a2, a3, a4, a5, a6) => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar8(
                     JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), JitTypeHelpers.ToRaw(a3),
                     JitTypeHelpers.ToRaw(a4), JitTypeHelpers.ToRaw(a5), JitTypeHelpers.ToRaw(a6), 0, o));
@@ -1438,21 +1454,23 @@ public abstract partial class JitExpression
             JitTypeHelpers.IsObjectType<T1>() || JitTypeHelpers.IsObjectType<T2>() || JitTypeHelpers.IsObjectType<T3>()
             || JitTypeHelpers.IsObjectType<T4>() || JitTypeHelpers.IsObjectType<T5>() || JitTypeHelpers.IsObjectType<T6>()
             || JitTypeHelpers.IsObjectType<T7>() || JitTypeHelpers.IsObjectType<T8>() || JitTypeHelpers.IsObjectType<TResult>()
-                ? static (m, o) => (a0, a1, a2, a3, a4, a5, a6, a7) =>
-                {
-                    var handles = JitTypeHelpers.RentHandleTable();
-                    try
+                ? static (m, o) => m.UsesDirectObjectAbi(0)
+                    ? (a0, a1, a2, a3, a4, a5, a6, a7) => m.ExecuteDirectObject8<T1, T2, T3, T4, T5, T6, T7, T8, TResult>(a0, a1, a2, a3, a4, a5, a6, a7, o)
+                    : (a0, a1, a2, a3, a4, a5, a6, a7) =>
                     {
-                        long raw = m.ExecuteWithHandles8(
-                            handles,
-                            JitTypeHelpers.MarshalOut(handles, a0), JitTypeHelpers.MarshalOut(handles, a1),
-                            JitTypeHelpers.MarshalOut(handles, a2), JitTypeHelpers.MarshalOut(handles, a3),
-                            JitTypeHelpers.MarshalOut(handles, a4), JitTypeHelpers.MarshalOut(handles, a5),
-                            JitTypeHelpers.MarshalOut(handles, a6), JitTypeHelpers.MarshalOut(handles, a7), o);
-                        return JitTypeHelpers.MarshalIn<TResult>(handles, raw);
+                        var handles = JitTypeHelpers.RentHandleTable();
+                        try
+                        {
+                            long raw = m.ExecuteWithHandles8(
+                                handles,
+                                JitTypeHelpers.MarshalOut(handles, a0), JitTypeHelpers.MarshalOut(handles, a1),
+                                JitTypeHelpers.MarshalOut(handles, a2), JitTypeHelpers.MarshalOut(handles, a3),
+                                JitTypeHelpers.MarshalOut(handles, a4), JitTypeHelpers.MarshalOut(handles, a5),
+                                JitTypeHelpers.MarshalOut(handles, a6), JitTypeHelpers.MarshalOut(handles, a7), o);
+                            return JitTypeHelpers.MarshalIn<TResult>(handles, raw);
+                        }
+                        finally { JitTypeHelpers.ReturnHandleTable(handles); }
                     }
-                    finally { JitTypeHelpers.ReturnHandleTable(handles); }
-                }
                 : static (m, o) => (a0, a1, a2, a3, a4, a5, a6, a7) => JitTypeHelpers.FromRaw<TResult>(m.ExecuteScalar8(
                     JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), JitTypeHelpers.ToRaw(a3),
                     JitTypeHelpers.ToRaw(a4), JitTypeHelpers.ToRaw(a5), JitTypeHelpers.ToRaw(a6), JitTypeHelpers.ToRaw(a7), o));
@@ -1472,18 +1490,20 @@ public abstract partial class JitExpression
     {
         Func<Runtime.CompiledModule, Runtime.ExecutionOptions, Action<T1>> factory =
             JitTypeHelpers.IsObjectType<T1>()
-                ? static (m, o) => a0 =>
-                {
-                    var handles = JitTypeHelpers.RentHandleTable();
-                    try
+                ? static (m, o) => m.UsesDirectObjectAbi(0)
+                    ? a0 => m.ExecuteDirectObjectAction(a0, o)
+                    : a0 =>
                     {
-                        m.ExecuteWithHandles(handles, JitTypeHelpers.MarshalOut(handles, a0), 0, 0, 0, o);
+                        var handles = JitTypeHelpers.RentHandleTable();
+                        try
+                        {
+                            m.ExecuteWithHandles(handles, JitTypeHelpers.MarshalOut(handles, a0), 0, 0, 0, o);
+                        }
+                        finally
+                        {
+                            JitTypeHelpers.ReturnHandleTable(handles);
+                        }
                     }
-                    finally
-                    {
-                        JitTypeHelpers.ReturnHandleTable(handles);
-                    }
-                }
                 : static (m, o) => a0 => m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), 0, 0, 0, o);
 
         return CreateTypedFunc(name, body, [p1], JitType.Void, null, factory, [JitTypeHelpers.FromClrType<T1>()], [typeof(T1)]);
@@ -1494,22 +1514,24 @@ public abstract partial class JitExpression
     {
         Func<Runtime.CompiledModule, Runtime.ExecutionOptions, Action<T1, T2>> factory =
             JitTypeHelpers.IsObjectType<T1>() || JitTypeHelpers.IsObjectType<T2>()
-                ? static (m, o) => (a0, a1) =>
-                {
-                    var handles = JitTypeHelpers.RentHandleTable();
-                    try
+                ? static (m, o) => m.UsesDirectObjectAbi(0)
+                    ? (a0, a1) => m.ExecuteDirectObjectAction(a0, a1, o)
+                    : (a0, a1) =>
                     {
-                        m.ExecuteWithHandles(
-                            handles,
-                            JitTypeHelpers.MarshalOut(handles, a0),
-                            JitTypeHelpers.MarshalOut(handles, a1),
-                            0, 0, o);
+                        var handles = JitTypeHelpers.RentHandleTable();
+                        try
+                        {
+                            m.ExecuteWithHandles(
+                                handles,
+                                JitTypeHelpers.MarshalOut(handles, a0),
+                                JitTypeHelpers.MarshalOut(handles, a1),
+                                0, 0, o);
+                        }
+                        finally
+                        {
+                            JitTypeHelpers.ReturnHandleTable(handles);
+                        }
                     }
-                    finally
-                    {
-                        JitTypeHelpers.ReturnHandleTable(handles);
-                    }
-                }
                 : static (m, o) => (a0, a1) => m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), 0, 0, o);
 
         return CreateTypedFunc(
@@ -1522,23 +1544,25 @@ public abstract partial class JitExpression
     {
         Func<Runtime.CompiledModule, Runtime.ExecutionOptions, Action<T1, T2, T3>> factory =
             JitTypeHelpers.IsObjectType<T1>() || JitTypeHelpers.IsObjectType<T2>() || JitTypeHelpers.IsObjectType<T3>()
-                ? static (m, o) => (a0, a1, a2) =>
-                {
-                    var handles = JitTypeHelpers.RentHandleTable();
-                    try
+                ? static (m, o) => m.UsesDirectObjectAbi(0)
+                    ? (a0, a1, a2) => m.ExecuteDirectObjectAction(a0, a1, a2, o)
+                    : (a0, a1, a2) =>
                     {
-                        m.ExecuteWithHandles(
-                            handles,
-                            JitTypeHelpers.MarshalOut(handles, a0),
-                            JitTypeHelpers.MarshalOut(handles, a1),
-                            JitTypeHelpers.MarshalOut(handles, a2),
-                            0, o);
+                        var handles = JitTypeHelpers.RentHandleTable();
+                        try
+                        {
+                            m.ExecuteWithHandles(
+                                handles,
+                                JitTypeHelpers.MarshalOut(handles, a0),
+                                JitTypeHelpers.MarshalOut(handles, a1),
+                                JitTypeHelpers.MarshalOut(handles, a2),
+                                0, o);
+                        }
+                        finally
+                        {
+                            JitTypeHelpers.ReturnHandleTable(handles);
+                        }
                     }
-                    finally
-                    {
-                        JitTypeHelpers.ReturnHandleTable(handles);
-                    }
-                }
                 : static (m, o) => (a0, a1, a2) => m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), 0, o);
 
         return CreateTypedFunc(
@@ -1552,23 +1576,25 @@ public abstract partial class JitExpression
     {
         Func<Runtime.CompiledModule, Runtime.ExecutionOptions, Action<T1, T2, T3, T4>> factory =
             JitTypeHelpers.IsObjectType<T1>() || JitTypeHelpers.IsObjectType<T2>() || JitTypeHelpers.IsObjectType<T3>() || JitTypeHelpers.IsObjectType<T4>()
-                ? static (m, o) => (a0, a1, a2, a3) =>
-                {
-                    var handles = JitTypeHelpers.RentHandleTable();
-                    try
+                ? static (m, o) => m.UsesDirectObjectAbi(0)
+                    ? (a0, a1, a2, a3) => m.ExecuteDirectObjectAction(a0, a1, a2, a3, o)
+                    : (a0, a1, a2, a3) =>
                     {
-                        m.ExecuteWithHandles(
-                            handles,
-                            JitTypeHelpers.MarshalOut(handles, a0),
-                            JitTypeHelpers.MarshalOut(handles, a1),
-                            JitTypeHelpers.MarshalOut(handles, a2),
-                            JitTypeHelpers.MarshalOut(handles, a3), o);
+                        var handles = JitTypeHelpers.RentHandleTable();
+                        try
+                        {
+                            m.ExecuteWithHandles(
+                                handles,
+                                JitTypeHelpers.MarshalOut(handles, a0),
+                                JitTypeHelpers.MarshalOut(handles, a1),
+                                JitTypeHelpers.MarshalOut(handles, a2),
+                                JitTypeHelpers.MarshalOut(handles, a3), o);
+                        }
+                        finally
+                        {
+                            JitTypeHelpers.ReturnHandleTable(handles);
+                        }
                     }
-                    finally
-                    {
-                        JitTypeHelpers.ReturnHandleTable(handles);
-                    }
-                }
                 : static (m, o) => (a0, a1, a2, a3) => m.ExecuteScalar(JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), JitTypeHelpers.ToRaw(a3), o);
 
         return CreateTypedFunc(
@@ -1586,19 +1612,21 @@ public abstract partial class JitExpression
         Func<Runtime.CompiledModule, Runtime.ExecutionOptions, Action<T1, T2, T3, T4, T5>> factory =
             JitTypeHelpers.IsObjectType<T1>() || JitTypeHelpers.IsObjectType<T2>() || JitTypeHelpers.IsObjectType<T3>()
             || JitTypeHelpers.IsObjectType<T4>() || JitTypeHelpers.IsObjectType<T5>()
-                ? static (m, o) => (a0, a1, a2, a3, a4) =>
-                {
-                    var handles = JitTypeHelpers.RentHandleTable();
-                    try
+                ? static (m, o) => m.UsesDirectObjectAbi(0)
+                    ? (a0, a1, a2, a3, a4) => m.ExecuteDirectObjectAction(a0, a1, a2, a3, a4, o)
+                    : (a0, a1, a2, a3, a4) =>
                     {
-                        m.ExecuteWithHandles8(
-                            handles,
-                            JitTypeHelpers.MarshalOut(handles, a0), JitTypeHelpers.MarshalOut(handles, a1),
-                            JitTypeHelpers.MarshalOut(handles, a2), JitTypeHelpers.MarshalOut(handles, a3),
-                            JitTypeHelpers.MarshalOut(handles, a4), 0, 0, 0, o);
+                        var handles = JitTypeHelpers.RentHandleTable();
+                        try
+                        {
+                            m.ExecuteWithHandles8(
+                                handles,
+                                JitTypeHelpers.MarshalOut(handles, a0), JitTypeHelpers.MarshalOut(handles, a1),
+                                JitTypeHelpers.MarshalOut(handles, a2), JitTypeHelpers.MarshalOut(handles, a3),
+                                JitTypeHelpers.MarshalOut(handles, a4), 0, 0, 0, o);
+                        }
+                        finally { JitTypeHelpers.ReturnHandleTable(handles); }
                     }
-                    finally { JitTypeHelpers.ReturnHandleTable(handles); }
-                }
                 : static (m, o) => (a0, a1, a2, a3, a4) => m.ExecuteScalar8(
                     JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), JitTypeHelpers.ToRaw(a3),
                     JitTypeHelpers.ToRaw(a4), 0, 0, 0, o);
@@ -1618,19 +1646,21 @@ public abstract partial class JitExpression
         Func<Runtime.CompiledModule, Runtime.ExecutionOptions, Action<T1, T2, T3, T4, T5, T6>> factory =
             JitTypeHelpers.IsObjectType<T1>() || JitTypeHelpers.IsObjectType<T2>() || JitTypeHelpers.IsObjectType<T3>()
             || JitTypeHelpers.IsObjectType<T4>() || JitTypeHelpers.IsObjectType<T5>() || JitTypeHelpers.IsObjectType<T6>()
-                ? static (m, o) => (a0, a1, a2, a3, a4, a5) =>
-                {
-                    var handles = JitTypeHelpers.RentHandleTable();
-                    try
+                ? static (m, o) => m.UsesDirectObjectAbi(0)
+                    ? (a0, a1, a2, a3, a4, a5) => m.ExecuteDirectObjectAction(a0, a1, a2, a3, a4, a5, o)
+                    : (a0, a1, a2, a3, a4, a5) =>
                     {
-                        m.ExecuteWithHandles8(
-                            handles,
-                            JitTypeHelpers.MarshalOut(handles, a0), JitTypeHelpers.MarshalOut(handles, a1),
-                            JitTypeHelpers.MarshalOut(handles, a2), JitTypeHelpers.MarshalOut(handles, a3),
-                            JitTypeHelpers.MarshalOut(handles, a4), JitTypeHelpers.MarshalOut(handles, a5), 0, 0, o);
+                        var handles = JitTypeHelpers.RentHandleTable();
+                        try
+                        {
+                            m.ExecuteWithHandles8(
+                                handles,
+                                JitTypeHelpers.MarshalOut(handles, a0), JitTypeHelpers.MarshalOut(handles, a1),
+                                JitTypeHelpers.MarshalOut(handles, a2), JitTypeHelpers.MarshalOut(handles, a3),
+                                JitTypeHelpers.MarshalOut(handles, a4), JitTypeHelpers.MarshalOut(handles, a5), 0, 0, o);
+                        }
+                        finally { JitTypeHelpers.ReturnHandleTable(handles); }
                     }
-                    finally { JitTypeHelpers.ReturnHandleTable(handles); }
-                }
                 : static (m, o) => (a0, a1, a2, a3, a4, a5) => m.ExecuteScalar8(
                     JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), JitTypeHelpers.ToRaw(a3),
                     JitTypeHelpers.ToRaw(a4), JitTypeHelpers.ToRaw(a5), 0, 0, o);
@@ -1651,20 +1681,22 @@ public abstract partial class JitExpression
             JitTypeHelpers.IsObjectType<T1>() || JitTypeHelpers.IsObjectType<T2>() || JitTypeHelpers.IsObjectType<T3>()
             || JitTypeHelpers.IsObjectType<T4>() || JitTypeHelpers.IsObjectType<T5>() || JitTypeHelpers.IsObjectType<T6>()
             || JitTypeHelpers.IsObjectType<T7>()
-                ? static (m, o) => (a0, a1, a2, a3, a4, a5, a6) =>
-                {
-                    var handles = JitTypeHelpers.RentHandleTable();
-                    try
+                ? static (m, o) => m.UsesDirectObjectAbi(0)
+                    ? (a0, a1, a2, a3, a4, a5, a6) => m.ExecuteDirectObjectAction(a0, a1, a2, a3, a4, a5, a6, o)
+                    : (a0, a1, a2, a3, a4, a5, a6) =>
                     {
-                        m.ExecuteWithHandles8(
-                            handles,
-                            JitTypeHelpers.MarshalOut(handles, a0), JitTypeHelpers.MarshalOut(handles, a1),
-                            JitTypeHelpers.MarshalOut(handles, a2), JitTypeHelpers.MarshalOut(handles, a3),
-                            JitTypeHelpers.MarshalOut(handles, a4), JitTypeHelpers.MarshalOut(handles, a5),
-                            JitTypeHelpers.MarshalOut(handles, a6), 0, o);
+                        var handles = JitTypeHelpers.RentHandleTable();
+                        try
+                        {
+                            m.ExecuteWithHandles8(
+                                handles,
+                                JitTypeHelpers.MarshalOut(handles, a0), JitTypeHelpers.MarshalOut(handles, a1),
+                                JitTypeHelpers.MarshalOut(handles, a2), JitTypeHelpers.MarshalOut(handles, a3),
+                                JitTypeHelpers.MarshalOut(handles, a4), JitTypeHelpers.MarshalOut(handles, a5),
+                                JitTypeHelpers.MarshalOut(handles, a6), 0, o);
+                        }
+                        finally { JitTypeHelpers.ReturnHandleTable(handles); }
                     }
-                    finally { JitTypeHelpers.ReturnHandleTable(handles); }
-                }
                 : static (m, o) => (a0, a1, a2, a3, a4, a5, a6) => m.ExecuteScalar8(
                     JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), JitTypeHelpers.ToRaw(a3),
                     JitTypeHelpers.ToRaw(a4), JitTypeHelpers.ToRaw(a5), JitTypeHelpers.ToRaw(a6), 0, o);
@@ -1685,20 +1717,22 @@ public abstract partial class JitExpression
             JitTypeHelpers.IsObjectType<T1>() || JitTypeHelpers.IsObjectType<T2>() || JitTypeHelpers.IsObjectType<T3>()
             || JitTypeHelpers.IsObjectType<T4>() || JitTypeHelpers.IsObjectType<T5>() || JitTypeHelpers.IsObjectType<T6>()
             || JitTypeHelpers.IsObjectType<T7>() || JitTypeHelpers.IsObjectType<T8>()
-                ? static (m, o) => (a0, a1, a2, a3, a4, a5, a6, a7) =>
-                {
-                    var handles = JitTypeHelpers.RentHandleTable();
-                    try
+                ? static (m, o) => m.UsesDirectObjectAbi(0)
+                    ? (a0, a1, a2, a3, a4, a5, a6, a7) => m.ExecuteDirectObjectAction(a0, a1, a2, a3, a4, a5, a6, a7, o)
+                    : (a0, a1, a2, a3, a4, a5, a6, a7) =>
                     {
-                        m.ExecuteWithHandles8(
-                            handles,
-                            JitTypeHelpers.MarshalOut(handles, a0), JitTypeHelpers.MarshalOut(handles, a1),
-                            JitTypeHelpers.MarshalOut(handles, a2), JitTypeHelpers.MarshalOut(handles, a3),
-                            JitTypeHelpers.MarshalOut(handles, a4), JitTypeHelpers.MarshalOut(handles, a5),
-                            JitTypeHelpers.MarshalOut(handles, a6), JitTypeHelpers.MarshalOut(handles, a7), o);
+                        var handles = JitTypeHelpers.RentHandleTable();
+                        try
+                        {
+                            m.ExecuteWithHandles8(
+                                handles,
+                                JitTypeHelpers.MarshalOut(handles, a0), JitTypeHelpers.MarshalOut(handles, a1),
+                                JitTypeHelpers.MarshalOut(handles, a2), JitTypeHelpers.MarshalOut(handles, a3),
+                                JitTypeHelpers.MarshalOut(handles, a4), JitTypeHelpers.MarshalOut(handles, a5),
+                                JitTypeHelpers.MarshalOut(handles, a6), JitTypeHelpers.MarshalOut(handles, a7), o);
+                        }
+                        finally { JitTypeHelpers.ReturnHandleTable(handles); }
                     }
-                    finally { JitTypeHelpers.ReturnHandleTable(handles); }
-                }
                 : static (m, o) => (a0, a1, a2, a3, a4, a5, a6, a7) => m.ExecuteScalar8(
                     JitTypeHelpers.ToRaw(a0), JitTypeHelpers.ToRaw(a1), JitTypeHelpers.ToRaw(a2), JitTypeHelpers.ToRaw(a3),
                     JitTypeHelpers.ToRaw(a4), JitTypeHelpers.ToRaw(a5), JitTypeHelpers.ToRaw(a6), JitTypeHelpers.ToRaw(a7), o);
@@ -1747,6 +1781,8 @@ public abstract partial class JitExpression
         JitInvokeExpression inv => inv.ClrReturnType,
         JitNewStructExpression ns => ns.StructType,
         JitFieldAccessExpression fa => fa.Field.FieldType,
+        JitCheckNotNullExpression cn => GetExpressionClrType(cn.Target),
+        JitArrayGetExpression ag => ag.ElementType,
         _ => null,
     };
 

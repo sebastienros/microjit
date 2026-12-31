@@ -264,6 +264,8 @@ internal sealed class CodeBytesColumn : IColumn
             return BenchmarkWorkloads.TemplateRender;
         if (method.Contains("TwentyFunc", StringComparison.OrdinalIgnoreCase))
             return BenchmarkWorkloads.TwentyFunctions;
+        if (method.Contains("ForEachArray", StringComparison.OrdinalIgnoreCase) && method.Contains("ArrayScan", StringComparison.OrdinalIgnoreCase))
+            return BenchmarkWorkloads.ClassOrderScan;
         return null;
     }
 }

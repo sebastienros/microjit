@@ -207,4 +207,40 @@ public abstract class JitExpressionVisitor
     /// <summary>Visits a <see cref="JitStoreStructExpression"/>.</summary>
     protected internal virtual JitExpression VisitStoreStruct(JitStoreStructExpression node)
         => node.Update(node.Window, Visit(node.Value)!);
+
+    /// <summary>Visits a <see cref="JitCheckNotNullExpression"/>.</summary>
+    protected internal virtual JitExpression VisitCheckNotNull(JitCheckNotNullExpression node)
+        => node.Update(Visit(node.Target)!);
+
+    /// <summary>Visits a <see cref="JitStringLengthExpression"/>.</summary>
+    protected internal virtual JitExpression VisitStringLength(JitStringLengthExpression node)
+        => node.Update(Visit(node.Target)!);
+
+    /// <summary>Visits a <see cref="JitStringCharExpression"/>.</summary>
+    protected internal virtual JitExpression VisitStringChar(JitStringCharExpression node)
+        => node.Update(Visit(node.Target)!, Visit(node.Index)!);
+
+    /// <summary>Visits a <see cref="JitStringSliceScopeExpression"/>.</summary>
+    protected internal virtual JitExpression VisitStringSliceScope(JitStringSliceScopeExpression node)
+        => node.Update(Visit(node.Target)!, Visit(node.StartIndex)!, Visit(node.Body)!);
+
+    /// <summary>Visits a <see cref="JitArrayLengthExpression"/>.</summary>
+    protected internal virtual JitExpression VisitArrayLength(JitArrayLengthExpression node)
+        => node.Update(Visit(node.Target)!);
+
+    /// <summary>Visits a <see cref="JitArrayGetExpression"/>.</summary>
+    protected internal virtual JitExpression VisitArrayGet(JitArrayGetExpression node)
+        => node.Update(Visit(node.Target)!, Visit(node.Index)!);
+
+    /// <summary>Visits a <see cref="JitArraySetExpression"/>.</summary>
+    protected internal virtual JitExpression VisitArraySet(JitArraySetExpression node)
+        => node.Update(Visit(node.Target)!, Visit(node.Index)!, Visit(node.Value)!);
+
+    /// <summary>Visits a <see cref="JitArraySliceScopeExpression"/>.</summary>
+    protected internal virtual JitExpression VisitArraySliceScope(JitArraySliceScopeExpression node)
+        => node.Update(Visit(node.Target)!, Visit(node.StartIndex)!, Visit(node.Body)!);
+
+    /// <summary>Visits a <see cref="JitForEachArrayExpression"/>.</summary>
+    protected internal virtual JitExpression VisitForEachArray(JitForEachArrayExpression node)
+        => node.Update(Visit(node.Target)!, Visit(node.Body)!);
 }

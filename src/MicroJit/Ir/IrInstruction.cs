@@ -598,6 +598,73 @@ public enum IrOp : byte
 
     /// <summary>Bounds-checked load of an IEEE-754 single from constant data blob <see cref="IrInstruction.Aux"/> at byte offset <see cref="IrInstruction.Src0"/>.</summary>
     DataLoadF32,
+
+    // Cooperative Managed Object Access (ObjPtr, Null-Check, Direct Field Loads/Stores, String/Array Slice Windows)
+
+    /// <summary>Materializes a <see langword="null"/> managed object reference (<see cref="IrType.ObjPtr"/>).</summary>
+    ConstNullObj,
+
+    /// <summary>Reference equality comparison (<c>Src0 == Src1</c>) on two <see cref="IrType.ObjPtr"/> values, yielding <c>1</c> or <c>0</c>.</summary>
+    EqObj,
+
+    /// <summary>Reference inequality comparison (<c>Src0 != Src1</c>) on two <see cref="IrType.ObjPtr"/> values, yielding <c>1</c> or <c>0</c>.</summary>
+    NeObj,
+
+    /// <summary>Branchless <see cref="IrType.ObjPtr"/> conditional select (<c>Src0 != 0 ? Src1 : Src2</c>).</summary>
+    SelectObj,
+
+    /// <summary>Verifies <see cref="IrInstruction.Src0"/> (<see cref="IrType.ObjPtr"/>) is non-null, trapping with <see cref="TrapKind.NullReference"/> if null, and returns the verified non-null <see cref="IrType.ObjPtr"/>.</summary>
+    CheckNotNull,
+
+    /// <summary>Loads an unsigned 8-bit byte from verified non-null object <see cref="IrInstruction.Src0"/> at runtime-probed byte offset <see cref="IrInstruction.Imm"/>.</summary>
+    ObjLoadU8,
+
+    /// <summary>Loads an unsigned 16-bit value / UTF-16 code unit from verified non-null object <see cref="IrInstruction.Src0"/> at byte offset <see cref="IrInstruction.Imm"/>.</summary>
+    ObjLoadU16,
+
+    /// <summary>Loads a 32-bit integer from verified non-null object <see cref="IrInstruction.Src0"/> at byte offset <see cref="IrInstruction.Imm"/>.</summary>
+    ObjLoadI32,
+
+    /// <summary>Loads a 64-bit integer from verified non-null object <see cref="IrInstruction.Src0"/> at byte offset <see cref="IrInstruction.Imm"/>.</summary>
+    ObjLoadI64,
+
+    /// <summary>Loads an IEEE-754 single from verified non-null object <see cref="IrInstruction.Src0"/> at byte offset <see cref="IrInstruction.Imm"/>.</summary>
+    ObjLoadF32,
+
+    /// <summary>Loads an IEEE-754 double from verified non-null object <see cref="IrInstruction.Src0"/> at byte offset <see cref="IrInstruction.Imm"/>.</summary>
+    ObjLoadF64,
+
+    /// <summary>Loads a nested managed object reference (<see cref="IrType.ObjPtr"/>) from verified non-null object <see cref="IrInstruction.Src0"/> at pointer-aligned byte offset <see cref="IrInstruction.Imm"/>.</summary>
+    ObjLoadObj,
+
+    /// <summary>Stores an 8-bit primitive byte (<see cref="IrInstruction.Src1"/>) into verified non-null object <see cref="IrInstruction.Src0"/> at byte offset <see cref="IrInstruction.Imm"/> (no GC write barrier needed).</summary>
+    ObjStoreU8,
+
+    /// <summary>Stores a 16-bit primitive value (<see cref="IrInstruction.Src1"/>) into verified non-null object <see cref="IrInstruction.Src0"/> at byte offset <see cref="IrInstruction.Imm"/>.</summary>
+    ObjStoreU16,
+
+    /// <summary>Stores a 32-bit primitive integer (<see cref="IrInstruction.Src1"/>) into verified non-null object <see cref="IrInstruction.Src0"/> at byte offset <see cref="IrInstruction.Imm"/>.</summary>
+    ObjStoreI32,
+
+    /// <summary>Stores a 64-bit primitive integer (<see cref="IrInstruction.Src1"/>) into verified non-null object <see cref="IrInstruction.Src0"/> at byte offset <see cref="IrInstruction.Imm"/>.</summary>
+    ObjStoreI64,
+
+    /// <summary>Stores a 32-bit IEEE-754 single (<see cref="IrInstruction.Src1"/>) into verified non-null object <see cref="IrInstruction.Src0"/> at byte offset <see cref="IrInstruction.Imm"/>.</summary>
+    ObjStoreF32,
+
+    /// <summary>Stores a 64-bit IEEE-754 double (<see cref="IrInstruction.Src1"/>) into verified non-null object <see cref="IrInstruction.Src0"/> at byte offset <see cref="IrInstruction.Imm"/>.</summary>
+    ObjStoreF64,
+
+    /// <summary>
+    /// Validates a contiguous slice of <see cref="IrInstruction.Aux"/> elements starting at index <see cref="IrInstruction.Src1"/> inside
+    /// a verified non-null <see cref="string"/> or <c>T[]</c> object <see cref="IrInstruction.Src0"/> (with runtime-measured
+    /// <c>lengthOffset</c>/<c>dataOffset</c> packed in <see cref="IrInstruction.Imm"/> and element size/flags packed in <see cref="IrInstruction.Src2"/>),
+    /// returning a statically-bounded <see cref="ValWindow"/> (<see cref="IrType.Ptr"/>).
+    /// </summary>
+    ObjSliceWindow,
+
+    /// <summary>Zero-bounds-check load of a managed object reference (<see cref="IrType.ObjPtr"/>) from a reference-array <see cref="ObjSliceWindow"/> (<see cref="IrInstruction.Src0"/>) at pointer-aligned byte offset <see cref="IrInstruction.Imm"/>.</summary>
+    WindowLoadObj,
 }
 
 /// <summary>

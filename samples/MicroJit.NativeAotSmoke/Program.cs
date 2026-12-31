@@ -604,6 +604,94 @@ static void Require(bool condition, string message)
     Console.WriteLine("  [PASS] Zero-reflection struct accessors (LayoutKind.Auto), ForEachStruct (0 B alloc), and physical promotion (DirectF64 + SIMD)");
 }
 
+// 14. Phase 2: Zero-reflection Class, Nested ObjectRef, String & Array Accessors in Cooperative-GC NativeAOT
+{
+    Require(ClrObjectLayout.ObjectDataOffset == IntPtr.Size, $"Unexpected ObjectDataOffset {ClrObjectLayout.ObjectDataOffset}");
+    Require(ClrObjectLayout.StringLengthOffset >= ClrObjectLayout.ObjectDataOffset, "Invalid StringLengthOffset");
+    Require(ClrObjectLayout.StringFirstCharOffset > ClrObjectLayout.StringLengthOffset, "Invalid StringFirstCharOffset");
+
+    var fCustName = JitField.Class((SmokeCustomerClass c) => ref SmokeClassAccessors.CustomerName(c), "Name");
+    var fCustTier = JitField.Class((SmokeCustomerClass c) => ref c.Tier, "Tier");
+    var fOrdCust = JitField.Class((SmokeOrderClass o) => ref o.Customer, "Customer");
+    var fOrdPrice = JitField.Class((SmokeOrderClass o) => ref o.UnitPrice, "UnitPrice");
+    var fOrdQty = JitField.Class((SmokeOrderClass o) => ref o.Quantity, "Quantity");
+    var fOrdTax = JitField.Class((SmokeOrderClass o) => ref o.IsTaxable, "IsTaxable");
+
+    // 14a. ForEachArray<SmokeOrderClass> + nested ObjectRef + StringLength/StringChar + 0-byte steady-state allocations
+    var arrParam = JitExpression.Parameter<SmokeOrderClass[]>("orders");
+    var total = JitExpression.Variable<double>("total");
+    var custVar = JitExpression.Variable<SmokeCustomerClass>("cust");
+    var nameVar = JitExpression.Variable<string>("name");
+    var scanExpr = JitExpression.Func<SmokeOrderClass[], double>(
+        JitExpression.Block(
+            [total],
+            JitExpression.ForEachArray<SmokeOrderClass>(arrParam, ord =>
+                JitExpression.Block(
+                    [custVar, nameVar],
+                    JitExpression.Assign(custVar, JitExpression.Field(ord, fOrdCust)),
+                    JitExpression.Assign(nameVar, JitExpression.Field(custVar, fCustName)),
+                    JitExpression.AddAssign(
+                        total,
+                        JitExpression.Field(ord, fOrdPrice)
+                        * JitExpression.Convert(JitExpression.Field(ord, fOrdQty), JitType.Double)
+                        * JitExpression.Condition(JitExpression.Field(ord, fOrdTax), 1.08, 1.0)
+                        + JitExpression.Convert(JitExpression.Field(custVar, fCustTier) + JitExpression.StringLength(nameVar) + JitExpression.StringChar(nameVar, 0), JitType.Double)))),
+            total),
+        arrParam, "smoke_class_scan");
+
+    var orders = new SmokeOrderClass[64];
+    double expectedTotal = 0.0;
+    for (int i = 0; i < orders.Length; i++)
+    {
+        var cust = new SmokeCustomerClass { Name = (i & 1) == 0 ? "Alice" : "Sebastien", Tier = (SmokeTier)(i % 3) };
+        double price = 15.0 + (i % 5) * 2.5;
+        int qty = 1 + (i % 4);
+        bool tax = (i % 3) != 0;
+        orders[i] = new SmokeOrderClass { Customer = cust, UnitPrice = price, Quantity = qty, IsTaxable = tax };
+        expectedTotal += price * qty * (tax ? 1.08 : 1.0) + (int)cust.Tier + cust.Name.Length + cust.Name[0];
+    }
+
+    using (var compiledScan = scanExpr.Compile(new JitCompileOptions { Backend = JitBackendKind.NativeJit, Optimization = OptimizationLevel.O2 }))
+    {
+        Require(compiledScan.UsesDirectObjectAbi, "Expected direct object ABI for SmokeOrderClass[] scan");
+        var fn = compiledScan.Delegate;
+        double warm = fn(orders);
+        Require(Math.Abs(warm - expectedTotal) < 1e-9, $"Expected class scan {expectedTotal}, got {warm}");
+
+        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+        double sumCheck = 0.0;
+        for (int i = 0; i < 1000; i++)
+            sumCheck += fn(orders);
+        long allocAfter = GC.GetAllocatedBytesForCurrentThread();
+        Require(allocAfter - allocBefore == 0, $"Expected 0 bytes allocated across 1000 class-array invocations, got {allocAfter - allocBefore} B");
+        Require(Math.Abs(sumCheck - expectedTotal * 1000.0) < 1e-5, "Steady-state class scan sum mismatch");
+
+        bool gotNullTrap = false;
+        try { _ = fn(null!); }
+        catch (JitTrapException ex) when (ex.Trap == TrapKind.NullReference) { gotNullTrap = true; }
+        Require(gotNullTrap, "Expected TrapKind.NullReference on null SmokeOrderClass[]");
+    }
+
+    // 14b. Direct primitive field mutation + ObjPtr return under NativeAOT
+    var ordParam = JitExpression.Parameter<SmokeOrderClass>("ord");
+    var mutateAndReturnCust = JitExpression.Func<SmokeOrderClass, SmokeCustomerClass>(
+        JitExpression.Block(
+            JitExpression.PreIncrementAssign(JitExpression.Field(ordParam, fOrdQty)),
+            JitExpression.Field(ordParam, fOrdCust)),
+        ordParam, "smoke_obj_return");
+
+    using (var compiledRet = mutateAndReturnCust.Compile(new JitCompileOptions { Backend = JitBackendKind.NativeJit, Optimization = OptimizationLevel.O2 }))
+    {
+        var sampleOrder = orders[0];
+        int prevQty = sampleOrder.Quantity;
+        var returnedCust = compiledRet.Delegate(sampleOrder);
+        Require(ReferenceEquals(returnedCust, sampleOrder.Customer), "Expected returned ObjPtr to be identical Customer instance");
+        Require(sampleOrder.Quantity == prevQty + 1, "Expected mutated Quantity on SmokeOrderClass");
+    }
+
+    Console.WriteLine("  [PASS] Phase 2 class/nested-ObjectRef/string/T[] accessors ([UnsafeAccessor], 0 B alloc, ObjPtr return, NullReference trap) in NativeAOT");
+}
+
 Console.WriteLine("=== ALL NATIVEAOT CHECKS PASSED! ===");
 
 sealed record SmokeOrder(string Customer, double UnitPrice, int Quantity);
@@ -623,4 +711,24 @@ struct SmokeVec2
 {
     public double X;
     public double Y;
+}
+
+sealed class SmokeCustomerClass
+{
+    public string Name { get; set; } = string.Empty;
+    public SmokeTier Tier;
+}
+
+sealed class SmokeOrderClass
+{
+    public SmokeCustomerClass Customer = null!;
+    public double UnitPrice;
+    public int Quantity;
+    public bool IsTaxable;
+}
+
+static class SmokeClassAccessors
+{
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "<Name>k__BackingField")]
+    public static extern ref string CustomerName(SmokeCustomerClass c);
 }

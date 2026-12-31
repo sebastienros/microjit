@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Text;
+using MicroJit.Runtime;
 
 namespace MicroJit.Ir;
 
@@ -40,7 +41,7 @@ public sealed class IrVerificationException : Exception
 /// <remarks>
 /// Guarantees SSA value defined-before-use, operand type safety, valid label and switch targets,
 /// static <see cref="ValWindow"/> bounds and writability, exact CFG dominance of window definitions,
-/// and proper block termination on every control-flow path.
+/// non-null verification for cooperative managed object accesses, and proper block termination on every control-flow path.
 /// </remarks>
 /// <example>
 /// <code language="csharp">
@@ -59,9 +60,84 @@ public static class IrVerifier
     {
         ArgumentNullException.ThrowIfNull(module);
 
-        for (int f = 0; f < module.Functions.Length; f++)
+        for (int h = 0; h < module.ExpectedHelpers.Length; h++)
         {
-            VerifyFunction(module, module.Functions[f]);
+            var sig = module.ExpectedHelpers[h];
+            if (sig.ReturnType == IrType.ObjPtr)
+                throw new IrVerificationException("<module>", -1, $"Helper #{h} cannot return IrType.ObjPtr.");
+            for (int p = 0; p < sig.Parameters.Length; p++)
+            {
+                if (sig.Parameters[p] == IrType.ObjPtr)
+                    throw new IrVerificationException("<module>", -1, $"Helper #{h} parameter {p} cannot be IrType.ObjPtr.");
+            }
+        }
+
+        int fnCount = module.Functions.Length;
+        bool[]? usesObjPtr = null;
+        bool[]? callsHelper = null;
+        bool anyObjPtr = false;
+        bool anyHelperCall = false;
+
+        for (int f = 0; f < fnCount; f++)
+        {
+            VerifyFunction(module, module.Functions[f], out bool fnUsesObj, out bool fnCallsHelper);
+            if (fnUsesObj)
+            {
+                usesObjPtr ??= new bool[fnCount];
+                usesObjPtr[f] = true;
+                anyObjPtr = true;
+            }
+            if (fnCallsHelper)
+            {
+                callsHelper ??= new bool[fnCount];
+                callsHelper[f] = true;
+                anyHelperCall = true;
+            }
+        }
+
+        // Cooperative GC soundness: no function may transitively combine managed object pointers (ObjPtr)
+        // with managed host helper callbacks (CallHelper), which could trigger a moving GC while raw
+        // object pointers are live in native registers or stack slots.
+        if (anyObjPtr && anyHelperCall)
+        {
+            bool changed = true;
+            while (changed)
+            {
+                changed = false;
+                for (int f = 0; f < fnCount; f++)
+                {
+                    var instrs = module.Functions[f].Instructions;
+                    for (int i = 0; i < instrs.Length; i++)
+                    {
+                        var op = instrs[i].Op;
+                        if (op is IrOp.CallLocal or IrOp.TailCallLocal)
+                        {
+                            int callee = instrs[i].Aux;
+                            if (usesObjPtr![callee] && !usesObjPtr[f])
+                            {
+                                usesObjPtr[f] = true;
+                                changed = true;
+                            }
+                            if (callsHelper![callee] && !callsHelper[f])
+                            {
+                                callsHelper[f] = true;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (int f = 0; f < fnCount; f++)
+            {
+                if (usesObjPtr![f] && callsHelper![f])
+                {
+                    throw new IrVerificationException(
+                        module.Functions[f].Name,
+                        -1,
+                        "Function transitively combines cooperative managed object operations (ObjPtr) with managed host helper callbacks (CallHelper), which is unsafe under moving GC.");
+                }
+            }
         }
     }
 
@@ -156,6 +232,31 @@ public static class IrVerifier
             throw new IrVerificationException(fn.Name, idx, $"Window v{winId} is read-only and cannot be written to.");
         if (constOffset < 0 || width > windowByteLen[winId] || constOffset > windowByteLen[winId] - width)
             throw new IrVerificationException(fn.Name, idx, $"Window v{winId} access [{constOffset}..{constOffset} + {width}) exceeds verified window length {windowByteLen[winId]}.");
+    }
+
+    private static void ExpectNonNullObj(
+        IrFunction fn,
+        IrInstruction[] instrs,
+        ReadOnlySpan<int> labelMarks,
+        ReadOnlySpan<int> valDefIdx,
+        ReadOnlySpan<int> labelPrefix,
+        ref DominanceState dom,
+        bool[]? objNonNull,
+        int objId,
+        int idx)
+    {
+        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, objId, IrType.ObjPtr, idx);
+        if (objNonNull == null || !objNonNull[objId])
+            throw new IrVerificationException(fn.Name, idx, $"Object reference v{objId} must be checked by a dominating CheckNotNull before dereferencing.");
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ExpectObjOffset(IrFunction fn, long offset, bool requireRefAligned, int idx)
+    {
+        if (offset < ClrObjectLayout.ObjectDataOffset || offset > ClrObjectLayout.MaxObjectFieldOffset)
+            throw new IrVerificationException(fn.Name, idx, $"Object field offset {offset} must be in [{ClrObjectLayout.ObjectDataOffset}..{ClrObjectLayout.MaxObjectFieldOffset}].");
+        if (requireRefAligned && (offset % ClrObjectLayout.ReferenceSize) != 0)
+            throw new IrVerificationException(fn.Name, idx, $"Object reference field offset {offset} must be aligned to {ClrObjectLayout.ReferenceSize} bytes.");
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -677,19 +778,28 @@ public static class IrVerifier
         }
     }
 
-    private static void VerifyFunction(IrModule module, IrFunction fn)
+    private static void VerifyFunction(IrModule module, IrFunction fn, out bool usesObjPtr, out bool callsHelper)
     {
+        usesObjPtr = fn.Signature.ReturnType == IrType.ObjPtr;
+        callsHelper = false;
+
         if (fn.Signature.ReturnType == IrType.Ptr)
             throw new IrVerificationException(fn.Name, -1, "Function return type cannot be Ptr.");
         for (int p = 0; p < fn.Signature.Parameters.Length; p++)
         {
-            if (fn.Signature.Parameters[p] is IrType.Void or IrType.Ptr)
-                throw new IrVerificationException(fn.Name, -1, $"Parameter {p} cannot be {fn.Signature.Parameters[p]}.");
+            var pt = fn.Signature.Parameters[p];
+            if (pt is IrType.Void or IrType.Ptr)
+                throw new IrVerificationException(fn.Name, -1, $"Parameter {p} cannot be {pt}.");
+            if (pt == IrType.ObjPtr)
+                usesObjPtr = true;
         }
         for (int loc = 0; loc < fn.Locals.Length; loc++)
         {
-            if (fn.Locals[loc] is IrType.Void or IrType.Ptr)
-                throw new IrVerificationException(fn.Name, -1, $"Local {loc} cannot be {fn.Locals[loc]}.");
+            var lt = fn.Locals[loc];
+            if (lt is IrType.Void or IrType.Ptr)
+                throw new IrVerificationException(fn.Name, -1, $"Local {loc} cannot be {lt}.");
+            if (lt == IrType.ObjPtr)
+                usesObjPtr = true;
         }
 
         var instrs = fn.Instructions;
@@ -768,9 +878,11 @@ public static class IrVerifier
                 }
             }
 
-            // Window metadata for statically verified hoisted slices
+            // Window & non-null object metadata for statically verified hoisted slices and field accesses
             int[]? windowByteLen = null;
             bool[]? windowWritable = null;
+            bool[]? windowAllowsObjLoad = null;
+            bool[]? objNonNull = null;
 
             // Pass 2: validate operands, types, data/helper/func IDs
             for (int i = 0; i < instrs.Length; i++)
@@ -794,6 +906,14 @@ public static class IrVerifier
                     case IrOp.ConstI64:
                     case IrOp.ConstF32:
                     case IrOp.ConstF64:
+                        break;
+
+                    case IrOp.ConstNullObj:
+                        usesObjPtr = true;
+                        if (ins.Dest < 0 || ins.ResultType != IrType.ObjPtr)
+                            throw new IrVerificationException(fn.Name, i, "ConstNullObj must define an ObjPtr value.");
+                        if (ins.Imm != 0)
+                            throw new IrVerificationException(fn.Name, i, "ConstNullObj immediate must be 0.");
                         break;
 
                     case IrOp.Arg:
@@ -897,6 +1017,15 @@ public static class IrVerifier
                         ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.F64, i);
                         break;
 
+                    case IrOp.EqObj:
+                    case IrOp.NeObj:
+                        usesObjPtr = true;
+                        if (ins.Dest < 0 || ins.ResultType != IrType.I32)
+                            throw new IrVerificationException(fn.Name, i, $"{ins.Op} must define an I32 value.");
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.ObjPtr, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.ObjPtr, i);
+                        break;
+
                     case IrOp.SelectI32:
                         ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.I32, i);
                         ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.I32, i);
@@ -917,6 +1046,149 @@ public static class IrVerifier
                         ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.F64, i);
                         ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src2, IrType.F64, i);
                         break;
+                    case IrOp.SelectObj:
+                        usesObjPtr = true;
+                        if (ins.Dest < 0 || ins.ResultType != IrType.ObjPtr)
+                            throw new IrVerificationException(fn.Name, i, "SelectObj must define an ObjPtr value.");
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.I32, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.ObjPtr, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src2, IrType.ObjPtr, i);
+                        break;
+
+                    case IrOp.CheckNotNull:
+                        usesObjPtr = true;
+                        if (ins.Dest < 0 || ins.ResultType != IrType.ObjPtr)
+                            throw new IrVerificationException(fn.Name, i, "CheckNotNull must define an ObjPtr value.");
+                        if ((uint)ins.Dest >= (uint)valCount)
+                            throw new IrVerificationException(fn.Name, i, $"Dest v{ins.Dest} out of range.");
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src0, IrType.ObjPtr, i);
+                        objNonNull ??= new bool[valCount];
+                        objNonNull[ins.Dest] = true;
+                        break;
+
+                    case IrOp.ObjLoadU8:
+                    case IrOp.ObjLoadU16:
+                    case IrOp.ObjLoadI32:
+                        usesObjPtr = true;
+                        if (ins.Dest < 0 || ins.ResultType != IrType.I32)
+                            throw new IrVerificationException(fn.Name, i, $"{ins.Op} must define an I32 value.");
+                        ExpectNonNullObj(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, objNonNull, ins.Src0, i);
+                        ExpectObjOffset(fn, ins.Imm, requireRefAligned: false, i);
+                        break;
+
+                    case IrOp.ObjLoadI64:
+                        usesObjPtr = true;
+                        if (ins.Dest < 0 || ins.ResultType != IrType.I64)
+                            throw new IrVerificationException(fn.Name, i, "ObjLoadI64 must define an I64 value.");
+                        ExpectNonNullObj(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, objNonNull, ins.Src0, i);
+                        ExpectObjOffset(fn, ins.Imm, requireRefAligned: false, i);
+                        break;
+
+                    case IrOp.ObjLoadF32:
+                        usesObjPtr = true;
+                        if (ins.Dest < 0 || ins.ResultType != IrType.F32)
+                            throw new IrVerificationException(fn.Name, i, "ObjLoadF32 must define an F32 value.");
+                        ExpectNonNullObj(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, objNonNull, ins.Src0, i);
+                        ExpectObjOffset(fn, ins.Imm, requireRefAligned: false, i);
+                        break;
+
+                    case IrOp.ObjLoadF64:
+                        usesObjPtr = true;
+                        if (ins.Dest < 0 || ins.ResultType != IrType.F64)
+                            throw new IrVerificationException(fn.Name, i, "ObjLoadF64 must define an F64 value.");
+                        ExpectNonNullObj(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, objNonNull, ins.Src0, i);
+                        ExpectObjOffset(fn, ins.Imm, requireRefAligned: false, i);
+                        break;
+
+                    case IrOp.ObjLoadObj:
+                        usesObjPtr = true;
+                        if (ins.Dest < 0 || ins.ResultType != IrType.ObjPtr)
+                            throw new IrVerificationException(fn.Name, i, "ObjLoadObj must define an ObjPtr value.");
+                        ExpectNonNullObj(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, objNonNull, ins.Src0, i);
+                        ExpectObjOffset(fn, ins.Imm, requireRefAligned: true, i);
+                        break;
+
+                    case IrOp.ObjStoreU8:
+                    case IrOp.ObjStoreU16:
+                    case IrOp.ObjStoreI32:
+                        usesObjPtr = true;
+                        if (ins.Dest != -1 || ins.ResultType != IrType.Void)
+                            throw new IrVerificationException(fn.Name, i, $"{ins.Op} must have Void result type and Dest = -1.");
+                        ExpectNonNullObj(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, objNonNull, ins.Src0, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.I32, i);
+                        ExpectObjOffset(fn, ins.Imm, requireRefAligned: false, i);
+                        break;
+
+                    case IrOp.ObjStoreI64:
+                        usesObjPtr = true;
+                        if (ins.Dest != -1 || ins.ResultType != IrType.Void)
+                            throw new IrVerificationException(fn.Name, i, "ObjStoreI64 must have Void result type and Dest = -1.");
+                        ExpectNonNullObj(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, objNonNull, ins.Src0, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.I64, i);
+                        ExpectObjOffset(fn, ins.Imm, requireRefAligned: false, i);
+                        break;
+
+                    case IrOp.ObjStoreF32:
+                        usesObjPtr = true;
+                        if (ins.Dest != -1 || ins.ResultType != IrType.Void)
+                            throw new IrVerificationException(fn.Name, i, "ObjStoreF32 must have Void result type and Dest = -1.");
+                        ExpectNonNullObj(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, objNonNull, ins.Src0, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.F32, i);
+                        ExpectObjOffset(fn, ins.Imm, requireRefAligned: false, i);
+                        break;
+
+                    case IrOp.ObjStoreF64:
+                        usesObjPtr = true;
+                        if (ins.Dest != -1 || ins.ResultType != IrType.Void)
+                            throw new IrVerificationException(fn.Name, i, "ObjStoreF64 must have Void result type and Dest = -1.");
+                        ExpectNonNullObj(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, objNonNull, ins.Src0, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.F64, i);
+                        ExpectObjOffset(fn, ins.Imm, requireRefAligned: false, i);
+                        break;
+
+                    case IrOp.ObjSliceWindow:
+                    {
+                        usesObjPtr = true;
+                        if (ins.Dest < 0 || ins.ResultType != IrType.Ptr)
+                            throw new IrVerificationException(fn.Name, i, "ObjSliceWindow must define a Ptr value.");
+                        if ((uint)ins.Dest >= (uint)valCount)
+                            throw new IrVerificationException(fn.Name, i, $"Dest v{ins.Dest} out of range.");
+                        ExpectNonNullObj(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, objNonNull, ins.Src0, i);
+                        ExpectVal(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, ins.Src1, IrType.I32, i);
+
+                        int sliceCount = ins.Aux;
+                        if (sliceCount <= 0)
+                            throw new IrVerificationException(fn.Name, i, $"ObjSliceWindow slice count {sliceCount} must be > 0.");
+
+                        ClrObjectLayout.UnpackSliceMeta(ins.Src2, out int elemSize, out bool writable, out bool allowObjLoad);
+                        if (elemSize <= 0 || elemSize > ClrObjectLayout.MaxObjectFieldOffset)
+                            throw new IrVerificationException(fn.Name, i, $"ObjSliceWindow element size {elemSize} is out of range.");
+                        if (writable && allowObjLoad)
+                            throw new IrVerificationException(fn.Name, i, "ObjSliceWindow cannot be both writable and allowObjLoad (reference-array writes require GC write barriers).");
+                        if (allowObjLoad && elemSize != ClrObjectLayout.ReferenceSize)
+                            throw new IrVerificationException(fn.Name, i, $"ObjSliceWindow with allowObjLoad requires element size {ClrObjectLayout.ReferenceSize}, got {elemSize}.");
+
+                        ClrObjectLayout.UnpackSliceOffsets(ins.Imm, out int lengthOffset, out int dataOffset);
+                        ExpectObjOffset(fn, lengthOffset, requireRefAligned: false, i);
+                        ExpectObjOffset(fn, dataOffset, requireRefAligned: allowObjLoad, i);
+                        if (dataOffset < lengthOffset + sizeof(int))
+                            throw new IrVerificationException(fn.Name, i, $"ObjSliceWindow dataOffset {dataOffset} must be >= lengthOffset + 4 ({lengthOffset + 4}).");
+
+                        long byteLen64 = (long)sliceCount * elemSize;
+                        if (byteLen64 <= 0 || byteLen64 > int.MaxValue)
+                            throw new IrVerificationException(fn.Name, i, $"ObjSliceWindow byte length {byteLen64} must be in [1..Int32.MaxValue].");
+
+                        windowByteLen ??= new int[valCount];
+                        windowWritable ??= new bool[valCount];
+                        windowByteLen[ins.Dest] = (int)byteLen64;
+                        windowWritable[ins.Dest] = writable;
+                        if (allowObjLoad)
+                        {
+                            windowAllowsObjLoad ??= new bool[valCount];
+                            windowAllowsObjLoad[ins.Dest] = true;
+                        }
+                        break;
+                    }
 
                     case IrOp.BufLen:
                         if (ins.Aux < 0) throw new IrVerificationException(fn.Name, i, "Negative BufferId.");
@@ -982,6 +1254,16 @@ public static class IrVerifier
                     case IrOp.WindowLoadI64:
                     case IrOp.WindowLoadF64:
                         ExpectWindow(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, windowByteLen, windowWritable, ins.Src0, ins.Imm, 8, requireWritable: false, i);
+                        break;
+                    case IrOp.WindowLoadObj:
+                        usesObjPtr = true;
+                        if (ins.Dest < 0 || ins.ResultType != IrType.ObjPtr)
+                            throw new IrVerificationException(fn.Name, i, "WindowLoadObj must define an ObjPtr value.");
+                        ExpectWindow(fn, instrs, labelMarks, valDefIdx, labelPrefix, ref dom, windowByteLen, windowWritable, ins.Src0, ins.Imm, ClrObjectLayout.ReferenceSize, requireWritable: false, i);
+                        if (windowAllowsObjLoad == null || !windowAllowsObjLoad[ins.Src0])
+                            throw new IrVerificationException(fn.Name, i, $"Window v{ins.Src0} does not permit WindowLoadObj (requires a read-only reference-array ObjSliceWindow).");
+                        if ((ins.Imm % ClrObjectLayout.ReferenceSize) != 0)
+                            throw new IrVerificationException(fn.Name, i, $"WindowLoadObj offset {ins.Imm} must be aligned to {ClrObjectLayout.ReferenceSize} bytes.");
                         break;
 
                     case IrOp.WindowStoreU8:
@@ -1110,6 +1392,7 @@ public static class IrVerifier
 
                     case IrOp.CallHelper:
                     {
+                        callsHelper = true;
                         if ((uint)ins.Aux >= (uint)module.ExpectedHelpers.Length)
                             throw new IrVerificationException(fn.Name, i, $"Invalid HelperId {ins.Aux}.");
                         var sig = module.ExpectedHelpers[ins.Aux];
@@ -1203,6 +1486,8 @@ public static class IrVerifier
                     sb.Append($" {BitConverter.Int32BitsToSingle((int)ins.Imm):G9}");
                 else if (ins.Op is IrOp.ConstI32 or IrOp.ConstI64 or IrOp.CheckFuel)
                     sb.Append($" {ins.Imm}");
+                else if (ins.Op == IrOp.ConstNullObj)
+                    sb.Append(" null");
                 else if (ins.Op == IrOp.Trap)
                     sb.Append($" {(TrapKind)ins.Imm}");
                 else if (ins.Op == IrOp.Jump)
@@ -1217,9 +1502,17 @@ public static class IrVerifier
                     sb.Append($" #{ins.Src0}");
                 else if (ins.Op == IrOp.CheckBufWindow)
                     sb.Append($" buf{ins.Aux}, v{ins.Src0}, len={ins.Imm}{(ins.Src1 != 0 ? ", rw" : "")}");
-                else if (ins.Op is IrOp.WindowLoadU8 or IrOp.WindowLoadU16 or IrOp.WindowLoadI32 or IrOp.WindowLoadI64 or IrOp.WindowLoadF32 or IrOp.WindowLoadF64)
+                else if (ins.Op == IrOp.ObjSliceWindow)
+                {
+                    ClrObjectLayout.UnpackSliceOffsets(ins.Imm, out int lenOff, out int dataOff);
+                    ClrObjectLayout.UnpackSliceMeta(ins.Src2, out int elemSize, out bool rw, out bool objLoad);
+                    sb.Append($" v{ins.Src0}[v{ins.Src1}..+{ins.Aux}], lenOff={lenOff}, dataOff={dataOff}, elemSize={elemSize}{(rw ? ", rw" : "")}{(objLoad ? ", obj" : "")}");
+                }
+                else if (ins.Op is IrOp.WindowLoadU8 or IrOp.WindowLoadU16 or IrOp.WindowLoadI32 or IrOp.WindowLoadI64 or IrOp.WindowLoadF32 or IrOp.WindowLoadF64 or IrOp.WindowLoadObj
+                    or IrOp.ObjLoadU8 or IrOp.ObjLoadU16 or IrOp.ObjLoadI32 or IrOp.ObjLoadI64 or IrOp.ObjLoadF32 or IrOp.ObjLoadF64 or IrOp.ObjLoadObj)
                     sb.Append($" v{ins.Src0} + {ins.Imm}");
-                else if (ins.Op is IrOp.WindowStoreU8 or IrOp.WindowStoreU16 or IrOp.WindowStoreI32 or IrOp.WindowStoreI64 or IrOp.WindowStoreF32 or IrOp.WindowStoreF64)
+                else if (ins.Op is IrOp.WindowStoreU8 or IrOp.WindowStoreU16 or IrOp.WindowStoreI32 or IrOp.WindowStoreI64 or IrOp.WindowStoreF32 or IrOp.WindowStoreF64
+                    or IrOp.ObjStoreU8 or IrOp.ObjStoreU16 or IrOp.ObjStoreI32 or IrOp.ObjStoreI64 or IrOp.ObjStoreF32 or IrOp.ObjStoreF64)
                     sb.Append($" v{ins.Src0} + {ins.Imm}, v{ins.Src1}");
                 else if (ins.Op is IrOp.CallLocal or IrOp.TailCallLocal or IrOp.CallHelper)
                 {

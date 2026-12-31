@@ -31,6 +31,13 @@ public enum IrType : byte
 
     /// <summary>32-bit IEEE-754 single-precision floating-point number.</summary>
     F32 = 5,
+
+    /// <summary>
+    /// Unforgeable reference to a managed .NET heap object (<c>class</c>, <see cref="string"/>, or <c>T[]</c>)
+    /// accessed within a cooperative no-GC execution region (or GC-tracked reference in the IR interpreter).
+    /// Cannot be forged from integers or used in arithmetic; must pass <see cref="IrOp.CheckNotNull"/> before dereferencing.
+    /// </summary>
+    ObjPtr = 6,
 }
 
 /// <summary>
@@ -76,6 +83,9 @@ public enum TrapKind : int
 
     /// <summary>Control flow reached an unreachable point.</summary>
     Unreachable = 12,
+
+    /// <summary>Attempted to dereference a <see langword="null"/> managed object reference (<see cref="IrOp.CheckNotNull"/>).</summary>
+    NullReference = 13,
 }
 
 /// <summary>
@@ -154,8 +164,22 @@ public readonly record struct ValF64(int Id, int FunctionId)
 }
 
 /// <summary>
-/// Strongly-typed handle to a bounds-checked buffer slice whose base address and byte length
-/// were verified once by <see cref="IrFunctionBuilder.CheckBufWindow"/>.
+/// Strongly-typed handle to an <see cref="IrType.ObjPtr"/> SSA-like IR value within a function.
+/// </summary>
+/// <param name="Id">Zero-based value identifier within the owning function.</param>
+/// <param name="FunctionId">Identifier of the <see cref="IrFunction"/> that defines this value.</param>
+public readonly record struct ValObj(int Id, int FunctionId)
+{
+    /// <summary>Converts this typed handle into a tagged <see cref="IrValue"/> for generic call APIs.</summary>
+    public IrValue AsValue() => new(Id, FunctionId, IrType.ObjPtr);
+
+    /// <inheritdoc />
+    public override string ToString() => $"v{Id}:obj";
+}
+
+/// <summary>
+/// Strongly-typed handle to a bounds-checked buffer or managed object slice whose base address and byte length
+/// were verified once by <see cref="IrFunctionBuilder.CheckBufWindow"/> or <see cref="IrFunctionBuilder.ObjSliceWindow"/>.
 /// </summary>
 /// <param name="Id">Zero-based value identifier within the owning function.</param>
 /// <param name="FunctionId">Identifier of the <see cref="IrFunction"/> that defines this window.</param>
@@ -232,6 +256,17 @@ public readonly record struct LocalF64(int Index, int FunctionId)
 {
     /// <inheritdoc />
     public override string ToString() => $"loc{Index}:f64";
+}
+
+/// <summary>
+/// Strongly-typed handle to a mutable <see cref="IrType.ObjPtr"/> local variable declared via <see cref="IrFunctionBuilder.DeclareLocalObj"/>.
+/// </summary>
+/// <param name="Index">Zero-based local slot index within the owning function.</param>
+/// <param name="FunctionId">Identifier of the owning <see cref="IrFunction"/>.</param>
+public readonly record struct LocalObj(int Index, int FunctionId)
+{
+    /// <inheritdoc />
+    public override string ToString() => $"loc{Index}:obj";
 }
 
 /// <summary>

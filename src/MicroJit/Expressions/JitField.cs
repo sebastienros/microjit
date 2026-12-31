@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Runtime.CompilerServices;
+using MicroJit.Runtime;
 
 namespace MicroJit.Expressions;
 
@@ -34,6 +35,9 @@ public enum JitFieldStorageKind : byte
 
     /// <summary>8-byte IEEE-754 double-precision floating-point value (<see cref="double"/>); maps to <see cref="JitType.Double"/>.</summary>
     Double = 8,
+
+    /// <summary>Pointer-sized managed object reference (<c>class</c>, <see cref="string"/>, <c>T[]</c>, or <c>interface</c>); maps to <see cref="JitType.Object"/>.</summary>
+    ObjectRef = 9,
 }
 
 /// <summary>
@@ -61,17 +65,43 @@ public delegate ref readonly TField ReadOnlyStructFieldRef<TStruct, TField>(in T
     where TField : unmanaged;
 
 /// <summary>
-/// Zero-reflection, NativeAOT-safe descriptor capturing the exact runtime memory offset and scalar storage
-/// representation of a .NET field for direct native lowering in <see cref="JitExpression"/> trees.
+/// Ref-returning delegate selecting a mutable instance field (scalar, enum, or nested object reference) of a
+/// managed reference type <typeparamref name="TClass"/> with zero reflection (100% NativeAOT-compatible).
+/// </summary>
+/// <typeparam name="TClass">The owning reference type (<c>class</c>).</typeparam>
+/// <typeparam name="TField">The field type (primitive scalar, enum, or reference type).</typeparam>
+/// <param name="instance">A sample <typeparamref name="TClass"/> instance.</param>
+/// <returns>A managed reference to the target field inside <paramref name="instance"/>.</returns>
+public delegate ref TField ClassFieldRef<TClass, TField>(TClass instance)
+    where TClass : class;
+
+/// <summary>
+/// Read-only ref-returning delegate selecting a <c>readonly</c> instance field (scalar, enum, or nested object reference)
+/// of a managed reference type <typeparamref name="TClass"/> with zero reflection (100% NativeAOT-compatible).
+/// </summary>
+/// <typeparam name="TClass">The owning reference type (<c>class</c>).</typeparam>
+/// <typeparam name="TField">The field type (primitive scalar, enum, or reference type).</typeparam>
+/// <param name="instance">A sample <typeparamref name="TClass"/> instance.</param>
+/// <returns>A read-only managed reference to the target field inside <paramref name="instance"/>.</returns>
+public delegate ref readonly TField ReadOnlyClassFieldRef<TClass, TField>(TClass instance)
+    where TClass : class;
+
+/// <summary>
+/// Zero-reflection, NativeAOT-safe descriptor capturing the exact runtime memory offset and storage
+/// representation of a .NET struct or class field for direct native lowering in <see cref="JitExpression"/> trees.
 /// </summary>
 /// <remarks>
 /// <para>
 /// Field offsets are probed once via <c>Unsafe.ByteOffset</c> against
-/// a sample instance, accurately honoring <c>LayoutKind.Auto</c>, <c>LayoutKind.Sequential</c>,
-/// <c>LayoutKind.Explicit</c>, nested structs, and alignment padding on both CoreCLR and NativeAOT.
+/// sample instances, accurately honoring <c>LayoutKind.Auto</c>, <c>LayoutKind.Sequential</c>,
+/// <c>LayoutKind.Explicit</c>, inheritance, nested structs, and alignment padding on both CoreCLR and NativeAOT.
+/// For class fields, <see cref="ByteOffset"/> is measured from the managed object reference address
+/// (<c>MethodTable*</c> / <c>EEType*</c> at offset <c>0</c>).
 /// </para>
 /// <para>
 /// Cache <see cref="JitField"/> instances in <c>static readonly</c> fields and reuse them across compilations.
+/// For C# auto-properties on classes, .NET 8+ callers can pair <c>[UnsafeAccessor(UnsafeAccessorKind.Field, Name = "&lt;Prop&gt;k__BackingField")]</c>
+/// with <see cref="Class{TClass, TField}(ClassFieldRef{TClass, TField}, string?)"/> with zero reflection.
 /// </para>
 /// </remarks>
 /// <example>
@@ -229,37 +259,229 @@ public abstract class JitField
             name);
     }
 
+    /// <summary>
+    /// Creates a <see cref="JitField{TOwner, TField}"/> descriptor for an instance field (primitive, <see cref="bool"/>,
+    /// <see cref="Enum"/>, nested struct scalar sub-field, or nested reference type) of a managed class
+    /// <typeparamref name="TClass"/> with a public parameterless constructor, using zero reflection.
+    /// </summary>
+    /// <typeparam name="TClass">The owning managed reference type (<c>class</c> with a parameterless constructor).</typeparam>
+    /// <typeparam name="TField">
+    /// The field type (<see cref="bool"/>, <see cref="byte"/>, <see cref="sbyte"/>, <see cref="short"/>, <see cref="ushort"/>,
+    /// <see cref="char"/>, <see cref="int"/>, <see cref="uint"/>, <see cref="long"/>, <see cref="ulong"/>, <see cref="float"/>,
+    /// <see cref="double"/>, a primitive-backed <see cref="Enum"/>, or any managed reference type such as a <c>class</c>, <see cref="string"/>, or <c>T[]</c>).
+    /// </typeparam>
+    /// <param name="accessor">A <c>ref</c>-returning delegate selecting the instance field (for example, <c>(Order o) =&gt; ref o.UnitPrice</c>).</param>
+    /// <param name="name">Optional human-readable field name for diagnostics.</param>
+    /// <returns>A verified <see cref="JitField{TOwner, TField}"/> descriptor with its runtime byte offset from the object reference address.</returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="accessor"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException">Thrown when <paramref name="accessor"/> does not point to an instance field of <typeparamref name="TClass"/> (for example, a <c>static</c> field).</exception>
+    /// <exception cref="NotSupportedException">Thrown when <typeparamref name="TField"/> is not a supported primitive, enum, or reference field type.</exception>
+    public static JitField<TClass, TField> Class<TClass, TField>(
+        ClassFieldRef<TClass, TField> accessor,
+        string? name = null)
+        where TClass : class, new()
+    {
+        ArgumentNullException.ThrowIfNull(accessor);
+        var (storageKind, jitType, fieldSize) = ClassifyClassFieldType<TField>();
+
+        var sample1 = new TClass();
+        var sample2 = new TClass();
+        nint offset1 = ClrObjectLayout.MeasureInstanceFieldOffset(sample1, ref accessor(sample1));
+        nint offset2 = ClrObjectLayout.MeasureInstanceFieldOffset(sample2, ref accessor(sample2));
+
+        if (offset1 != offset2)
+            throw new ArgumentException(
+                $"Field accessor for '{typeof(TClass).Name}' produced inconsistent offsets across two instances ({offset1} vs {offset2}); " +
+                "ensure it returns a ref to an instance field of the supplied parameter rather than a static or external field.",
+                nameof(accessor));
+
+        return CreateValidatedClassField<TClass, TField>(storageKind, jitType, fieldSize, offset1, isReadOnly: false, name, nameof(accessor));
+    }
+
+    /// <summary>
+    /// Creates a <see cref="JitField{TOwner, TField}"/> descriptor for an instance field of a managed class
+    /// <typeparamref name="TClass"/> that does not expose a parameterless constructor, using the caller-supplied
+    /// <paramref name="sample"/> instance (zero reflection, 100% NativeAOT-compatible).
+    /// </summary>
+    /// <typeparam name="TClass">The owning managed reference type (<c>class</c>).</typeparam>
+    /// <typeparam name="TField">The field type (primitive scalar, enum, or managed reference type).</typeparam>
+    /// <param name="sample">A non-null sample instance of <typeparamref name="TClass"/>.</param>
+    /// <param name="accessor">A <c>ref</c>-returning delegate selecting the instance field on <paramref name="sample"/>.</param>
+    /// <param name="name">Optional human-readable field name for diagnostics.</param>
+    /// <returns>A verified <see cref="JitField{TOwner, TField}"/> descriptor.</returns>
+    public static JitField<TClass, TField> Class<TClass, TField>(
+        TClass sample,
+        ClassFieldRef<TClass, TField> accessor,
+        string? name = null)
+        where TClass : class
+    {
+        ArgumentNullException.ThrowIfNull(sample);
+        ArgumentNullException.ThrowIfNull(accessor);
+        ValidateClassOwnerType(typeof(TClass), nameof(sample));
+        var (storageKind, jitType, fieldSize) = ClassifyClassFieldType<TField>();
+
+        nint offset = ClrObjectLayout.MeasureInstanceFieldOffset(sample, ref accessor(sample));
+        return CreateValidatedClassField<TClass, TField>(storageKind, jitType, fieldSize, offset, isReadOnly: false, name, nameof(accessor));
+    }
+
+    /// <summary>
+    /// Creates a read-only <see cref="JitField{TOwner, TField}"/> descriptor for a <c>readonly</c> instance field
+    /// of a managed class <typeparamref name="TClass"/> with a public parameterless constructor (zero reflection).
+    /// </summary>
+    /// <typeparam name="TClass">The owning managed reference type (<c>class</c> with a parameterless constructor).</typeparam>
+    /// <typeparam name="TField">The field type (primitive scalar, enum, or managed reference type).</typeparam>
+    /// <param name="accessor">A <c>ref readonly</c>-returning delegate selecting the instance field.</param>
+    /// <param name="name">Optional human-readable field name for diagnostics.</param>
+    /// <returns>A verified read-only <see cref="JitField{TOwner, TField}"/> descriptor.</returns>
+    public static JitField<TClass, TField> ReadOnlyClass<TClass, TField>(
+        ReadOnlyClassFieldRef<TClass, TField> accessor,
+        string? name = null)
+        where TClass : class, new()
+    {
+        ArgumentNullException.ThrowIfNull(accessor);
+        var (storageKind, jitType, fieldSize) = ClassifyClassFieldType<TField>();
+
+        var sample1 = new TClass();
+        var sample2 = new TClass();
+        nint offset1 = ClrObjectLayout.MeasureInstanceFieldOffset(sample1, ref Unsafe.AsRef(in accessor(sample1)));
+        nint offset2 = ClrObjectLayout.MeasureInstanceFieldOffset(sample2, ref Unsafe.AsRef(in accessor(sample2)));
+
+        if (offset1 != offset2)
+            throw new ArgumentException(
+                $"Field accessor for '{typeof(TClass).Name}' produced inconsistent offsets across two instances ({offset1} vs {offset2}); " +
+                "ensure it returns a ref to an instance field of the supplied parameter rather than a static or external field.",
+                nameof(accessor));
+
+        return CreateValidatedClassField<TClass, TField>(storageKind, jitType, fieldSize, offset1, isReadOnly: true, name, nameof(accessor));
+    }
+
+    /// <summary>
+    /// Creates a read-only <see cref="JitField{TOwner, TField}"/> descriptor for a <c>readonly</c> instance field
+    /// of a managed class <typeparamref name="TClass"/> using the caller-supplied <paramref name="sample"/> instance
+    /// (zero reflection, 100% NativeAOT-compatible).
+    /// </summary>
+    /// <typeparam name="TClass">The owning managed reference type (<c>class</c>).</typeparam>
+    /// <typeparam name="TField">The field type (primitive scalar, enum, or managed reference type).</typeparam>
+    /// <param name="sample">A non-null sample instance of <typeparamref name="TClass"/>.</param>
+    /// <param name="accessor">A <c>ref readonly</c>-returning delegate selecting the instance field on <paramref name="sample"/>.</param>
+    /// <param name="name">Optional human-readable field name for diagnostics.</param>
+    /// <returns>A verified read-only <see cref="JitField{TOwner, TField}"/> descriptor.</returns>
+    public static JitField<TClass, TField> ReadOnlyClass<TClass, TField>(
+        TClass sample,
+        ReadOnlyClassFieldRef<TClass, TField> accessor,
+        string? name = null)
+        where TClass : class
+    {
+        ArgumentNullException.ThrowIfNull(sample);
+        ArgumentNullException.ThrowIfNull(accessor);
+        ValidateClassOwnerType(typeof(TClass), nameof(sample));
+        var (storageKind, jitType, fieldSize) = ClassifyClassFieldType<TField>();
+
+        nint offset = ClrObjectLayout.MeasureInstanceFieldOffset(sample, ref Unsafe.AsRef(in accessor(sample)));
+        return CreateValidatedClassField<TClass, TField>(storageKind, jitType, fieldSize, offset, isReadOnly: true, name, nameof(accessor));
+    }
+
+    private static void ValidateClassOwnerType(Type ownerType, string paramName)
+    {
+        if (ownerType.IsInterface || ownerType.IsArray || ownerType == typeof(string))
+            throw new ArgumentException(
+                $"JitField.Class requires a concrete class owner type (got '{ownerType.Name}'). For strings and arrays, use StringLength/StringChar/UsingStringSlice or ArrayLength/ArrayGet/ForEachArray.",
+                paramName);
+    }
+
+    private static JitField<TClass, TField> CreateValidatedClassField<TClass, TField>(
+        JitFieldStorageKind storageKind,
+        JitType jitType,
+        int fieldSize,
+        nint offset,
+        bool isReadOnly,
+        string? name,
+        string accessorParamName)
+        where TClass : class
+    {
+        if (offset < ClrObjectLayout.ObjectDataOffset || offset > ClrObjectLayout.MaxObjectFieldOffset)
+            throw new ArgumentException(
+                $"Field accessor for '{typeof(TClass).Name}' returned an invalid object field offset ({offset}; expected [{ClrObjectLayout.ObjectDataOffset}..{ClrObjectLayout.MaxObjectFieldOffset}]).",
+                accessorParamName);
+
+        if (storageKind == JitFieldStorageKind.ObjectRef && (offset % ClrObjectLayout.ReferenceSize) != 0)
+            throw new ArgumentException(
+                $"Object reference field offset {offset} on '{typeof(TClass).Name}' is not pointer-aligned ({ClrObjectLayout.ReferenceSize} bytes).",
+                accessorParamName);
+
+        return new JitField<TClass, TField>(
+            jitType,
+            storageKind,
+            checked((int)offset),
+            fieldSize,
+            ownerByteSize: 0,
+            isReadOnly: isReadOnly,
+            isValueTypeOwner: false,
+            name);
+    }
+
     internal static (JitFieldStorageKind StorageKind, JitType JitType, int ByteSize) ClassifyFieldType<TField>()
         where TField : unmanaged
-    {
-        if (typeof(TField) == typeof(bool)) return (JitFieldStorageKind.Bool, JitType.Bool, 1);
-        if (typeof(TField) == typeof(byte)) return (JitFieldStorageKind.UInt8, JitType.Int32, 1);
-        if (typeof(TField) == typeof(sbyte)) return (JitFieldStorageKind.Int8, JitType.Int32, 1);
-        if (typeof(TField) == typeof(ushort)) return (JitFieldStorageKind.UInt16, JitType.Int32, 2);
-        if (typeof(TField) == typeof(char)) return (JitFieldStorageKind.UInt16, JitType.Int32, 2);
-        if (typeof(TField) == typeof(short)) return (JitFieldStorageKind.Int16, JitType.Int32, 2);
-        if (typeof(TField) == typeof(int) || typeof(TField) == typeof(uint)) return (JitFieldStorageKind.Int32, JitType.Int32, 4);
-        if (typeof(TField) == typeof(long) || typeof(TField) == typeof(ulong)) return (JitFieldStorageKind.Int64, JitType.Int64, 8);
-        if (typeof(TField) == typeof(float)) return (JitFieldStorageKind.Single, JitType.Single, 4);
-        if (typeof(TField) == typeof(double)) return (JitFieldStorageKind.Double, JitType.Double, 8);
+        => ClassifyScalarFieldType(typeof(TField));
 
-        if (typeof(TField).IsEnum)
+    internal static (JitFieldStorageKind StorageKind, JitType JitType, int ByteSize) ClassifyClassFieldType<TField>()
+    {
+        if (!typeof(TField).IsValueType)
+            return (JitFieldStorageKind.ObjectRef, JitType.Object, ClrObjectLayout.ReferenceSize);
+
+        return ClassifyScalarFieldType(typeof(TField));
+    }
+
+    internal static bool TryClassifyScalarFieldType(
+        Type fieldType,
+        out JitFieldStorageKind storageKind,
+        out JitType jitType,
+        out int byteSize)
+    {
+        if (fieldType == typeof(bool)) { storageKind = JitFieldStorageKind.Bool; jitType = JitType.Bool; byteSize = 1; return true; }
+        if (fieldType == typeof(byte)) { storageKind = JitFieldStorageKind.UInt8; jitType = JitType.Int32; byteSize = 1; return true; }
+        if (fieldType == typeof(sbyte)) { storageKind = JitFieldStorageKind.Int8; jitType = JitType.Int32; byteSize = 1; return true; }
+        if (fieldType == typeof(ushort)) { storageKind = JitFieldStorageKind.UInt16; jitType = JitType.Int32; byteSize = 2; return true; }
+        if (fieldType == typeof(char)) { storageKind = JitFieldStorageKind.UInt16; jitType = JitType.Int32; byteSize = 2; return true; }
+        if (fieldType == typeof(short)) { storageKind = JitFieldStorageKind.Int16; jitType = JitType.Int32; byteSize = 2; return true; }
+        if (fieldType == typeof(int) || fieldType == typeof(uint)) { storageKind = JitFieldStorageKind.Int32; jitType = JitType.Int32; byteSize = 4; return true; }
+        if (fieldType == typeof(long) || fieldType == typeof(ulong)) { storageKind = JitFieldStorageKind.Int64; jitType = JitType.Int64; byteSize = 8; return true; }
+        if (fieldType == typeof(float)) { storageKind = JitFieldStorageKind.Single; jitType = JitType.Single; byteSize = 4; return true; }
+        if (fieldType == typeof(double)) { storageKind = JitFieldStorageKind.Double; jitType = JitType.Double; byteSize = 8; return true; }
+
+        if (fieldType.IsEnum)
         {
-            return Type.GetTypeCode(typeof(TField)) switch
+            switch (Type.GetTypeCode(fieldType))
             {
-                TypeCode.Byte => (JitFieldStorageKind.UInt8, JitType.Int32, 1),
-                TypeCode.SByte => (JitFieldStorageKind.Int8, JitType.Int32, 1),
-                TypeCode.UInt16 => (JitFieldStorageKind.UInt16, JitType.Int32, 2),
-                TypeCode.Int16 => (JitFieldStorageKind.Int16, JitType.Int32, 2),
-                TypeCode.Int32 or TypeCode.UInt32 => (JitFieldStorageKind.Int32, JitType.Int32, 4),
-                TypeCode.Int64 or TypeCode.UInt64 => (JitFieldStorageKind.Int64, JitType.Int64, 8),
-                _ => throw new NotSupportedException($"Enum field type '{typeof(TField).Name}' has unsupported underlying type."),
-            };
+                case TypeCode.Byte: storageKind = JitFieldStorageKind.UInt8; jitType = JitType.Int32; byteSize = 1; return true;
+                case TypeCode.SByte: storageKind = JitFieldStorageKind.Int8; jitType = JitType.Int32; byteSize = 1; return true;
+                case TypeCode.UInt16: storageKind = JitFieldStorageKind.UInt16; jitType = JitType.Int32; byteSize = 2; return true;
+                case TypeCode.Int16: storageKind = JitFieldStorageKind.Int16; jitType = JitType.Int32; byteSize = 2; return true;
+                case TypeCode.Int32:
+                case TypeCode.UInt32: storageKind = JitFieldStorageKind.Int32; jitType = JitType.Int32; byteSize = 4; return true;
+                case TypeCode.Int64:
+                case TypeCode.UInt64: storageKind = JitFieldStorageKind.Int64; jitType = JitType.Int64; byteSize = 8; return true;
+            }
         }
 
+        storageKind = default;
+        jitType = default;
+        byteSize = 0;
+        return false;
+    }
+
+    internal static (JitFieldStorageKind StorageKind, JitType JitType, int ByteSize) ClassifyScalarFieldType(Type fieldType)
+    {
+        if (TryClassifyScalarFieldType(fieldType, out var storageKind, out var jitType, out int byteSize))
+            return (storageKind, jitType, byteSize);
+
+        if (fieldType.IsEnum)
+            throw new NotSupportedException($"Enum field type '{fieldType.Name}' has unsupported underlying type.");
+
         throw new NotSupportedException(
-            $"Field type '{typeof(TField).Name}' is not a supported MicroJit scalar field type " +
-            "(supported: bool, byte, sbyte, short, ushort, char, int, uint, long, ulong, float, double, and primitive-backed enums).");
+            $"Field type '{fieldType.Name}' is not a supported MicroJit field type " +
+            "(supported: bool, byte, sbyte, short, ushort, char, int, uint, long, ulong, float, double, primitive-backed enums, and reference types on classes; " +
+            "for nested unmanaged struct fields inside a class, probe the scalar sub-field directly such as c => ref c.Nested.X).");
     }
 
     /// <inheritdoc />

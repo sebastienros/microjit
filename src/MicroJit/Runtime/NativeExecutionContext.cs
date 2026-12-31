@@ -237,6 +237,7 @@ internal unsafe struct NativeExecContext
     public const int OffsetManagedStateHandle = 64;
     public const int OffsetUserHelpers = 72;
     public const int OffsetExtraArgs = 80;
+    public const int OffsetReturnObjectSlot = 112;
 
     public long Fuel;                         // +0  (8 bytes)
     public int TrapCode;                      // +8  (4 bytes)
@@ -255,6 +256,7 @@ internal unsafe struct NativeExecContext
     public long ExtraArg5;                    // +88
     public long ExtraArg6;                    // +96
     public long ExtraArg7;                    // +104
+    public void* ReturnObjectSlot;            // +112 (8 bytes on 64-bit, +88 / 4 bytes on wasm32)
 }
 
 /// <summary>

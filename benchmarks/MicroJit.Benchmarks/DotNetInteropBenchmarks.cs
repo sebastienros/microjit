@@ -52,6 +52,18 @@ public class DotNetInteropBenchmarks
         public byte Tier;
     }
 
+    public sealed class BenchCustomer
+    {
+        public string Name = string.Empty;
+        public int LoyaltyTier;
+    }
+
+    public sealed class BenchOrderEnvelope
+    {
+        public BenchCustomer Customer = null!;
+        public BenchOrderLineClass Line = null!;
+    }
+
     public struct BenchAccumulator
     {
         public double TotalNet;
@@ -79,6 +91,17 @@ public class DotNetInteropBenchmarks
     private static readonly JitField<BenchOrderLine, bool> FTaxable = JitField.Struct((ref BenchOrderLine l) => ref l.IsTaxable, "IsTaxable");
     private static readonly JitField<BenchOrderLine, byte> FTier = JitField.Struct((ref BenchOrderLine l) => ref l.Tier, "Tier");
 
+    private static readonly JitField<BenchOrderLineClass, double> FCPrice = JitField.Class((BenchOrderLineClass l) => ref l.UnitPrice, "UnitPrice");
+    private static readonly JitField<BenchOrderLineClass, int> FCQty = JitField.Class((BenchOrderLineClass l) => ref l.Quantity, "Quantity");
+    private static readonly JitField<BenchOrderLineClass, float> FCDiscount = JitField.Class((BenchOrderLineClass l) => ref l.Discount, "Discount");
+    private static readonly JitField<BenchOrderLineClass, bool> FCTaxable = JitField.Class((BenchOrderLineClass l) => ref l.IsTaxable, "IsTaxable");
+    private static readonly JitField<BenchOrderLineClass, byte> FCTier = JitField.Class((BenchOrderLineClass l) => ref l.Tier, "Tier");
+
+    private static readonly JitField<BenchCustomer, string> FCustName = JitField.Class((BenchCustomer c) => ref c.Name, "Name");
+    private static readonly JitField<BenchCustomer, int> FCustTier = JitField.Class((BenchCustomer c) => ref c.LoyaltyTier, "LoyaltyTier");
+    private static readonly JitField<BenchOrderEnvelope, BenchCustomer> FEnvCustomer = JitField.Class((BenchOrderEnvelope e) => ref e.Customer, "Customer");
+    private static readonly JitField<BenchOrderEnvelope, BenchOrderLineClass> FEnvLine = JitField.Class((BenchOrderEnvelope e) => ref e.Line, "Line");
+
     private static readonly JitField<BenchAccumulator, double> FAccNet = JitField.Struct((ref BenchAccumulator a) => ref a.TotalNet, "TotalNet");
     private static readonly JitField<BenchAccumulator, int> FAccQty = JitField.Struct((ref BenchAccumulator a) => ref a.TotalQty, "TotalQty");
 
@@ -103,6 +126,8 @@ public class DotNetInteropBenchmarks
     private BenchOrderSummary[] _transformOut = null!;
     private BenchOrderLineClass[] _classLines = null!;
     private int[] _lookupIndices = null!;
+    private BenchOrderLineClass[] _classMutateWork = null!;
+    private BenchOrderEnvelope[] _envelopes = null!;
     private double[] _vecX = null!;
     private double[] _vecY = null!;
     private double[] _batchX = null!;
@@ -115,17 +140,26 @@ public class DotNetInteropBenchmarks
     private CompiledExpression _indexedStructCompiled = null!;
 
     private CompiledExpression<Func<BenchOrderLineClass, double, double>> _singleClassCallbackCompiled = null!;
+    private CompiledExpression<Func<BenchOrderLineClass, double, double>> _singleClassDirectCompiled = null!;
 
     private CompiledExpression _spanScanCompiled = null!;
     private ExecutionHandle _spanScanHandle = null!;
 
     private CompiledExpression<Func<BenchOrderLineClass[], double, double>> _spanCallbackCompiled = null!;
+    private CompiledExpression<Func<BenchOrderLineClass[], double, double>> _classArrayScanCompiled = null!;
+    private ExecutionHandle _classArrayScanHandle = null!;
 
     private CompiledExpression _spanMutateCompiled = null!;
     private ExecutionHandle _spanMutateHandle = null!;
 
     private CompiledExpression _spanTransformCompiled = null!;
     private ExecutionHandle _spanTransformHandle = null!;
+
+    private CompiledExpression<Func<BenchOrderLineClass[], int>> _classArrayMutateCompiled = null!;
+    private ExecutionHandle _classArrayMutateHandle = null!;
+
+    private CompiledExpression<Func<BenchOrderEnvelope[], double>> _nestedClassStringScanCompiled = null!;
+    private ExecutionHandle _nestedClassStringScanHandle = null!;
 
     private CompiledExpression<Func<double, double, double>> _promotedVec2Compiled = null!;
     private ExecutionHandle _promotedVec2Handle = null!;
@@ -266,6 +300,36 @@ public class DotNetInteropBenchmarks
             px, py);
     }
 
+    public static IrModule BuildClassOrderScanIr()
+    {
+        var arrParam = JitExpression.Parameter<BenchOrderLineClass[]>("lines");
+        var taxRate = JitExpression.Parameter<double>("taxRate");
+        var acc = JitExpression.StructVariable<BenchAccumulator>("acc");
+        var lineNet = JitExpression.Variable<double>("lineNet");
+
+        var lambda = JitExpression.Func<BenchOrderLineClass[], double, double>(
+            JitExpression.Block(
+                [acc],
+                JitExpression.ForEachArray<BenchOrderLineClass>(arrParam, line =>
+                    JitExpression.Block(
+                        [lineNet],
+                        JitExpression.Assign(
+                            lineNet,
+                            JitExpression.Field(line, FCPrice)
+                            * JitExpression.Convert(JitExpression.Field(line, FCQty), JitType.Double)
+                            * (1.0 - JitExpression.Convert(JitExpression.Field(line, FCDiscount), JitType.Double))),
+                        JitExpression.IfThen(
+                            JitExpression.Field(line, FCTaxable),
+                            JitExpression.MultiplyAssign(lineNet, 1.0 + taxRate)),
+                        JitExpression.AddAssign(JitExpression.Field(acc, FAccNet), lineNet),
+                        JitExpression.AddAssign(JitExpression.Field(acc, FAccQty), JitExpression.Field(line, FCQty))),
+                    fuelPerIteration: 0),
+                JitExpression.Field(acc, FAccNet) + JitExpression.Convert(JitExpression.Field(acc, FAccQty), JitType.Double) * 0.01),
+            arrParam, taxRate, "class_order_scan");
+
+        return lambda.ToIrModule();
+    }
+
     public static IrModule BuildSingleStructPriceIr() => s_singleStructLambda.ToIrModule();
     public static IrModule BuildIndexedStructLookupIr() => s_indexedStructLambda.ToIrModule();
     public static IrModule BuildStructOrderScanIr() => s_spanScanLambda.ToIrModule();
@@ -276,7 +340,6 @@ public class DotNetInteropBenchmarks
     // =========================================================================
     // Setup & Parity Verification
     // =========================================================================
-
     [GlobalSetup]
     public void Setup()
     {
@@ -285,12 +348,15 @@ public class DotNetInteropBenchmarks
         _transformOut = new BenchOrderSummary[SpanLength];
         _classLines = new BenchOrderLineClass[SpanLength];
         _lookupIndices = new int[SingleOps];
+        _classMutateWork = new BenchOrderLineClass[SpanLength];
+        _envelopes = new BenchOrderEnvelope[SpanLength];
         _vecX = new double[SingleOps];
         _vecY = new double[SingleOps];
         _batchX = new double[BatchLength];
         _batchY = new double[BatchLength];
         _batchOut = new double[BatchLength];
 
+        string[] sampleNames = ["Alice", "Sebastien", "Contoso_VIP", "MicroJit", "RyuJIT_Core", "NativeAOT"];
         for (int i = 0; i < SpanLength; i++)
         {
             double price = 12.5 + (i % 19) * 1.75;
@@ -319,6 +385,19 @@ public class DotNetInteropBenchmarks
             };
             // Deterministic strided permutation across [0, SpanLength)
             _lookupIndices[i] = (i * 257 + 13) & (SpanLength - 1);
+            _classMutateWork[i] = new BenchOrderLineClass
+            {
+                UnitPrice = price,
+                Quantity = qty,
+                Discount = discount,
+                IsTaxable = taxable,
+                Tier = tier,
+            };
+            _envelopes[i] = new BenchOrderEnvelope
+            {
+                Customer = new BenchCustomer { Name = sampleNames[i % sampleNames.Length], LoyaltyTier = i % 5 },
+                Line = _classLines[i],
+            };
             _vecX[i] = 1.5 + (i & 31) * 0.25;
             _vecY[i] = 2.0 + (i & 15) * 0.5;
         }
@@ -357,6 +436,19 @@ public class DotNetInteropBenchmarks
             objParam, taxRate);
         _singleClassCallbackCompiled = singleClassExpr.Compile(_o2CompileOptions);
 
+        // 1d. Phase 2 direct class field accessors (zero reflection, zero callbacks, cooperative GC)
+        var directObjParam = JitExpression.Parameter<BenchOrderLineClass>("line");
+        var directObjNet = JitExpression.Field(directObjParam, FCPrice)
+            * JitExpression.Convert(JitExpression.Field(directObjParam, FCQty), JitType.Double)
+            * (1.0 - JitExpression.Convert(JitExpression.Field(directObjParam, FCDiscount), JitType.Double));
+        var singleClassDirectExpr = JitExpression.Func<BenchOrderLineClass, double, double>(
+            JitExpression.Condition(
+                JitExpression.Field(directObjParam, FCTaxable),
+                directObjNet * (1.0 + taxRate),
+                directObjNet),
+            directObjParam, taxRate, "single_class_direct");
+        _singleClassDirectCompiled = singleClassDirectExpr.Compile(_o2CompileOptions);
+
         // 2. 1,024-struct span aggregation (Phase 1 ForEachStruct + promoted BenchAccumulator)
         _spanScanCompiled = s_spanScanLambda.Compile(_o2CompileOptions);
         _spanScanHandle = _spanScanCompiled.CreateHandle();
@@ -392,13 +484,88 @@ public class DotNetInteropBenchmarks
             arrParam, taxRate);
         _spanCallbackCompiled = spanCallbackExpr.Compile(_o2CompileOptions);
 
+        // 2c. Phase 2 direct class-array aggregation (ForEachArray + JitField.Class + promoted BenchAccumulator)
+        var classArrParam = JitExpression.Parameter<BenchOrderLineClass[]>("lines");
+        var classAcc = JitExpression.StructVariable<BenchAccumulator>("acc");
+        var classLineNet = JitExpression.Variable<double>("lineNet");
+        var classArrayScanExpr = JitExpression.Func<BenchOrderLineClass[], double, double>(
+            JitExpression.Block(
+                [classAcc],
+                JitExpression.ForEachArray<BenchOrderLineClass>(classArrParam, line =>
+                    JitExpression.Block(
+                        [classLineNet],
+                        JitExpression.Assign(
+                            classLineNet,
+                            JitExpression.Field(line, FCPrice)
+                            * JitExpression.Convert(JitExpression.Field(line, FCQty), JitType.Double)
+                            * (1.0 - JitExpression.Convert(JitExpression.Field(line, FCDiscount), JitType.Double))),
+                        JitExpression.IfThen(
+                            JitExpression.Field(line, FCTaxable),
+                            JitExpression.MultiplyAssign(classLineNet, 1.0 + taxRate)),
+                        JitExpression.AddAssign(JitExpression.Field(classAcc, FAccNet), classLineNet),
+                        JitExpression.AddAssign(JitExpression.Field(classAcc, FAccQty), JitExpression.Field(line, FCQty))),
+                    fuelPerIteration: 0),
+                JitExpression.Field(classAcc, FAccNet) + JitExpression.Convert(JitExpression.Field(classAcc, FAccQty), JitType.Double) * 0.01),
+            classArrParam, taxRate, "class_order_scan");
+        _classArrayScanCompiled = classArrayScanExpr.Compile(_o2CompileOptions);
+        _classArrayScanHandle = _classArrayScanCompiled.CreateHandle();
+
         // 3. 1,024-struct in-place mutation (Phase 1 writable ForEachStruct)
         _spanMutateCompiled = s_spanMutateLambda.Compile(_o2CompileOptions);
         _spanMutateHandle = _spanMutateCompiled.CreateHandle();
 
+        // 3b. Phase 2 1,024-class in-place primitive field mutation
+        var mutateArrParam = JitExpression.Parameter<BenchOrderLineClass[]>("lines");
+        var classArrayMutateExpr = JitExpression.Func<BenchOrderLineClass[], int>(
+            JitExpression.Block(
+                JitExpression.ForEachArray<BenchOrderLineClass>(mutateArrParam, line =>
+                    JitExpression.Block(
+                        JitExpression.IfThen(
+                            JitExpression.GreaterThan(JitExpression.Field(line, FCTier), 1),
+                            JitExpression.Assign(
+                                JitExpression.Field(line, FCPrice),
+                                JitExpression.Field(line, FCPrice) * 1.0001)),
+                        JitExpression.PreIncrementAssign(JitExpression.Field(line, FCQty))),
+                    fuelPerIteration: 0),
+                JitExpression.ArrayLength<BenchOrderLineClass>(mutateArrParam)),
+            mutateArrParam, "class_array_mutate");
+        _classArrayMutateCompiled = classArrayMutateExpr.Compile(_o2CompileOptions);
+        _classArrayMutateHandle = _classArrayMutateCompiled.CreateHandle();
+
         // 4. 1,024-struct two-buffer transform (ReadOnlySpan<OrderLine> -> Span<OrderSummary> via StoreStruct)
         _spanTransformCompiled = s_spanTransformLambda.Compile(_o2CompileOptions);
         _spanTransformHandle = _spanTransformCompiled.CreateHandle();
+
+        // 4b. Phase 2 nested class graph + string scan (Envelope -> Customer -> Name chars + Line.UnitPrice)
+        var envArrParam = JitExpression.Parameter<BenchOrderEnvelope[]>("envelopes");
+        var totalScore = JitExpression.Variable<double>("totalScore");
+        var charAcc = JitExpression.Variable<int>("charAcc");
+        var custVar = JitExpression.Variable<BenchCustomer>("cust");
+        var nameVar = JitExpression.Variable<string>("name");
+        var nameLen = JitExpression.Variable<int>("nameLen");
+        var ci = JitExpression.Variable<int>("ci");
+        var nestedExpr = JitExpression.Func<BenchOrderEnvelope[], double>(
+            JitExpression.Block(
+                [totalScore, charAcc],
+                JitExpression.ForEachArray<BenchOrderEnvelope>(envArrParam, env =>
+                    JitExpression.Block(
+                        [custVar, nameVar, nameLen],
+                        JitExpression.Assign(custVar, JitExpression.Field(env, FEnvCustomer)),
+                        JitExpression.Assign(nameVar, JitExpression.Field(custVar, FCustName)),
+                        JitExpression.Assign(nameLen, JitExpression.StringLength(nameVar)),
+                        JitExpression.For(
+                            ci, 0, JitExpression.LessThan(ci, nameLen), JitExpression.PreIncrementAssign(ci),
+                            JitExpression.AddAssign(charAcc, JitExpression.StringChar(nameVar, ci)),
+                            fuelPerIteration: 0),
+                        JitExpression.AddAssign(
+                            totalScore,
+                            JitExpression.Field(JitExpression.Field(env, FEnvLine), FCPrice)
+                            + JitExpression.Convert(JitExpression.Field(custVar, FCustTier) + nameLen, JitType.Double))),
+                    fuelPerIteration: 0),
+                totalScore + JitExpression.Convert(charAcc, JitType.Double) * 0.001),
+            envArrParam, "nested_class_string_scan");
+        _nestedClassStringScanCompiled = nestedExpr.Compile(_o2CompileOptions);
+        _nestedClassStringScanHandle = _nestedClassStringScanCompiled.CreateHandle();
 
         // 5. Pure scalar physical promotion (Vec2 -> Direct-F64 ABI + columnar SIMD InvokeBatch)
         _promotedVec2Compiled = s_promotedVec2Lambda.Compile(_o2CompileOptions);
@@ -412,6 +579,9 @@ public class DotNetInteropBenchmarks
         double expectedSingle = SingleStruct_CSharp_Direct();
         BenchmarkWorkloads.VerifyParityF64Close("SingleStruct_UsingStruct", SingleStruct_MicroJit_UsingStruct(), expectedSingle, 1e-9);
         BenchmarkWorkloads.VerifyParityF64Close("SingleStruct_DelegateCallback", SingleStruct_MicroJit_DelegateCallback(), expectedSingle, 1e-9);
+        BenchmarkWorkloads.VerifyParityF64Close("SingleClass_CSharp_Direct", SingleClass_CSharp_Direct(), expectedSingle, 1e-9);
+        BenchmarkWorkloads.VerifyParityF64Close("SingleClass_ClassFields", SingleClass_MicroJit_ClassFields(), expectedSingle, 1e-9);
+        BenchmarkWorkloads.VerifyParityF64Close("SingleClass_ClassFields_Delegate", SingleClass_MicroJit_ClassFields_Delegate(), expectedSingle, 1e-9);
 
         double expectedIndexed = IndexedStruct_CSharp_Direct();
         BenchmarkWorkloads.VerifyParityF64Close("IndexedStruct_UsingStructElement", IndexedStruct_MicroJit_UsingStructElement(), expectedIndexed, 1e-9);
@@ -419,6 +589,11 @@ public class DotNetInteropBenchmarks
         double expectedScan = StructSpanScan_1024_CSharp_Direct();
         BenchmarkWorkloads.VerifyParityF64Close("StructSpanScan_ForEachStruct", StructSpanScan_1024_MicroJit_ForEachStruct(), expectedScan, 1e-9);
         BenchmarkWorkloads.VerifyParityF64Close("StructSpanScan_DelegateCallbacks", StructSpanScan_1024_MicroJit_DelegateCallbacks(), expectedScan, 1e-9);
+        BenchmarkWorkloads.VerifyParityF64Close("ClassArrayScan_CSharp_Direct", ClassArrayScan_1024_CSharp_Direct(), expectedScan, 1e-9);
+        BenchmarkWorkloads.VerifyParityF64Close("ClassArrayScan_ForEachArray", ClassArrayScan_1024_MicroJit_ForEachArray(), expectedScan, 1e-9);
+
+        double expectedNested = NestedClassAndStringScan_1024_CSharp_Direct();
+        BenchmarkWorkloads.VerifyParityF64Close("NestedClassAndStringScan_ObjPtr", NestedClassAndStringScan_1024_MicroJit_ObjPtr(), expectedNested, 1e-9);
 
         var expectedTransform = new BenchOrderSummary[SpanLength];
         int expTransCount = StructSpanTransform_1024_CSharp_Direct();
@@ -448,19 +623,26 @@ public class DotNetInteropBenchmarks
         _singleStructCompiled.Dispose();
         _indexedStructCompiled.Dispose();
         _singleClassCallbackCompiled.Dispose();
+        _singleClassDirectCompiled.Dispose();
         _spanScanHandle.Dispose();
         _spanScanCompiled.Dispose();
         _spanCallbackCompiled.Dispose();
+        _classArrayScanHandle.Dispose();
+        _classArrayScanCompiled.Dispose();
         _spanMutateHandle.Dispose();
         _spanMutateCompiled.Dispose();
         _spanTransformHandle.Dispose();
         _spanTransformCompiled.Dispose();
+        _classArrayMutateHandle.Dispose();
+        _classArrayMutateCompiled.Dispose();
+        _nestedClassStringScanHandle.Dispose();
+        _nestedClassStringScanCompiled.Dispose();
         _promotedVec2Handle.Dispose();
         _promotedVec2Compiled.Dispose();
     }
 
     // -------------------------------------------------------------------------
-    // 1. Single-struct pricing (UsingStruct<T>, 1,024 calls/invoke)
+    // 1. Single-struct & single-class pricing (1,024 calls/invoke)
     // -------------------------------------------------------------------------
 
     [Benchmark(OperationsPerInvoke = SingleOps)]
@@ -498,6 +680,48 @@ public class DotNetInteropBenchmarks
     public double SingleStruct_MicroJit_DelegateCallback()
     {
         var fn = _singleClassCallbackCompiled.Delegate;
+        double sum = 0.0;
+        var lines = _classLines;
+        for (int i = 0; i < SingleOps; i++)
+            sum += fn(lines[i], TaxRate);
+        return sum;
+    }
+
+    [Benchmark(OperationsPerInvoke = SingleOps)]
+    public double SingleClass_CSharp_Direct()
+    {
+        double sum = 0.0;
+        var lines = _classLines;
+        for (int i = 0; i < SingleOps; i++)
+            sum += PriceSingleClassDirect(lines[i], TaxRate);
+        return sum;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static double PriceSingleClassDirect(BenchOrderLineClass line, double taxRate)
+    {
+        double net = line.UnitPrice * line.Quantity * (1.0 - (double)line.Discount);
+        return line.IsTaxable ? net * (1.0 + taxRate) : net;
+    }
+
+    [Benchmark(OperationsPerInvoke = SingleOps)]
+    [BenchmarkCategory("pr")]
+    public double SingleClass_MicroJit_ClassFields()
+    {
+        using var session = _singleClassDirectCompiled.CreateSession();
+        long taxBits = BitConverter.DoubleToInt64Bits(TaxRate);
+        double sum = 0.0;
+        var lines = _classLines;
+        for (int i = 0; i < SingleOps; i++)
+            sum += session.InvokeF64WithObject(lines[i], taxBits);
+        return sum;
+    }
+
+    [Benchmark(OperationsPerInvoke = SingleOps)]
+    [BenchmarkCategory("pr")]
+    public double SingleClass_MicroJit_ClassFields_Delegate()
+    {
+        var fn = _singleClassDirectCompiled.Delegate;
         double sum = 0.0;
         var lines = _classLines;
         for (int i = 0; i < SingleOps; i++)
@@ -543,7 +767,7 @@ public class DotNetInteropBenchmarks
     }
 
     // -------------------------------------------------------------------------
-    // 3. 1,024-struct span aggregation (ForEachStruct + promoted accumulator)
+    // 3. 1,024-struct span & 1,024-class array aggregation
     // -------------------------------------------------------------------------
 
     [Benchmark]
@@ -573,8 +797,30 @@ public class DotNetInteropBenchmarks
     public double StructSpanScan_1024_MicroJit_DelegateCallbacks()
         => _spanCallbackCompiled.Delegate(_classLines, TaxRate);
 
+    [Benchmark]
+    public double ClassArrayScan_1024_CSharp_Direct()
+    {
+        var lines = _classLines;
+        BenchAccumulator acc = default;
+        for (int i = 0; i < lines.Length; i++)
+        {
+            var line = lines[i];
+            double net = line.UnitPrice * line.Quantity * (1.0 - (double)line.Discount);
+            if (line.IsTaxable)
+                net *= (1.0 + TaxRate);
+            acc.TotalNet += net;
+            acc.TotalQty += line.Quantity;
+        }
+        return acc.TotalNet + acc.TotalQty * 0.01;
+    }
+
+    [Benchmark]
+    [BenchmarkCategory("pr")]
+    public double ClassArrayScan_1024_MicroJit_ForEachArray()
+        => _classArrayScanHandle.InvokeF64WithObject(_classLines, BitConverter.DoubleToInt64Bits(TaxRate));
+
     // -------------------------------------------------------------------------
-    // 4. 1,024-struct in-place span mutation (writable ForEachStruct)
+    // 4. 1,024-struct & 1,024-class in-place mutation
     // -------------------------------------------------------------------------
 
     [Benchmark]
@@ -595,6 +841,25 @@ public class DotNetInteropBenchmarks
     [BenchmarkCategory("pr")]
     public int StructSpanMutate_1024_MicroJit_ForEachStruct()
         => (int)_spanMutateHandle.InvokeWithSpan<BenchOrderLine>(_mutateWork);
+
+    [Benchmark]
+    public int ClassArrayMutate_1024_CSharp_Direct()
+    {
+        var lines = _classMutateWork;
+        for (int i = 0; i < lines.Length; i++)
+        {
+            var line = lines[i];
+            if (line.Tier > 1)
+                line.UnitPrice *= 1.0001;
+            line.Quantity++;
+        }
+        return lines.Length;
+    }
+
+    [Benchmark]
+    [BenchmarkCategory("pr")]
+    public int ClassArrayMutate_1024_MicroJit_ForEachArray()
+        => _classArrayMutateHandle.InvokeI32WithObject(_classMutateWork);
 
     // -------------------------------------------------------------------------
     // 5. 1,024-struct two-buffer transform (ForEachStruct + NewStruct + StoreStruct)
@@ -627,6 +892,33 @@ public class DotNetInteropBenchmarks
     public int StructSpanTransform_1024_MicroJit_StoreStruct()
         => (int)_spanTransformHandle.InvokeWithReadAndWriteSpans<BenchOrderLine, BenchOrderSummary>(
             _lines, _transformOut, BitConverter.DoubleToInt64Bits(TaxRate));
+
+    // -------------------------------------------------------------------------
+    // 5b. Nested class graph + string scan (1,024 envelopes)
+    // -------------------------------------------------------------------------
+
+    [Benchmark]
+    public double NestedClassAndStringScan_1024_CSharp_Direct()
+    {
+        var envs = _envelopes;
+        double totalScore = 0.0;
+        int charAcc = 0;
+        for (int i = 0; i < envs.Length; i++)
+        {
+            var env = envs[i];
+            var cust = env.Customer;
+            string name = cust.Name;
+            for (int c = 0; c < name.Length; c++)
+                charAcc += name[c];
+            totalScore += env.Line.UnitPrice + (cust.LoyaltyTier + name.Length);
+        }
+        return totalScore + charAcc * 0.001;
+    }
+
+    [Benchmark]
+    [BenchmarkCategory("pr")]
+    public double NestedClassAndStringScan_1024_MicroJit_ObjPtr()
+        => _nestedClassStringScanHandle.InvokeF64WithObject(_envelopes);
 
     // -------------------------------------------------------------------------
     // 6. Pure scalar Vec2 physical promotion -> Direct-F64 ABI (1,024 calls/invoke)

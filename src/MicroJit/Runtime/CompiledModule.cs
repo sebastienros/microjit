@@ -201,6 +201,16 @@ public static class JitCompiler
         };
 
         var opt = options.Optimization;
+        bool hasObjPtr = ModuleUsesObjPtr(module);
+
+#if NET8_0_OR_GREATER
+        if (useNative && hasObjPtr && OperatingSystem.IsBrowser())
+        {
+            if (options.Backend == JitBackendKind.NativeJit)
+                throw new PlatformNotSupportedException("Direct CLR managed object access (IrType.ObjPtr) is not supported in browser-wasm native execution; use JitBackendKind.Auto or JitBackendKind.Interpreter.");
+            useNative = false;
+        }
+#endif
 
         if (!useNative)
         {
@@ -232,6 +242,19 @@ public static class JitCompiler
             if (startTimestamp != 0)
                 JitMetrics.RecordCompileDuration(Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds, isNative: true, opt.MetricTagName);
             return wasmCompiled;
+        }
+
+        if (hasObjPtr && !CanExecuteCooperativeGcNatively(module))
+        {
+            if (options.Backend == JitBackendKind.NativeJit)
+                throw new PlatformNotSupportedException("Cooperative GC managed object access cannot run on native JIT when managed math or scan fallback callbacks are required on this CPU/platform.");
+            if (!MicroJitFeatureSwitches.IsInterpreterEnabled)
+                throw MicroJitFeatureSwitches.CreateInterpreterDisabledException();
+            var fallbackExec = opt.HasAnyIrOptimizations ? IrOptimizer.OptimizeModule(module, opt) : module;
+            var interpreted = CompiledModule.CreateInterpreted(module, helpers, options.ModuleState, opt, fallbackExec);
+            if (startTimestamp != 0)
+                JitMetrics.RecordCompileDuration(Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds, isNative: false, opt.MetricTagName);
+            return interpreted;
         }
 
         if (options.CodeArena?.IsDisposed == true)
@@ -511,6 +534,19 @@ public static class JitCompiler
 
         var opt = options.Optimization;
         var execModule = opt.HasAnyIrOptimizations ? IrOptimizer.OptimizeModule(module, opt) : module;
+        bool hasObjPtr = ModuleUsesObjPtr(module);
+        if (hasObjPtr)
+        {
+            if (options.Backend == JitBackendKind.NativeJit)
+                throw new PlatformNotSupportedException("Direct CLR managed object access (IrType.ObjPtr) is not supported in browser-wasm native execution; use JitBackendKind.Auto or JitBackendKind.Interpreter.");
+            if (!MicroJitFeatureSwitches.IsInterpreterEnabled)
+                throw MicroJitFeatureSwitches.CreateInterpreterDisabledException();
+            var interpreted = CompiledModule.CreateInterpreted(module, helpers, options.ModuleState, opt, execModule);
+            if (startTimestamp != 0)
+                JitMetrics.RecordCompileDuration(Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds, isNative: false, opt.MetricTagName);
+            return interpreted;
+        }
+
         bool ready = WasmBrowserRuntime.IsReady || await WasmBrowserRuntime.InitializeAsync().ConfigureAwait(false);
         if (!ready)
         {
@@ -539,7 +575,57 @@ public static class JitCompiler
             JitMetrics.RecordCompileDuration(Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds, isNative: true, opt.MetricTagName);
         return compiled;
     }
+
+    private static bool CanExecuteCooperativeGcNatively(IrModule module)
+    {
+        bool hasHardwareFloorCeil = !X86Base.X64.IsSupported || X64CpuFeatures.HasSse41;
+        bool hasHardwareFma = !X86Base.X64.IsSupported || X64CpuFeatures.HasFma;
+        var flags = DirectF64AbiAnalyzer.AnalyzeCallFlagsFast(
+            module,
+            hasNativeCodeBlock: true,
+            hasHardwareFloorCeil,
+            hasHardwareFma,
+            BuiltInRuntimeHelpers.UsingNativeScanStubs);
+        for (int i = 0; i < flags.Length; i++)
+        {
+            if ((flags[i] & FunctionCallFlags.RequiresCooperativeGc) != 0
+                && (flags[i] & FunctionCallFlags.NoManagedCallbacks) == 0)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
 #endif
+
+    private static bool ModuleUsesObjPtr(IrModule module)
+    {
+        for (int f = 0; f < module.Functions.Length; f++)
+        {
+            var fn = module.Functions[f];
+            if (fn.Signature.ReturnType == IrType.ObjPtr)
+                return true;
+            var ps = fn.Signature.Parameters;
+            for (int p = 0; p < ps.Length; p++)
+            {
+                if (ps[p] == IrType.ObjPtr)
+                    return true;
+            }
+            var instrs = fn.Instructions;
+            for (int i = 0; i < instrs.Length; i++)
+            {
+                if (instrs[i].Op is IrOp.ConstNullObj or IrOp.EqObj or IrOp.NeObj or IrOp.SelectObj
+                    or IrOp.CheckNotNull or IrOp.ObjLoadU8 or IrOp.ObjLoadU16 or IrOp.ObjLoadI32
+                    or IrOp.ObjLoadI64 or IrOp.ObjLoadF32 or IrOp.ObjLoadF64 or IrOp.ObjLoadObj
+                    or IrOp.ObjStoreU8 or IrOp.ObjStoreU16 or IrOp.ObjStoreI32 or IrOp.ObjStoreI64
+                    or IrOp.ObjStoreF32 or IrOp.ObjStoreF64 or IrOp.ObjSliceWindow or IrOp.WindowLoadObj)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
 
     /// <summary>
     /// Verifies and compiles <paramref name="module"/> to raw x86-64 machine code bytes without mapping executable memory.
@@ -620,7 +706,7 @@ public static class JitCompiler
 /// double value = session.InvokeF64(3.0, 4.0);
 /// </code>
 /// </example>
-public sealed unsafe class CompiledModule : IDisposable
+public sealed unsafe partial class CompiledModule : IDisposable
 {
     private const int DisposedFlag = unchecked((int)0x8000_0000);
     private const int RefCountMask = 0x7FFF_FFFF;
@@ -629,6 +715,8 @@ public sealed unsafe class CompiledModule : IDisposable
     private readonly IrModule? _execIrModule;
     private readonly string[] _functionNames;
     private readonly IrFunctionSignature[] _functionSignatures;
+    private readonly byte[] _objParamMasks;
+    private readonly bool[] _returnsObjPtr;
     private readonly int _dataCount;
     private readonly HostHelperRegistry? _helpers;
     private readonly bool _hasManagedHelpers;
@@ -796,6 +884,13 @@ public sealed unsafe class CompiledModule : IDisposable
         out bool alwaysSuppressGc,
         out bool autoSuppressSmallBuffer)
     {
+        if ((flags & FunctionCallFlags.RequiresCooperativeGc) != 0)
+        {
+            alwaysSuppressGc = true;
+            autoSuppressSmallBuffer = false;
+            return;
+        }
+
         if ((flags & FunctionCallFlags.PureAcyclicLeaf) != 0)
         {
             alwaysSuppressGc = true;
@@ -844,6 +939,9 @@ public sealed unsafe class CompiledModule : IDisposable
         NativeBufferDescriptor* buffers,
         int bufferCount)
     {
+        if ((flags & FunctionCallFlags.RequiresCooperativeGc) != 0)
+            return true;
+
         if ((flags & FunctionCallFlags.PureAcyclicLeaf) != 0)
             return true;
 
@@ -930,11 +1028,16 @@ public sealed unsafe class CompiledModule : IDisposable
         _tierCounters = tierCounters;
         _functionNames = new string[fnCount];
         _functionSignatures = new IrFunctionSignature[fnCount];
+        _objParamMasks = new byte[fnCount];
+        _returnsObjPtr = new bool[fnCount];
         _funcOptLevels = new OptimizationLevel[fnCount];
         for (int i = 0; i < fnCount; i++)
         {
+            var sig = irModule.Functions[i].Signature;
             _functionNames[i] = irModule.Functions[i].Name;
-            _functionSignatures[i] = irModule.Functions[i].Signature;
+            _functionSignatures[i] = sig;
+            _objParamMasks[i] = ComputeObjParamMask(sig);
+            _returnsObjPtr[i] = sig.ReturnType == IrType.ObjPtr;
             _funcOptLevels[i] = tierPlans is not null ? tierPlans[i][0].ReportedLevel : optimization.Level;
         }
         _dataCount = irModule.ConstData.Length;
@@ -1583,11 +1686,16 @@ public sealed unsafe class CompiledModule : IDisposable
         int fnCount = irModule.Functions.Length;
         _functionNames = new string[fnCount];
         _functionSignatures = new IrFunctionSignature[fnCount];
+        _objParamMasks = new byte[fnCount];
+        _returnsObjPtr = new bool[fnCount];
         _funcOptLevels = new OptimizationLevel[fnCount];
         for (int i = 0; i < fnCount; i++)
         {
+            var sig = irModule.Functions[i].Signature;
             _functionNames[i] = irModule.Functions[i].Name;
-            _functionSignatures[i] = irModule.Functions[i].Signature;
+            _functionSignatures[i] = sig;
+            _objParamMasks[i] = ComputeObjParamMask(sig);
+            _returnsObjPtr[i] = sig.ReturnType == IrType.ObjPtr;
             _funcOptLevels[i] = optimization.Level;
         }
         _dataCount = irModule.ConstData.Length;
@@ -2489,6 +2597,7 @@ public sealed unsafe class CompiledModule : IDisposable
         HandleTable? handleTable,
         object? callState = null)
     {
+        ThrowIfRequiresObjectInvocation(funcIndex);
 #if NET8_0_OR_GREATER
         if (_tiering is not null)
             return ExecuteRaw4Tiered(funcIndex, buffers, bufferCount, arg0, arg1, arg2, arg3, in options, handleTable, callState);
@@ -2694,6 +2803,7 @@ public sealed unsafe class CompiledModule : IDisposable
         long arg6 = 0,
         long arg7 = 0)
     {
+        ThrowIfRequiresObjectInvocation(funcIndex);
 #if NET8_0_OR_GREATER
         if (_tiering is not null)
             return ExecuteRawTiered(funcIndex, buffers, bufferCount, arg0, arg1, arg2, arg3, options, handleTable, callState, arg4, arg5, arg6, arg7);
@@ -3379,11 +3489,12 @@ public sealed unsafe class CompiledModule : IDisposable
 /// }
 /// </code>
 /// </example>
-public unsafe ref struct ExecutionSession
+public unsafe ref partial struct ExecutionSession
 {
     private readonly CompiledModule _module;
     private readonly CompiledModule.ModuleExecutionLease _lease;
     private readonly int _funcIndex;
+    private readonly bool _requiresObjectInvocation;
     private nint _fnPtr;
     private nint _directPtr;
     private DirectAbiKind _directKind;
@@ -3430,6 +3541,7 @@ public unsafe ref struct ExecutionSession
         _module = module;
         _lease = lease;
         _funcIndex = funcIndex;
+        _requiresObjectInvocation = module.UsesDirectObjectAbi(funcIndex);
         _fnPtr = fnPtr;
         _directPtr = directPtr;
         _directKind = directKind;
@@ -3552,6 +3664,7 @@ public unsafe ref struct ExecutionSession
     private long InvokeCore(NativeBufferDescriptor* buffers, int bufferCount, long arg0, long arg1, long arg2, long arg3)
     {
         if (_disposed) ThrowDisposed();
+        if (_requiresObjectInvocation) CompiledModule.ThrowRequiresObjectInvocation();
 
 #if NET8_0_OR_GREATER
         if (_tiering is not null)
@@ -4679,7 +4792,7 @@ public unsafe ref struct ExecutionSession
 /// double fast = session.InvokeF64(5.0, 12.0);
 /// </code>
 /// </example>
-public readonly struct CompiledFunction
+public readonly partial struct CompiledFunction
 {
     private readonly CompiledModule _module;
     private readonly int _funcIndex;
@@ -4695,6 +4808,12 @@ public readonly struct CompiledFunction
     /// and <see cref="ExecutionSession.InvokeF64(double, double, double, double)"/>.
     /// </summary>
     public bool UsesDirectF64Abi => _module.HasDirectF64FastPath(_funcIndex);
+
+    /// <summary>
+    /// Gets a value indicating whether this function accepts or returns direct cooperative-GC managed object pointers
+    /// (<see cref="IrType.ObjPtr"/>) and must be invoked through an object-aware <c>Invoke*WithObject</c> overload.
+    /// </summary>
+    public bool UsesDirectObjectAbi => _module.UsesDirectObjectAbi(_funcIndex);
 
     /// <summary>
     /// Gets a value indicating whether this function was compiled with any of MicroJit's trap-free, zero-context

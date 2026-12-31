@@ -181,18 +181,27 @@ public abstract partial class JitExpression
 
     /// <summary>
     /// Creates a <see cref="JitFieldAccessExpression"/> reading (or targeting for assignment) <paramref name="field"/>
-    /// on <paramref name="target"/> (a scoped struct window, a physically-promoted <see cref="StructVariable{TStruct}"/>,
-    /// or an inline <see cref="NewStruct{TStruct}(ValueTuple{JitField, JitExpression}[])"/> expression).
+    /// on <paramref name="target"/> (a managed class instance for <see cref="JitField.Class{TClass, TField}(ClassFieldRef{TClass, TField}, string?)"/>,
+    /// or a scoped struct window, physically-promoted <see cref="StructVariable{TStruct}"/>, or inline
+    /// <see cref="NewStruct{TStruct}(ValueTuple{JitField, JitExpression}[])"/> for <see cref="JitField.Struct{TStruct, TField}"/>).
     /// </summary>
-    /// <param name="target">The struct window, local struct variable, or struct constructor expression.</param>
-    /// <param name="field">The verified field descriptor created via <see cref="JitField.Struct{TStruct, TField}"/> or <see cref="JitField.ReadOnlyStruct{TStruct, TField}"/>.</param>
+    /// <param name="target">The managed class expression, struct window, local struct variable, or struct constructor expression.</param>
+    /// <param name="field">The verified field descriptor created via <see cref="JitField.Struct{TStruct, TField}"/>, <see cref="JitField.ReadOnlyStruct{TStruct, TField}"/>, <see cref="JitField.Class{TClass, TField}(ClassFieldRef{TClass, TField}, string?)"/>, or <see cref="JitField.ReadOnlyClass{TClass, TField}(ReadOnlyClassFieldRef{TClass, TField}, string?)"/>.</param>
     /// <returns>A <see cref="JitFieldAccessExpression"/> of type <see cref="JitField.JitType"/>.</returns>
     public static JitFieldAccessExpression Field(JitExpression target, JitField field)
     {
         ArgumentNullException.ThrowIfNull(target);
         ArgumentNullException.ThrowIfNull(field);
         if (!field.IsValueTypeOwner)
-            throw new NotSupportedException($"Field '{field}' targets a reference type, which is not yet supported on struct accessors.");
+        {
+            RequireType(target, JitType.Object, nameof(target));
+            Type? objClrType = GetExpressionClrType(target);
+            if (objClrType is not null && !field.OwnerType.IsAssignableFrom(objClrType))
+                throw new ArgumentException(
+                    $"Field '{field}' belongs to '{field.OwnerType.Name}', but target has CLR type '{objClrType.Name}'.",
+                    nameof(field));
+            return new JitFieldAccessExpression(target, field);
+        }
 
         Type? targetClrType = target switch
         {
@@ -430,7 +439,10 @@ public abstract partial class JitExpression
         ArgumentNullException.ThrowIfNull(fieldExpr, paramName);
         if (fieldExpr.Field.IsReadOnly)
             throw new ArgumentException($"Field '{fieldExpr.Field}' is read-only and cannot be assigned.", paramName);
-        if (fieldExpr.Target is not JitParameterExpression)
+        if (fieldExpr.Field.StorageKind == JitFieldStorageKind.ObjectRef)
+            throw new NotSupportedException(
+                $"Assigning managed reference field '{fieldExpr.Field}' requires GC write barriers, which are scheduled for Phase 4.");
+        if (fieldExpr.Field.IsValueTypeOwner && fieldExpr.Target is not JitParameterExpression)
             throw new ArgumentException($"Cannot assign to field '{fieldExpr.Field}' on a temporary r-value '{fieldExpr.Target.NodeType}'.", paramName);
     }
 

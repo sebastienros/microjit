@@ -61,6 +61,12 @@ internal static class JitExpressionCompiler
         JitCompileOptions? options,
         bool verify = true)
     {
+        DetectDirectObjectUsage(lambda.Body, out bool useDirectObjectPtr, out bool usesHelperOrInvoke, callTargets: null, callerIndex: 0);
+        if (useDirectObjectPtr && usesHelperOrInvoke)
+            throw new NotSupportedException(
+                "Direct managed object access (JitField.Class, string/array accessors) executes in cooperative no-GC mode " +
+                "and cannot be combined with managed host helpers or JitExpression.Invoke in the same function.");
+
         var mb = new IrModuleBuilder();
 
         if (options?.ConstData is not null)
@@ -79,18 +85,185 @@ internal static class JitExpressionCompiler
 
         var irParamTypes = new IrType[lambda.Parameters.Length];
         for (int i = 0; i < lambda.Parameters.Length; i++)
-            irParamTypes[i] = lambda.Parameters[i].Type.ToIrType();
+            irParamTypes[i] = lambda.Parameters[i].Type.ToIrType(useDirectObjectPtr);
 
         var invokeSink = new InvokeHelperSink(mb, options?.Helpers, mutateBase: false);
-        var fn = mb.DefineFunction(lambda.Name, lambda.ReturnType.ToIrType(), irParamTypes);
-        LowerFunctionBody(fn, lambda, invokeSink);
+        var fn = mb.DefineFunction(lambda.Name, lambda.ReturnType.ToIrType(useDirectObjectPtr), irParamTypes);
+        LowerFunctionBody(fn, lambda, invokeSink, useDirectObjectPtr);
         return (mb.Build(verify: verify), invokeSink.EffectiveHelpers);
     }
 
-    public static void LowerFunctionBody(IrFunctionBuilder fn, JitLambdaExpression lambda, InvokeHelperSink invokeSink)
+    public static void LowerFunctionBody(
+        IrFunctionBuilder fn,
+        JitLambdaExpression lambda,
+        InvokeHelperSink invokeSink,
+        bool useDirectObjectPtr = false)
     {
-        var lowerer = new FunctionLowerer(fn, lambda, invokeSink);
+        var lowerer = new FunctionLowerer(fn, lambda, invokeSink, useDirectObjectPtr);
         lowerer.Lower();
+    }
+
+    internal static void DetectDirectObjectUsage(
+        JitExpression? expr,
+        out bool usesDirectObj,
+        out bool usesHelperOrInvoke,
+        List<int>?[]? callTargets,
+        int callerIndex)
+    {
+        bool directObj = false;
+        bool helperOrInvoke = false;
+        Scan(expr);
+        usesDirectObj = directObj;
+        usesHelperOrInvoke = helperOrInvoke;
+
+        void Scan(JitExpression? node)
+        {
+            if (node is null) return;
+            switch (node)
+            {
+                case JitUnaryExpression u:
+                    Scan(u.Operand);
+                    break;
+                case JitBinaryExpression b:
+                    Scan(b.Left);
+                    Scan(b.Right);
+                    break;
+                case JitFmaExpression fma:
+                    Scan(fma.A);
+                    Scan(fma.B);
+                    Scan(fma.C);
+                    break;
+                case JitConditionalExpression c:
+                    Scan(c.Test);
+                    Scan(c.IfTrue);
+                    Scan(c.IfFalse);
+                    break;
+                case JitBlockExpression blk:
+                    foreach (var e in blk.Expressions) Scan(e);
+                    break;
+                case JitLoopExpression lp:
+                    Scan(lp.Body);
+                    break;
+                case JitWhileExpression wh:
+                    Scan(wh.Test);
+                    Scan(wh.Body);
+                    break;
+                case JitForExpression fr:
+                    Scan(fr.Initializer);
+                    Scan(fr.Test);
+                    Scan(fr.Step);
+                    Scan(fr.Body);
+                    break;
+                case JitSwitchExpression sw:
+                    Scan(sw.SwitchValue);
+                    foreach (var sc in sw.Cases) Scan(sc.Body);
+                    Scan(sw.DefaultBody);
+                    break;
+                case JitGotoExpression g:
+                    Scan(g.Value);
+                    break;
+                case JitLabelExpression lbl:
+                    Scan(lbl.DefaultValue);
+                    break;
+                case JitCallExpression call:
+                    if (call.Helper is not null)
+                        helperOrInvoke = true;
+                    else if (call.Function is not null && callTargets is not null)
+                        (callTargets[callerIndex] ??= new List<int>()).Add(call.Function.Id.Index);
+                    foreach (var a in call.Arguments) Scan(a);
+                    break;
+                case JitInvokeExpression inv:
+                    helperOrInvoke = true;
+                    Scan(inv.Callback);
+                    foreach (var a in inv.Arguments) Scan(a);
+                    break;
+                case JitBufferLoadExpression bl:
+                    Scan(bl.ByteOffset);
+                    break;
+                case JitBufferStoreExpression bs:
+                    Scan(bs.ByteOffset);
+                    Scan(bs.Value);
+                    break;
+                case JitWindowScopeExpression ws:
+                    Scan(ws.ByteOffset);
+                    Scan(ws.Body);
+                    break;
+                case JitWindowStoreExpression wst:
+                    Scan(wst.Value);
+                    break;
+                case JitDataLoadExpression dl:
+                    Scan(dl.ByteOffset);
+                    break;
+                case JitScanExpression sc:
+                    Scan(sc.StartIndex);
+                    Scan(sc.Arg1);
+                    Scan(sc.Arg2);
+                    break;
+                case JitFieldAccessExpression fa:
+                    if (!fa.Field.IsValueTypeOwner)
+                        directObj = true;
+                    Scan(fa.Target);
+                    break;
+                case JitStructScopeExpression ss:
+                    Scan(ss.ElementIndex);
+                    Scan(ss.Body);
+                    break;
+                case JitForEachStructExpression fe:
+                    Scan(fe.Body);
+                    break;
+                case JitNewStructExpression ns:
+                    foreach (var init in ns.Initializers) Scan(init.Value);
+                    break;
+                case JitStoreStructExpression st:
+                    Scan(st.Value);
+                    break;
+                case JitCheckNotNullExpression cn:
+                    directObj = true;
+                    Scan(cn.Target);
+                    break;
+                case JitStringLengthExpression sl:
+                    directObj = true;
+                    Scan(sl.Target);
+                    break;
+                case JitStringCharExpression sc:
+                    directObj = true;
+                    Scan(sc.Target);
+                    Scan(sc.Index);
+                    break;
+                case JitStringSliceScopeExpression sss:
+                    directObj = true;
+                    Scan(sss.Target);
+                    Scan(sss.StartIndex);
+                    Scan(sss.Body);
+                    break;
+                case JitArrayLengthExpression al:
+                    directObj = true;
+                    Scan(al.Target);
+                    break;
+                case JitArrayGetExpression ag:
+                    directObj = true;
+                    Scan(ag.Target);
+                    Scan(ag.Index);
+                    break;
+                case JitArraySetExpression ast:
+                    directObj = true;
+                    Scan(ast.Target);
+                    Scan(ast.Index);
+                    Scan(ast.Value);
+                    break;
+                case JitArraySliceScopeExpression ass:
+                    directObj = true;
+                    Scan(ass.Target);
+                    Scan(ass.StartIndex);
+                    Scan(ass.Body);
+                    break;
+                case JitForEachArrayExpression fea:
+                    directObj = true;
+                    Scan(fea.Target);
+                    Scan(fea.Body);
+                    break;
+            }
+        }
     }
 
     private struct FunctionLowerer
@@ -98,6 +271,7 @@ internal static class JitExpressionCompiler
         private readonly IrFunctionBuilder _fn;
         private readonly JitLambdaExpression _lambda;
         private readonly InvokeHelperSink _invokeSink;
+        private readonly bool _useDirectObjectPtr;
 
         // Pre-scanned metadata (lazily allocated only when mutated params, labels, or promoted structs exist)
         private HashSet<JitParameterExpression>? _mutatedParams;
@@ -114,7 +288,7 @@ internal static class JitExpressionCompiler
 
         private readonly record struct LabelSlot(IrLabel Label, LocalSlot? ValueLocal);
 
-        private readonly record struct LocalSlot(JitType Type, LocalI32 I32, LocalI64 I64, LocalF32 F32, LocalF64 F64);
+        private readonly record struct LocalSlot(JitType Type, LocalI32 I32, LocalI64 I64, LocalF32 F32, LocalF64 F64, LocalObj Obj);
 
         private readonly record struct VarBinding(bool IsParam, int ParamIndex, LocalSlot Local);
 
@@ -122,11 +296,16 @@ internal static class JitExpressionCompiler
 
         private readonly record struct PromotedFieldSlot(JitField Field, LocalSlot Local);
 
-        public FunctionLowerer(IrFunctionBuilder fn, JitLambdaExpression lambda, InvokeHelperSink invokeSink)
+        public FunctionLowerer(
+            IrFunctionBuilder fn,
+            JitLambdaExpression lambda,
+            InvokeHelperSink invokeSink,
+            bool useDirectObjectPtr)
         {
             _fn = fn;
             _lambda = lambda;
             _invokeSink = invokeSink;
+            _useDirectObjectPtr = useDirectObjectPtr;
         }
 
         public void Lower()
@@ -390,6 +569,53 @@ internal static class JitExpressionCompiler
                     PreScan(st.Value);
                     break;
 
+                case JitCheckNotNullExpression cn:
+                    PreScan(cn.Target);
+                    break;
+
+                case JitStringLengthExpression sl:
+                    PreScan(sl.Target);
+                    break;
+
+                case JitStringCharExpression sc:
+                    PreScan(sc.Target);
+                    PreScan(sc.Index);
+                    break;
+
+                case JitStringSliceScopeExpression sss:
+                    PreScan(sss.Target);
+                    PreScan(sss.StartIndex);
+                    PreScan(sss.Body);
+                    break;
+
+                case JitArrayLengthExpression al:
+                    PreScan(al.Target);
+                    break;
+
+                case JitArrayGetExpression ag:
+                    PreScan(ag.Target);
+                    PreScan(ag.Index);
+                    break;
+
+                case JitArraySetExpression ast:
+                    PreScan(ast.Target);
+                    PreScan(ast.Index);
+                    PreScan(ast.Value);
+                    break;
+
+                case JitArraySliceScopeExpression ass:
+                    PreScan(ass.Target);
+                    PreScan(ass.StartIndex);
+                    PreScan(ass.Body);
+                    break;
+
+                case JitForEachArrayExpression fea:
+                    RegisterLabel(fea.BreakLabel);
+                    RegisterLabel(fea.ContinueLabel);
+                    PreScan(fea.Target);
+                    PreScan(fea.Body);
+                    break;
+
                 case JitLambdaExpression:
                     throw new NotSupportedException("Nested lambdas are not supported inside MicroJit expressions. Declare separate functions via JitProgramBuilder instead.");
             }
@@ -435,10 +661,13 @@ internal static class JitExpressionCompiler
 
         private LocalSlot DeclareLocal(JitType type) => type switch
         {
-            JitType.Bool or JitType.Int32 => new LocalSlot(type, _fn.DeclareLocalI32(), default, default, default),
-            JitType.Int64 or JitType.Object => new LocalSlot(type, default, _fn.DeclareLocalI64(), default, default),
-            JitType.Single => new LocalSlot(type, default, default, _fn.DeclareLocalF32(), default),
-            JitType.Double => new LocalSlot(type, default, default, default, _fn.DeclareLocalF64()),
+            JitType.Bool or JitType.Int32 => new LocalSlot(type, _fn.DeclareLocalI32(), default, default, default, default),
+            JitType.Int64 => new LocalSlot(type, default, _fn.DeclareLocalI64(), default, default, default),
+            JitType.Object => _useDirectObjectPtr
+                ? new LocalSlot(type, default, default, default, default, _fn.DeclareLocalObj())
+                : new LocalSlot(type, default, _fn.DeclareLocalI64(), default, default, default),
+            JitType.Single => new LocalSlot(type, default, default, _fn.DeclareLocalF32(), default, default),
+            JitType.Double => new LocalSlot(type, default, default, default, _fn.DeclareLocalF64(), default),
             _ => throw new InvalidOperationException($"Cannot declare local of type {type}."),
         };
 
@@ -447,7 +676,11 @@ internal static class JitExpressionCompiler
             switch (slot.Type)
             {
                 case JitType.Bool or JitType.Int32: _fn.StoreLocal(slot.I32, AsI32(val)); break;
-                case JitType.Int64 or JitType.Object: _fn.StoreLocal(slot.I64, AsI64(val)); break;
+                case JitType.Int64: _fn.StoreLocal(slot.I64, AsI64(val)); break;
+                case JitType.Object:
+                    if (_useDirectObjectPtr) _fn.StoreLocal(slot.Obj, AsObj(val));
+                    else _fn.StoreLocal(slot.I64, AsI64(val));
+                    break;
                 case JitType.Single: _fn.StoreLocal(slot.F32, AsF32(val)); break;
                 case JitType.Double: _fn.StoreLocal(slot.F64, AsF64(val)); break;
             }
@@ -458,7 +691,11 @@ internal static class JitExpressionCompiler
             switch (slot.Type)
             {
                 case JitType.Bool or JitType.Int32: _fn.StoreLocal(slot.I32, _fn.ConstI32(0)); break;
-                case JitType.Int64 or JitType.Object: _fn.StoreLocal(slot.I64, _fn.ConstI64(0)); break;
+                case JitType.Int64: _fn.StoreLocal(slot.I64, _fn.ConstI64(0)); break;
+                case JitType.Object:
+                    if (_useDirectObjectPtr) _fn.StoreLocal(slot.Obj, _fn.ConstNullObj());
+                    else _fn.StoreLocal(slot.I64, _fn.ConstI64(0));
+                    break;
                 case JitType.Single: _fn.StoreLocal(slot.F32, _fn.ConstF32(0f)); break;
                 case JitType.Double: _fn.StoreLocal(slot.F64, _fn.ConstF64(0.0)); break;
             }
@@ -467,7 +704,8 @@ internal static class JitExpressionCompiler
         private IrValue LoadLocal(LocalSlot slot) => slot.Type switch
         {
             JitType.Bool or JitType.Int32 => _fn.LoadLocal(slot.I32).AsValue(),
-            JitType.Int64 or JitType.Object => _fn.LoadLocal(slot.I64).AsValue(),
+            JitType.Int64 => _fn.LoadLocal(slot.I64).AsValue(),
+            JitType.Object => _useDirectObjectPtr ? _fn.LoadLocal(slot.Obj).AsValue() : _fn.LoadLocal(slot.I64).AsValue(),
             JitType.Single => _fn.LoadLocal(slot.F32).AsValue(),
             JitType.Double => _fn.LoadLocal(slot.F64).AsValue(),
             _ => throw new InvalidOperationException($"Cannot load local of type {slot.Type}."),
@@ -477,7 +715,8 @@ internal static class JitExpressionCompiler
         {
             JitType.Bool => _fn.Ne(_fn.ArgI32(index), _fn.ConstI32(0)).AsValue(),
             JitType.Int32 => _fn.ArgI32(index).AsValue(),
-            JitType.Int64 or JitType.Object => _fn.ArgI64(index).AsValue(),
+            JitType.Int64 => _fn.ArgI64(index).AsValue(),
+            JitType.Object => _useDirectObjectPtr ? _fn.ArgObj(index).AsValue() : _fn.ArgI64(index).AsValue(),
             JitType.Single => _fn.ArgF32(index).AsValue(),
             JitType.Double => _fn.ArgF64(index).AsValue(),
             _ => throw new InvalidOperationException($"Unsupported parameter type {type}."),
@@ -504,7 +743,8 @@ internal static class JitExpressionCompiler
                     return d.Type switch
                     {
                         JitType.Bool or JitType.Int32 => _fn.ConstI32(0).AsValue(),
-                        JitType.Int64 or JitType.Object => _fn.ConstI64(0).AsValue(),
+                        JitType.Int64 => _fn.ConstI64(0).AsValue(),
+                        JitType.Object => _useDirectObjectPtr ? _fn.ConstNullObj().AsValue() : _fn.ConstI64(0).AsValue(),
                         JitType.Single => _fn.ConstF32(0f).AsValue(),
                         JitType.Double => _fn.ConstF64(0.0).AsValue(),
                         _ => IrValue.None,
@@ -609,6 +849,34 @@ internal static class JitExpressionCompiler
                 case JitStoreStructExpression st:
                     EmitStoreStruct(st);
                     return IrValue.None;
+
+                case JitCheckNotNullExpression cn:
+                    return EmitCheckNotNull(cn, needValue);
+
+                case JitStringLengthExpression sl:
+                    return EmitStringLength(sl, needValue);
+
+                case JitStringCharExpression sc:
+                    return EmitStringChar(sc, needValue);
+
+                case JitStringSliceScopeExpression sss:
+                    return EmitStringSliceScope(sss, needValue);
+
+                case JitArrayLengthExpression al:
+                    return EmitArrayLength(al, needValue);
+
+                case JitArrayGetExpression ag:
+                    return EmitArrayGet(ag, needValue);
+
+                case JitArraySetExpression ast:
+                    EmitArraySet(ast);
+                    return IrValue.None;
+
+                case JitArraySliceScopeExpression ass:
+                    return EmitArraySliceScope(ass, needValue);
+
+                case JitForEachArrayExpression fea:
+                    return EmitForEachArray(fea, needValue);
 
                 default:
                     throw new NotSupportedException($"Unsupported expression node '{expr.GetType().Name}'.");
@@ -898,8 +1166,10 @@ internal static class JitExpressionCompiler
                 (JitExpressionType.LeftShift, JitType.Int64) => _fn.Shl(AsI64(l), AsI64(r)).AsValue(),
                 (JitExpressionType.RightShift, JitType.Int64) => _fn.ShrS(AsI64(l), AsI64(r)).AsValue(),
                 (JitExpressionType.UnsignedRightShift, JitType.Int64) => _fn.ShrU(AsI64(l), AsI64(r)).AsValue(),
-                (JitExpressionType.Equal, JitType.Int64 or JitType.Object) => _fn.Eq(AsI64(l), AsI64(r)).AsValue(),
-                (JitExpressionType.NotEqual, JitType.Int64 or JitType.Object) => _fn.Ne(AsI64(l), AsI64(r)).AsValue(),
+                (JitExpressionType.Equal, JitType.Int64) => _fn.Eq(AsI64(l), AsI64(r)).AsValue(),
+                (JitExpressionType.NotEqual, JitType.Int64) => _fn.Ne(AsI64(l), AsI64(r)).AsValue(),
+                (JitExpressionType.Equal, JitType.Object) => _useDirectObjectPtr ? _fn.Eq(AsObj(l), AsObj(r)).AsValue() : _fn.Eq(AsI64(l), AsI64(r)).AsValue(),
+                (JitExpressionType.NotEqual, JitType.Object) => _useDirectObjectPtr ? _fn.Ne(AsObj(l), AsObj(r)).AsValue() : _fn.Ne(AsI64(l), AsI64(r)).AsValue(),
                 (JitExpressionType.LessThan, JitType.Int64) => _fn.LtS(AsI64(l), AsI64(r)).AsValue(),
                 (JitExpressionType.LessThanOrEqual, JitType.Int64) => _fn.LeS(AsI64(l), AsI64(r)).AsValue(),
                 (JitExpressionType.GreaterThan, JitType.Int64) => _fn.GtS(AsI64(l), AsI64(r)).AsValue(),
@@ -957,7 +1227,10 @@ internal static class JitExpressionCompiler
                 return cond.Type switch
                 {
                     JitType.Bool or JitType.Int32 => _fn.Select(cI32, AsI32(tVal), AsI32(fVal)).AsValue(),
-                    JitType.Int64 or JitType.Object => _fn.Select(cI32, AsI64(tVal), AsI64(fVal)).AsValue(),
+                    JitType.Int64 => _fn.Select(cI32, AsI64(tVal), AsI64(fVal)).AsValue(),
+                    JitType.Object => _useDirectObjectPtr
+                        ? _fn.Select(cI32, AsObj(tVal), AsObj(fVal)).AsValue()
+                        : _fn.Select(cI32, AsI64(tVal), AsI64(fVal)).AsValue(),
                     JitType.Single => _fn.Select(cI32, AsF32(tVal), AsF32(fVal)).AsValue(),
                     JitType.Double => _fn.Select(cI32, AsF64(tVal), AsF64(fVal)).AsValue(),
                     _ => throw new NotSupportedException($"Select does not support {cond.Type}."),
@@ -1520,6 +1793,14 @@ internal static class JitExpressionCompiler
 
         private IrValue EmitFieldAccess(JitFieldAccessExpression fa, bool needValue)
         {
+            if (!fa.Field.IsValueTypeOwner)
+            {
+                var targetVal = Emit(fa.Target, needValue: true);
+                if (_terminated) return IrValue.None;
+                var nonNull = _fn.CheckNotNull(AsObj(targetVal));
+                return needValue ? EmitObjFieldLoad(nonNull, fa.Field) : IrValue.None;
+            }
+
             if (fa.Target is JitNewStructExpression ns)
             {
                 IrValue matched = IrValue.None;
@@ -1596,6 +1877,34 @@ internal static class JitExpressionCompiler
 
         private IrValue EmitFieldAssignment(JitBinaryExpression b, JitFieldAccessExpression fieldTarget, bool needValue)
         {
+            if (!fieldTarget.Field.IsValueTypeOwner)
+            {
+                var targetVal = Emit(fieldTarget.Target, needValue: true);
+                if (_terminated) return IrValue.None;
+                var obj = AsObj(targetVal);
+
+                if (b.NodeType == JitExpressionType.Assign)
+                {
+                    var rv = Emit(b.Right, needValue: true);
+                    if (_terminated) return IrValue.None;
+                    var nonNullAssign = _fn.CheckNotNull(obj);
+                    var normalized = NormalizeFieldValueForStorage(fieldTarget.Field.StorageKind, rv);
+                    EmitObjFieldStore(nonNullAssign, fieldTarget.Field, normalized);
+                    return needValue ? normalized : IrValue.None;
+                }
+
+                var nonNullCompound = _fn.CheckNotNull(obj);
+                var curObjVal = EmitObjFieldLoad(nonNullCompound, fieldTarget.Field);
+                var rhsObj = Emit(b.Right, needValue: true);
+                if (_terminated) return IrValue.None;
+
+                var innerObjOp = CompoundAssignToBinaryOp(b.NodeType);
+                var computedObj = EmitBinaryOp(innerObjOp, fieldTarget.Type, curObjVal, rhsObj);
+                var normalizedObj = NormalizeFieldValueForStorage(fieldTarget.Field.StorageKind, computedObj);
+                EmitObjFieldStore(nonNullCompound, fieldTarget.Field, normalizedObj);
+                return needValue ? normalizedObj : IrValue.None;
+            }
+
             if (b.NodeType == JitExpressionType.Assign)
             {
                 var rv = Emit(b.Right, needValue: true);
@@ -1619,6 +1928,27 @@ internal static class JitExpressionCompiler
 
         private IrValue EmitFieldIncDec(JitFieldAccessExpression fieldTarget, bool isInc, bool isPost, bool needValue)
         {
+            if (!fieldTarget.Field.IsValueTypeOwner)
+            {
+                var targetVal = Emit(fieldTarget.Target, needValue: true);
+                if (_terminated) return IrValue.None;
+                var nonNull = _fn.CheckNotNull(AsObj(targetVal));
+                var oldObjVal = EmitObjFieldLoad(nonNull, fieldTarget.Field);
+
+                IrValue rawObjNew = fieldTarget.Type switch
+                {
+                    JitType.Int32 => (isInc ? _fn.Add(AsI32(oldObjVal), _fn.ConstI32(1)) : _fn.Sub(AsI32(oldObjVal), _fn.ConstI32(1))).AsValue(),
+                    JitType.Int64 => (isInc ? _fn.Add(AsI64(oldObjVal), _fn.ConstI64(1)) : _fn.Sub(AsI64(oldObjVal), _fn.ConstI64(1))).AsValue(),
+                    JitType.Single => (isInc ? _fn.Add(AsF32(oldObjVal), _fn.ConstF32(1f)) : _fn.Sub(AsF32(oldObjVal), _fn.ConstF32(1f))).AsValue(),
+                    JitType.Double => (isInc ? _fn.Add(AsF64(oldObjVal), _fn.ConstF64(1.0)) : _fn.Sub(AsF64(oldObjVal), _fn.ConstF64(1.0))).AsValue(),
+                    _ => throw new InvalidOperationException(),
+                };
+
+                var newObjVal = NormalizeFieldValueForStorage(fieldTarget.Field.StorageKind, rawObjNew);
+                EmitObjFieldStore(nonNull, fieldTarget.Field, newObjVal);
+                return needValue ? (isPost ? oldObjVal : newObjVal) : IrValue.None;
+            }
+
             var oldVal = EmitFieldAccess(fieldTarget, needValue: true);
             if (_terminated) return IrValue.None;
 
@@ -1934,47 +2264,363 @@ internal static class JitExpressionCompiler
             }
         }
 
-        private IrValue EmitWindowFieldLoad(ValWindow win, JitField field) => field.StorageKind switch
+        private IrValue EmitCheckNotNull(JitCheckNotNullExpression cn, bool needValue)
         {
-            JitFieldStorageKind.Bool => _fn.Ne(_fn.WindowLoadU8(win, field.ByteOffset), _fn.ConstI32(0)).AsValue(),
-            JitFieldStorageKind.UInt8 => _fn.WindowLoadU8(win, field.ByteOffset).AsValue(),
-            JitFieldStorageKind.Int8 => _fn.ShrS(_fn.Shl(_fn.WindowLoadU8(win, field.ByteOffset), _fn.ConstI32(24)), _fn.ConstI32(24)).AsValue(),
-            JitFieldStorageKind.UInt16 => _fn.WindowLoadU16(win, field.ByteOffset).AsValue(),
-            JitFieldStorageKind.Int16 => _fn.ShrS(_fn.Shl(_fn.WindowLoadU16(win, field.ByteOffset), _fn.ConstI32(16)), _fn.ConstI32(16)).AsValue(),
-            JitFieldStorageKind.Int32 => _fn.WindowLoadI32(win, field.ByteOffset).AsValue(),
-            JitFieldStorageKind.Int64 => _fn.WindowLoadI64(win, field.ByteOffset).AsValue(),
-            JitFieldStorageKind.Single => _fn.WindowLoadF32(win, field.ByteOffset).AsValue(),
-            JitFieldStorageKind.Double => _fn.WindowLoadF64(win, field.ByteOffset).AsValue(),
+            var val = Emit(cn.Target, needValue: true);
+            if (_terminated) return IrValue.None;
+            var nonNull = _fn.CheckNotNull(AsObj(val));
+            return needValue ? nonNull.AsValue() : IrValue.None;
+        }
+
+        private IrValue EmitStringLength(JitStringLengthExpression sl, bool needValue)
+        {
+            var val = Emit(sl.Target, needValue: true);
+            if (_terminated) return IrValue.None;
+            var nonNull = _fn.CheckNotNull(AsObj(val));
+            return needValue ? _fn.ObjLoadI32(nonNull, ClrObjectLayout.StringLengthOffset).AsValue() : IrValue.None;
+        }
+
+        private IrValue EmitStringChar(JitStringCharExpression sc, bool needValue)
+        {
+            var strVal = Emit(sc.Target, needValue: true);
+            if (_terminated) return IrValue.None;
+            var idxVal = Emit(sc.Index, needValue: true);
+            if (_terminated) return IrValue.None;
+            var nonNull = _fn.CheckNotNull(AsObj(strVal));
+            var win = _fn.ObjSliceWindow(
+                nonNull,
+                AsI32(idxVal),
+                sliceElementCount: 1,
+                ClrObjectLayout.StringLengthOffset,
+                ClrObjectLayout.StringFirstCharOffset,
+                elementSize: sizeof(char),
+                writable: false,
+                allowObjLoad: false);
+            return needValue ? _fn.WindowLoadU16(win, 0).AsValue() : IrValue.None;
+        }
+
+        private IrValue EmitStringSliceScope(JitStringSliceScopeExpression sss, bool needValue)
+        {
+            var strVal = Emit(sss.Target, needValue: true);
+            if (_terminated) return IrValue.None;
+            var startVal = Emit(sss.StartIndex, needValue: true);
+            if (_terminated) return IrValue.None;
+            var nonNull = _fn.CheckNotNull(AsObj(strVal));
+            var win = _fn.ObjSliceWindow(
+                nonNull,
+                AsI32(startVal),
+                sliceElementCount: sss.CharCount,
+                ClrObjectLayout.StringLengthOffset,
+                ClrObjectLayout.StringFirstCharOffset,
+                elementSize: sizeof(char),
+                writable: false,
+                allowObjLoad: false);
+
+            _windows ??= new(ReferenceEqualityComparer.Instance);
+            bool hadPrev = _windows.TryGetValue(sss.WindowVariable, out var prev);
+            _windows[sss.WindowVariable] = win;
+            try
+            {
+                return Emit(sss.Body, needValue: needValue);
+            }
+            finally
+            {
+                if (hadPrev) _windows[sss.WindowVariable] = prev;
+                else _windows.Remove(sss.WindowVariable);
+            }
+        }
+
+        private IrValue EmitArrayLength(JitArrayLengthExpression al, bool needValue)
+        {
+            var val = Emit(al.Target, needValue: true);
+            if (_terminated) return IrValue.None;
+            var nonNull = _fn.CheckNotNull(AsObj(val));
+            return needValue ? _fn.ObjLoadI32(nonNull, al.Layout.LengthOffset).AsValue() : IrValue.None;
+        }
+
+        private IrValue EmitArrayGet(JitArrayGetExpression ag, bool needValue)
+        {
+            var arrVal = Emit(ag.Target, needValue: true);
+            if (_terminated) return IrValue.None;
+            var idxVal = Emit(ag.Index, needValue: true);
+            if (_terminated) return IrValue.None;
+            var nonNull = _fn.CheckNotNull(AsObj(arrVal));
+            var win = _fn.ObjSliceWindow(
+                nonNull,
+                AsI32(idxVal),
+                sliceElementCount: 1,
+                ag.Layout.LengthOffset,
+                ag.Layout.DataOffset,
+                ag.Layout.ElementSize,
+                writable: false,
+                allowObjLoad: ag.Layout.IsReferenceElement);
+            return needValue ? EmitWindowStorageLoad(win, 0, ag.StorageKind) : IrValue.None;
+        }
+
+        private void EmitArraySet(JitArraySetExpression ast)
+        {
+            var arrVal = Emit(ast.Target, needValue: true);
+            if (_terminated) return;
+            var idxVal = Emit(ast.Index, needValue: true);
+            if (_terminated) return;
+            var elemVal = Emit(ast.Value, needValue: true);
+            if (_terminated) return;
+            var nonNull = _fn.CheckNotNull(AsObj(arrVal));
+            var norm = NormalizeFieldValueForStorage(ast.StorageKind, elemVal);
+            var win = _fn.ObjSliceWindow(
+                nonNull,
+                AsI32(idxVal),
+                sliceElementCount: 1,
+                ast.Layout.LengthOffset,
+                ast.Layout.DataOffset,
+                ast.Layout.ElementSize,
+                writable: true,
+                allowObjLoad: false);
+            EmitWindowStorageStore(win, 0, ast.StorageKind, norm);
+        }
+
+        private IrValue EmitArraySliceScope(JitArraySliceScopeExpression ass, bool needValue)
+        {
+            var arrVal = Emit(ass.Target, needValue: true);
+            if (_terminated) return IrValue.None;
+            var startVal = Emit(ass.StartIndex, needValue: true);
+            if (_terminated) return IrValue.None;
+            var nonNull = _fn.CheckNotNull(AsObj(arrVal));
+            var win = _fn.ObjSliceWindow(
+                nonNull,
+                AsI32(startVal),
+                sliceElementCount: ass.ElementCount,
+                ass.Layout.LengthOffset,
+                ass.Layout.DataOffset,
+                ass.Layout.ElementSize,
+                writable: ass.Writable,
+                allowObjLoad: false);
+
+            _windows ??= new(ReferenceEqualityComparer.Instance);
+            bool hadPrev = _windows.TryGetValue(ass.WindowVariable, out var prev);
+            _windows[ass.WindowVariable] = win;
+            try
+            {
+                return Emit(ass.Body, needValue: needValue);
+            }
+            finally
+            {
+                if (hadPrev) _windows[ass.WindowVariable] = prev;
+                else _windows.Remove(ass.WindowVariable);
+            }
+        }
+
+        private IrValue EmitForEachArray(JitForEachArrayExpression fe, bool needValue)
+        {
+            var arrVal = Emit(fe.Target, needValue: true);
+            if (_terminated) return IrValue.None;
+            var arrObj = _fn.CheckNotNull(AsObj(arrVal));
+
+            // Hoist array length outside the loop (length is immutable on .NET arrays)
+            var lenVal = _fn.ObjLoadI32(arrObj, fe.Layout.LengthOffset);
+            var locIdx = _fn.DeclareLocalI32();
+            _fn.StoreLocal(locIdx, _fn.ConstI32(0));
+
+            var breakSlot = fe.BreakLabel is not null ? GetLabelSlot(fe.BreakLabel) : (LabelSlot?)null;
+            if (breakSlot is { ValueLocal: { } initValLocal })
+                StoreDefaultLocal(initValLocal);
+
+            bool hadPrevIdx = false;
+            VarBinding prevIdxBinding = default;
+            LocalSlot userIdxSlot = default;
+            if (fe.IndexVariable is not null)
+            {
+                hadPrevIdx = TryGetVar(fe.IndexVariable, out prevIdxBinding);
+                userIdxSlot = DeclareLocal(JitType.Int32);
+                _vars ??= new(ReferenceEqualityComparer.Instance);
+                _vars[fe.IndexVariable] = new VarBinding(IsParam: false, ParamIndex: -1, Local: userIdxSlot);
+            }
+
+            bool isStructWindow = fe.ElementStorageKind is null;
+            bool hadPrevElemVar = false;
+            VarBinding prevElemBinding = default;
+            LocalSlot elemSlot = default;
+            if (!isStructWindow)
+            {
+                hadPrevElemVar = TryGetVar(fe.ElementVariable, out prevElemBinding);
+                elemSlot = DeclareLocal(fe.ElementVariable.Type);
+                _vars ??= new(ReferenceEqualityComparer.Instance);
+                _vars[fe.ElementVariable] = new VarBinding(IsParam: false, ParamIndex: -1, Local: elemSlot);
+            }
+
+            var lblTest = _fn.DefineLabel();
+            var lblContinue = fe.ContinueLabel is not null ? GetLabelSlot(fe.ContinueLabel).Label : _fn.DefineLabel();
+            var lblBreak = breakSlot?.Label ?? _fn.DefineLabel();
+
+            try
+            {
+                _fn.MarkLabel(lblTest);
+                _terminated = false;
+
+                var curIdx = _fn.LoadLocal(locIdx);
+                _fn.BranchIfFalse(_fn.LtS(curIdx, lenVal), lblBreak);
+                if (fe.FuelPerIteration > 0)
+                    _fn.CheckFuel(fe.FuelPerIteration);
+
+                if (fe.IndexVariable is not null)
+                    _fn.StoreLocal(userIdxSlot.I32, curIdx);
+
+                var win = _fn.ObjSliceWindow(
+                    arrObj,
+                    curIdx,
+                    sliceElementCount: 1,
+                    fe.Layout.LengthOffset,
+                    fe.Layout.DataOffset,
+                    fe.Layout.ElementSize,
+                    writable: fe.Writable,
+                    allowObjLoad: fe.Layout.IsReferenceElement && !fe.Writable);
+
+                if (isStructWindow)
+                {
+                    _windows ??= new(ReferenceEqualityComparer.Instance);
+                    bool hadPrevWin = _windows.TryGetValue(fe.ElementVariable, out var prevWin);
+                    _windows[fe.ElementVariable] = win;
+                    try
+                    {
+                        Emit(fe.Body, needValue: false);
+                    }
+                    finally
+                    {
+                        if (hadPrevWin) _windows[fe.ElementVariable] = prevWin;
+                        else _windows.Remove(fe.ElementVariable);
+                    }
+                }
+                else
+                {
+                    var loadedElem = EmitWindowStorageLoad(win, 0, fe.ElementStorageKind!.Value);
+                    StoreLocal(elemSlot, loadedElem);
+                    Emit(fe.Body, needValue: false);
+                }
+
+                _fn.MarkLabel(lblContinue);
+                _terminated = false;
+
+                _fn.StoreLocal(locIdx, _fn.Add(_fn.LoadLocal(locIdx), _fn.ConstI32(1)));
+                _fn.Jump(lblTest);
+
+                _fn.MarkLabel(lblBreak);
+                _terminated = false;
+
+                if (needValue && breakSlot is { ValueLocal: { } resLocal })
+                    return LoadLocal(resLocal);
+                return IrValue.None;
+            }
+            finally
+            {
+                if (!isStructWindow)
+                {
+                    if (hadPrevElemVar) _vars![fe.ElementVariable] = prevElemBinding;
+                    else _vars!.Remove(fe.ElementVariable);
+                }
+                if (fe.IndexVariable is not null)
+                {
+                    if (hadPrevIdx) _vars![fe.IndexVariable] = prevIdxBinding;
+                    else _vars!.Remove(fe.IndexVariable);
+                }
+            }
+        }
+
+        private IrValue EmitObjFieldLoad(ValObj obj, JitField field) => field.StorageKind switch
+        {
+            JitFieldStorageKind.Bool => _fn.Ne(_fn.ObjLoadU8(obj, field.ByteOffset), _fn.ConstI32(0)).AsValue(),
+            JitFieldStorageKind.UInt8 => _fn.ObjLoadU8(obj, field.ByteOffset).AsValue(),
+            JitFieldStorageKind.Int8 => _fn.ShrS(_fn.Shl(_fn.ObjLoadU8(obj, field.ByteOffset), _fn.ConstI32(24)), _fn.ConstI32(24)).AsValue(),
+            JitFieldStorageKind.UInt16 => _fn.ObjLoadU16(obj, field.ByteOffset).AsValue(),
+            JitFieldStorageKind.Int16 => _fn.ShrS(_fn.Shl(_fn.ObjLoadU16(obj, field.ByteOffset), _fn.ConstI32(16)), _fn.ConstI32(16)).AsValue(),
+            JitFieldStorageKind.Int32 => _fn.ObjLoadI32(obj, field.ByteOffset).AsValue(),
+            JitFieldStorageKind.Int64 => _fn.ObjLoadI64(obj, field.ByteOffset).AsValue(),
+            JitFieldStorageKind.Single => _fn.ObjLoadF32(obj, field.ByteOffset).AsValue(),
+            JitFieldStorageKind.Double => _fn.ObjLoadF64(obj, field.ByteOffset).AsValue(),
+            JitFieldStorageKind.ObjectRef => _fn.ObjLoadObj(obj, field.ByteOffset).AsValue(),
             _ => throw new NotSupportedException($"Unsupported field storage kind {field.StorageKind}."),
         };
 
-        private void EmitWindowFieldStore(ValWindow win, JitField field, IrValue val)
+        private void EmitObjFieldStore(ValObj obj, JitField field, IrValue val)
         {
             switch (field.StorageKind)
             {
                 case JitFieldStorageKind.Bool:
                 case JitFieldStorageKind.UInt8:
                 case JitFieldStorageKind.Int8:
-                    _fn.WindowStoreU8(win, field.ByteOffset, AsI32(val));
+                    _fn.ObjStoreU8(obj, field.ByteOffset, AsI32(val));
                     break;
                 case JitFieldStorageKind.UInt16:
                 case JitFieldStorageKind.Int16:
-                    _fn.WindowStoreU16(win, field.ByteOffset, AsI32(val));
+                    _fn.ObjStoreU16(obj, field.ByteOffset, AsI32(val));
                     break;
                 case JitFieldStorageKind.Int32:
-                    _fn.WindowStoreI32(win, field.ByteOffset, AsI32(val));
+                    _fn.ObjStoreI32(obj, field.ByteOffset, AsI32(val));
                     break;
                 case JitFieldStorageKind.Int64:
-                    _fn.WindowStoreI64(win, field.ByteOffset, AsI64(val));
+                    _fn.ObjStoreI64(obj, field.ByteOffset, AsI64(val));
                     break;
                 case JitFieldStorageKind.Single:
-                    _fn.WindowStoreF32(win, field.ByteOffset, AsF32(val));
+                    _fn.ObjStoreF32(obj, field.ByteOffset, AsF32(val));
                     break;
                 case JitFieldStorageKind.Double:
-                    _fn.WindowStoreF64(win, field.ByteOffset, AsF64(val));
+                    _fn.ObjStoreF64(obj, field.ByteOffset, AsF64(val));
                     break;
+                case JitFieldStorageKind.ObjectRef:
+                    throw new NotSupportedException(
+                        $"Assigning managed reference field '{field}' requires GC write barriers, which are scheduled for Phase 4.");
                 default:
                     throw new NotSupportedException($"Unsupported field storage kind {field.StorageKind}.");
+            }
+        }
+
+        private IrValue EmitWindowFieldLoad(ValWindow win, JitField field)
+            => EmitWindowStorageLoad(win, field.ByteOffset, field.StorageKind);
+
+        private void EmitWindowFieldStore(ValWindow win, JitField field, IrValue val)
+            => EmitWindowStorageStore(win, field.ByteOffset, field.StorageKind, val);
+
+        private IrValue EmitWindowStorageLoad(ValWindow win, int byteOffset, JitFieldStorageKind storageKind) => storageKind switch
+        {
+            JitFieldStorageKind.Bool => _fn.Ne(_fn.WindowLoadU8(win, byteOffset), _fn.ConstI32(0)).AsValue(),
+            JitFieldStorageKind.UInt8 => _fn.WindowLoadU8(win, byteOffset).AsValue(),
+            JitFieldStorageKind.Int8 => _fn.ShrS(_fn.Shl(_fn.WindowLoadU8(win, byteOffset), _fn.ConstI32(24)), _fn.ConstI32(24)).AsValue(),
+            JitFieldStorageKind.UInt16 => _fn.WindowLoadU16(win, byteOffset).AsValue(),
+            JitFieldStorageKind.Int16 => _fn.ShrS(_fn.Shl(_fn.WindowLoadU16(win, byteOffset), _fn.ConstI32(16)), _fn.ConstI32(16)).AsValue(),
+            JitFieldStorageKind.Int32 => _fn.WindowLoadI32(win, byteOffset).AsValue(),
+            JitFieldStorageKind.Int64 => _fn.WindowLoadI64(win, byteOffset).AsValue(),
+            JitFieldStorageKind.Single => _fn.WindowLoadF32(win, byteOffset).AsValue(),
+            JitFieldStorageKind.Double => _fn.WindowLoadF64(win, byteOffset).AsValue(),
+            JitFieldStorageKind.ObjectRef => _fn.WindowLoadObj(win, byteOffset).AsValue(),
+            _ => throw new NotSupportedException($"Unsupported field storage kind {storageKind}."),
+        };
+
+        private void EmitWindowStorageStore(ValWindow win, int byteOffset, JitFieldStorageKind storageKind, IrValue val)
+        {
+            switch (storageKind)
+            {
+                case JitFieldStorageKind.Bool:
+                case JitFieldStorageKind.UInt8:
+                case JitFieldStorageKind.Int8:
+                    _fn.WindowStoreU8(win, byteOffset, AsI32(val));
+                    break;
+                case JitFieldStorageKind.UInt16:
+                case JitFieldStorageKind.Int16:
+                    _fn.WindowStoreU16(win, byteOffset, AsI32(val));
+                    break;
+                case JitFieldStorageKind.Int32:
+                    _fn.WindowStoreI32(win, byteOffset, AsI32(val));
+                    break;
+                case JitFieldStorageKind.Int64:
+                    _fn.WindowStoreI64(win, byteOffset, AsI64(val));
+                    break;
+                case JitFieldStorageKind.Single:
+                    _fn.WindowStoreF32(win, byteOffset, AsF32(val));
+                    break;
+                case JitFieldStorageKind.Double:
+                    _fn.WindowStoreF64(win, byteOffset, AsF64(val));
+                    break;
+                default:
+                    throw new NotSupportedException($"Unsupported field storage kind {storageKind}.");
             }
         }
 
@@ -1990,7 +2636,8 @@ internal static class JitExpressionCompiler
         private IrValue EmitScalarDefault(JitType type) => type switch
         {
             JitType.Bool or JitType.Int32 => _fn.ConstI32(0).AsValue(),
-            JitType.Int64 or JitType.Object => _fn.ConstI64(0).AsValue(),
+            JitType.Int64 => _fn.ConstI64(0).AsValue(),
+            JitType.Object => _useDirectObjectPtr ? _fn.ConstNullObj().AsValue() : _fn.ConstI64(0).AsValue(),
             JitType.Single => _fn.ConstF32(0f).AsValue(),
             JitType.Double => _fn.ConstF64(0.0).AsValue(),
             _ => throw new InvalidOperationException($"Cannot emit default value for {type}."),
@@ -2008,7 +2655,11 @@ internal static class JitExpressionCompiler
             switch (returnType)
             {
                 case JitType.Bool or JitType.Int32: _fn.Return(AsI32(val)); break;
-                case JitType.Int64 or JitType.Object: _fn.Return(AsI64(val)); break;
+                case JitType.Int64: _fn.Return(AsI64(val)); break;
+                case JitType.Object:
+                    if (_useDirectObjectPtr) _fn.Return(AsObj(val));
+                    else _fn.Return(AsI64(val));
+                    break;
                 case JitType.Single: _fn.Return(AsF32(val)); break;
                 case JitType.Double: _fn.Return(AsF64(val)); break;
                 default: _fn.Return(); break;
@@ -2028,5 +2679,6 @@ internal static class JitExpressionCompiler
         private static ValI64 AsI64(IrValue v) => new(v.Id, v.FunctionId);
         private static ValF32 AsF32(IrValue v) => new(v.Id, v.FunctionId);
         private static ValF64 AsF64(IrValue v) => new(v.Id, v.FunctionId);
+        private static ValObj AsObj(IrValue v) => new(v.Id, v.FunctionId);
     }
 }

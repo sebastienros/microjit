@@ -61,6 +61,12 @@ public class CompiledExpression : IDisposable
     public bool UsesDirectF64Abi => _function.UsesDirectF64Abi;
 
     /// <summary>
+    /// Gets a value indicating whether this expression uses direct cooperative-GC managed object access
+    /// (<see cref="IrType.ObjPtr"/>) instead of per-call <see cref="HandleTable"/> marshalling.
+    /// </summary>
+    public bool UsesDirectObjectAbi => _function.UsesDirectObjectAbi;
+
+    /// <summary>
     /// Gets a value indicating whether this expression currently has a compiled native SIMD batch kernel
     /// (AVX2/SSE2 on x64, NEON on ARM64) accelerating <c>InvokeBatch</c> calls.
     /// When <see cref="OptimizationOptions.BatchSimd"/> is <see cref="BatchSimdMode.Lazy"/>, this becomes
@@ -386,6 +392,35 @@ public class CompiledExpression : IDisposable
         using var session = CreateSession(options);
         _ = session.InvokeWithReadAndWriteSpans(readBuf0, writeBuf1, a0, a1, a2, a3);
     }
+
+    /// <summary>Invokes a cooperative-GC expression taking a managed object in parameter <c>0</c>, returning <see cref="int"/>.</summary>
+    public int InvokeInt32WithObject(object? obj0, long a1 = 0, long a2 = 0, long a3 = 0, ExecutionOptions? options = null)
+        => _function.InvokeI32WithObject(obj0, a1, a2, a3, options ?? _defaultOptions);
+
+    /// <summary>Invokes a cooperative-GC expression taking a managed object in parameter <c>0</c>, returning <see cref="long"/>.</summary>
+    public long InvokeInt64WithObject(object? obj0, long a1 = 0, long a2 = 0, long a3 = 0, ExecutionOptions? options = null)
+        => _function.InvokeI64WithObject(obj0, a1, a2, a3, options ?? _defaultOptions);
+
+    /// <summary>Invokes a cooperative-GC expression taking a managed object in parameter <c>0</c>, returning <see cref="double"/>.</summary>
+    public double InvokeDoubleWithObject(object? obj0, long a1 = 0, long a2 = 0, long a3 = 0, ExecutionOptions? options = null)
+        => _function.InvokeF64WithObject(obj0, a1, a2, a3, options ?? _defaultOptions);
+
+    /// <summary>Invokes a cooperative-GC expression taking a managed object in parameter <c>0</c>, returning <see cref="bool"/>.</summary>
+    public bool InvokeBoolWithObject(object? obj0, long a1 = 0, long a2 = 0, long a3 = 0, ExecutionOptions? options = null)
+        => _function.InvokeWithObject(obj0, a1, a2, a3, options ?? _defaultOptions) != 0;
+
+    /// <summary>Invokes a cooperative-GC void expression taking a managed object in parameter <c>0</c>.</summary>
+    public void InvokeVoidWithObject(object? obj0, long a1 = 0, long a2 = 0, long a3 = 0, ExecutionOptions? options = null)
+        => _ = _function.InvokeWithObject(obj0, a1, a2, a3, options ?? _defaultOptions);
+
+    /// <summary>Invokes a cooperative-GC expression taking a managed object in parameter <c>0</c> and returning a managed object reference.</summary>
+    public TResult? InvokeObjectWithObject<TResult>(object? obj0, long a1 = 0, long a2 = 0, long a3 = 0, ExecutionOptions? options = null)
+        where TResult : class
+        => _function.InvokeObjectWithObject<TResult>(obj0, a1, a2, a3, options ?? _defaultOptions);
+
+    /// <summary>Invokes a cooperative-GC expression bound to a writable UTF-16 character buffer (<see cref="BufferId"/> <c>0</c>) and a managed object in parameter <c>0</c>, returning <see cref="int"/>.</summary>
+    public int InvokeInt32WithCharsAndObject(Span<char> writeBuf0, object? obj0, long a1 = 0, long a2 = 0, long a3 = 0, ExecutionOptions? options = null)
+        => (int)_function.InvokeWithCharsAndObject(writeBuf0, obj0, a1, a2, a3, options ?? _defaultOptions);
 
     /// <summary>Marks the underlying <see cref="CompiledModule"/> as disposed and frees native memory once in-flight calls complete.</summary>
     public void Dispose()

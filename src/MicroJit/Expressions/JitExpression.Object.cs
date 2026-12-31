@@ -1,0 +1,431 @@
+using System.Runtime.CompilerServices;
+using MicroJit.Runtime;
+
+namespace MicroJit.Expressions;
+
+public abstract partial class JitExpression
+{
+    // =========================================================================
+    // .NET Reference-Type (Class, String & Array) Zero-Reflection Accessors
+    // =========================================================================
+
+    /// <summary>
+    /// Explicitly null-checks <paramref name="target"/>, trapping with <see cref="Ir.TrapKind.NullReference"/>
+    /// if it evaluates to <see langword="null"/>, and yields the verified non-null object reference.
+    /// </summary>
+    /// <param name="target">A <see cref="JitType.Object"/> expression.</param>
+    /// <returns>A <see cref="JitCheckNotNullExpression"/> preserving the target's CLR type metadata.</returns>
+    public static JitCheckNotNullExpression CheckNotNull(JitExpression target)
+    {
+        RequireType(target, JitType.Object, nameof(target));
+        return new JitCheckNotNullExpression(target);
+    }
+
+    /// <summary>
+    /// Reads the UTF-16 character length (<see cref="string.Length"/>) directly from a managed <see cref="string"/>
+    /// in cooperative no-GC native code using <see cref="ClrObjectLayout.StringLengthOffset"/>.
+    /// </summary>
+    /// <param name="str">A <see cref="JitType.Object"/> expression referring to a managed <see cref="string"/>.</param>
+    /// <returns>A <see cref="JitStringLengthExpression"/> of type <see cref="JitType.Int32"/>.</returns>
+    public static JitStringLengthExpression StringLength(JitExpression str)
+    {
+        RequireObjectClrType(str, typeof(string), nameof(str));
+        return new JitStringLengthExpression(str);
+    }
+
+    /// <summary>
+    /// Reads the UTF-16 code unit at zero-based index <paramref name="charIndex"/> from a managed <see cref="string"/>
+    /// with null and bounds checking, returning a zero-extended <see cref="JitType.Int32"/> (<c>0..65535</c>).
+    /// </summary>
+    /// <param name="str">A <see cref="JitType.Object"/> expression referring to a managed <see cref="string"/>.</param>
+    /// <param name="charIndex">The <see cref="JitType.Int32"/> zero-based character index expression.</param>
+    /// <returns>A <see cref="JitStringCharExpression"/> of type <see cref="JitType.Int32"/>.</returns>
+    public static JitStringCharExpression StringChar(JitExpression str, JitExpression charIndex)
+    {
+        RequireObjectClrType(str, typeof(string), nameof(str));
+        RequireType(charIndex, JitType.Int32, nameof(charIndex));
+        return new JitStringCharExpression(str, charIndex);
+    }
+
+    /// <summary>
+    /// Validates a contiguous slice of <paramref name="charCount"/> UTF-16 characters starting at <paramref name="startCharIndex"/>
+    /// in <paramref name="str"/> once and binds a lexically scoped read-only <see cref="JitType.BufferWindow"/> handle
+    /// (<c>charCount * 2</c> bytes) for zero-bounds-check <see cref="WindowLoadUInt16"/> / <see cref="WindowLoadInt64"/> reads.
+    /// </summary>
+    /// <param name="str">A <see cref="JitType.Object"/> expression referring to a managed <see cref="string"/>.</param>
+    /// <param name="startCharIndex">The <see cref="JitType.Int32"/> zero-based starting character index expression.</param>
+    /// <param name="charCount">Compile-time positive number of UTF-16 characters to validate.</param>
+    /// <param name="bodyFactory">Callback receiving the scoped read-only window variable and returning the body expression.</param>
+    /// <returns>A <see cref="JitStringSliceScopeExpression"/> whose type matches the body's type.</returns>
+    public static JitStringSliceScopeExpression UsingStringSlice(
+        JitExpression str,
+        JitExpression startCharIndex,
+        int charCount,
+        Func<JitParameterExpression, JitExpression> bodyFactory)
+    {
+        RequireObjectClrType(str, typeof(string), nameof(str));
+        RequireType(startCharIndex, JitType.Int32, nameof(startCharIndex));
+        if (charCount <= 0 || (long)charCount * sizeof(char) > ClrObjectLayout.MaxObjectFieldOffset)
+            throw new ArgumentOutOfRangeException(nameof(charCount), $"charCount must be between 1 and {ClrObjectLayout.MaxObjectFieldOffset / sizeof(char)}.");
+        ArgumentNullException.ThrowIfNull(bodyFactory);
+
+        var winVar = new JitParameterExpression(JitType.BufferWindow, "str_slice");
+        var body = bodyFactory(winVar);
+        ArgumentNullException.ThrowIfNull(body);
+        if (body.Type.IsNonEscapingType())
+            throw new ArgumentException($"UsingStringSlice body cannot return a {body.Type} value.");
+
+        return new JitStringSliceScopeExpression(str, startCharIndex, charCount, winVar, body);
+    }
+
+    /// <summary>
+    /// Reads the 32-bit element length (<c>array.Length</c>) directly from a managed single-dimensional array
+    /// <typeparamref name="T"/>[] using its runtime-measured <see cref="ClrObjectLayout.GetArrayLayout{T}"/>.
+    /// </summary>
+    /// <typeparam name="T">The array element type.</typeparam>
+    /// <param name="array">A <see cref="JitType.Object"/> expression referring to a <typeparamref name="T"/>[].</param>
+    /// <returns>A <see cref="JitArrayLengthExpression"/> of type <see cref="JitType.Int32"/>.</returns>
+    public static JitArrayLengthExpression ArrayLength<T>(JitExpression array)
+    {
+        RequireObjectClrType(array, typeof(T[]), nameof(array));
+        return new JitArrayLengthExpression(array, typeof(T), ClrObjectLayout.GetArrayLayout<T>());
+    }
+
+    /// <summary>
+    /// Performs a null- and bounds-checked element load from a managed single-dimensional array <typeparamref name="T"/>[]
+    /// at <paramref name="index"/>, supporting primitives, <see cref="bool"/>, <see cref="char"/>, primitive-backed
+    /// <see cref="Enum"/>s, and managed reference types (<c>class</c>, <see cref="string"/>, nested arrays).
+    /// </summary>
+    /// <typeparam name="T">The array element type.</typeparam>
+    /// <param name="array">A <see cref="JitType.Object"/> expression referring to a <typeparamref name="T"/>[].</param>
+    /// <param name="index">The <see cref="JitType.Int32"/> zero-based element index expression.</param>
+    /// <returns>A <see cref="JitArrayGetExpression"/> yielding the loaded scalar or <see cref="JitType.Object"/> element.</returns>
+    public static JitArrayGetExpression ArrayGet<T>(JitExpression array, JitExpression index)
+    {
+        RequireObjectClrType(array, typeof(T[]), nameof(array));
+        RequireType(index, JitType.Int32, nameof(index));
+        var (storageKind, jitType, _) = ClassifyArrayElementType<T>(forWrite: false);
+        var layout = ClrObjectLayout.GetArrayLayout<T>();
+        return new JitArrayGetExpression(array, index, typeof(T), jitType, storageKind, layout);
+    }
+
+    /// <summary>
+    /// Performs a null- and bounds-checked scalar element store into a managed single-dimensional array
+    /// <typeparamref name="T"/>[] at <paramref name="index"/>.
+    /// </summary>
+    /// <remarks>
+    /// Storing managed reference elements into reference-type arrays requires GC write barriers, which are scheduled
+    /// for Phase 4 and throw <see cref="NotSupportedException"/> in Phase 2.
+    /// </remarks>
+    /// <typeparam name="T">The scalar or enum array element type.</typeparam>
+    /// <param name="array">A <see cref="JitType.Object"/> expression referring to a <typeparamref name="T"/>[].</param>
+    /// <param name="index">The <see cref="JitType.Int32"/> zero-based element index expression.</param>
+    /// <param name="value">The value expression matching the element's <see cref="JitType"/>.</param>
+    /// <returns>A <see cref="JitArraySetExpression"/> of type <see cref="JitType.Void"/>.</returns>
+    public static JitArraySetExpression ArraySet<T>(JitExpression array, JitExpression index, JitExpression value)
+    {
+        RequireObjectClrType(array, typeof(T[]), nameof(array));
+        RequireType(index, JitType.Int32, nameof(index));
+        var (storageKind, jitType, _) = ClassifyArrayElementType<T>(forWrite: true);
+        RequireType(value, jitType, nameof(value));
+        var layout = ClrObjectLayout.GetArrayLayout<T>();
+        return new JitArraySetExpression(array, index, value, typeof(T), storageKind, layout);
+    }
+
+    /// <summary>
+    /// Validates a contiguous slice of <paramref name="elementCount"/> unmanaged <typeparamref name="T"/> elements
+    /// starting at <paramref name="startIndex"/> in <paramref name="array"/> once and binds a lexically scoped
+    /// <see cref="JitType.BufferWindow"/> handle for zero-bounds-check reads and writes inside <paramref name="bodyFactory"/>.
+    /// </summary>
+    /// <typeparam name="T">The unmanaged array element type (primitive, enum, or unmanaged struct).</typeparam>
+    /// <param name="array">A <see cref="JitType.Object"/> expression referring to a <typeparamref name="T"/>[].</param>
+    /// <param name="startIndex">The <see cref="JitType.Int32"/> zero-based starting element index expression.</param>
+    /// <param name="elementCount">Compile-time positive number of elements to validate.</param>
+    /// <param name="writable"><see langword="true"/> to permit writes through the scoped window.</param>
+    /// <param name="bodyFactory">Callback receiving the scoped window variable and returning the body expression.</param>
+    /// <returns>A <see cref="JitArraySliceScopeExpression"/> whose type matches the body's type.</returns>
+    public static JitArraySliceScopeExpression UsingArraySlice<T>(
+        JitExpression array,
+        JitExpression startIndex,
+        int elementCount,
+        bool writable,
+        Func<JitParameterExpression, JitExpression> bodyFactory)
+        where T : unmanaged
+    {
+        RequireObjectClrType(array, typeof(T[]), nameof(array));
+        RequireType(startIndex, JitType.Int32, nameof(startIndex));
+        var layout = ClrObjectLayout.GetArrayLayout<T>();
+        if (elementCount <= 0 || (long)elementCount * layout.ElementSize > ClrObjectLayout.MaxObjectFieldOffset)
+            throw new ArgumentOutOfRangeException(
+                nameof(elementCount),
+                $"elementCount must be positive and total slice byte size must not exceed {ClrObjectLayout.MaxObjectFieldOffset} bytes.");
+        ArgumentNullException.ThrowIfNull(bodyFactory);
+
+        Type? windowClrType = elementCount == 1 ? typeof(T) : null;
+        var winVar = new JitParameterExpression(JitType.BufferWindow, $"arr_{typeof(T).Name}", windowClrType);
+        var body = bodyFactory(winVar);
+        ArgumentNullException.ThrowIfNull(body);
+        if (body.Type.IsNonEscapingType())
+            throw new ArgumentException($"UsingArraySlice body cannot return a {body.Type} value.");
+
+        return new JitArraySliceScopeExpression(array, startIndex, elementCount, typeof(T), writable, layout, winVar, body);
+    }
+
+    /// <summary>
+    /// Validates a single unmanaged struct element at <paramref name="index"/> in <paramref name="array"/> once and
+    /// binds a typed <see cref="JitType.BufferWindow"/> handle for zero-bounds-check <see cref="Field(JitExpression, JitField)"/>
+    /// reads and writes.
+    /// </summary>
+    /// <typeparam name="TStruct">The unmanaged struct element type.</typeparam>
+    /// <param name="array">A <see cref="JitType.Object"/> expression referring to a <typeparamref name="TStruct"/>[].</param>
+    /// <param name="index">The <see cref="JitType.Int32"/> zero-based element index expression.</param>
+    /// <param name="writable"><see langword="true"/> to permit field mutations on the element.</param>
+    /// <param name="bodyFactory">Callback receiving the typed element window variable and returning the body expression.</param>
+    /// <returns>A <see cref="JitArraySliceScopeExpression"/> whose type matches the body's type.</returns>
+    public static JitArraySliceScopeExpression UsingArrayElement<TStruct>(
+        JitExpression array,
+        JitExpression index,
+        bool writable,
+        Func<JitParameterExpression, JitExpression> bodyFactory)
+        where TStruct : unmanaged
+        => UsingArraySlice<TStruct>(array, index, elementCount: 1, writable, bodyFactory);
+
+    /// <summary>
+    /// Iterates over every element of a managed single-dimensional array <typeparamref name="T"/>[] (reference types,
+    /// primitive scalars, enums, or read-only unmanaged structs on .NET 8+) with a hoisted null check and length load.
+    /// </summary>
+    /// <typeparam name="T">The array element type.</typeparam>
+    /// <param name="array">A <see cref="JitType.Object"/> expression referring to a <typeparamref name="T"/>[].</param>
+    /// <param name="bodyFactory">Callback receiving the scoped current-element variable and returning the loop body expression.</param>
+    /// <param name="breakLabel">Optional break label target exiting the loop early (may carry a return value).</param>
+    /// <param name="continueLabel">Optional void continue label target advancing to the next element.</param>
+    /// <param name="fuelPerIteration">Fuel units deducted per iteration (<c>1</c> by default; <c>0</c> disables automatic fuel checks).</param>
+    /// <returns>A <see cref="JitForEachArrayExpression"/>.</returns>
+    public static JitForEachArrayExpression ForEachArray<T>(
+        JitExpression array,
+        Func<JitParameterExpression, JitExpression> bodyFactory,
+        JitLabelTarget? breakLabel = null,
+        JitLabelTarget? continueLabel = null,
+        int fuelPerIteration = 1)
+    {
+        ArgumentNullException.ThrowIfNull(bodyFactory);
+        return CreateForEachArray<T>(
+            array,
+            writable: false,
+            withIndex: false,
+            elemOnlyFactory: bodyFactory,
+            indexAndElemFactory: null,
+            breakLabel,
+            continueLabel,
+            fuelPerIteration);
+    }
+
+    /// <summary>
+    /// Iterates over every element of a managed single-dimensional array <typeparamref name="T"/>[], supplying both
+    /// the zero-based <see cref="JitType.Int32"/> index and the current element variable to <paramref name="bodyFactory"/>.
+    /// </summary>
+    /// <typeparam name="T">The array element type.</typeparam>
+    /// <param name="array">A <see cref="JitType.Object"/> expression referring to a <typeparamref name="T"/>[].</param>
+    /// <param name="bodyFactory">Callback receiving <c>(index, element)</c> and returning the loop body expression.</param>
+    /// <param name="breakLabel">Optional break label target exiting the loop early (may carry a return value).</param>
+    /// <param name="continueLabel">Optional void continue label target advancing to the next element.</param>
+    /// <param name="fuelPerIteration">Fuel units deducted per iteration (<c>1</c> by default; <c>0</c> disables automatic fuel checks).</param>
+    /// <returns>A <see cref="JitForEachArrayExpression"/>.</returns>
+    public static JitForEachArrayExpression ForEachArray<T>(
+        JitExpression array,
+        Func<JitParameterExpression, JitParameterExpression, JitExpression> bodyFactory,
+        JitLabelTarget? breakLabel = null,
+        JitLabelTarget? continueLabel = null,
+        int fuelPerIteration = 1)
+    {
+        ArgumentNullException.ThrowIfNull(bodyFactory);
+        return CreateForEachArray<T>(
+            array,
+            writable: false,
+            withIndex: true,
+            elemOnlyFactory: null,
+            indexAndElemFactory: bodyFactory,
+            breakLabel,
+            continueLabel,
+            fuelPerIteration);
+    }
+
+    /// <summary>
+    /// Iterates over every unmanaged struct element in a managed <typeparamref name="TStruct"/>[] array, binding a
+    /// scoped <see cref="JitType.BufferWindow"/> variable for zero-bounds-check <see cref="Field(JitExpression, JitField)"/>
+    /// reads and optional in-place mutations.
+    /// </summary>
+    /// <typeparam name="TStruct">The unmanaged struct element type.</typeparam>
+    /// <param name="array">A <see cref="JitType.Object"/> expression referring to a <typeparamref name="TStruct"/>[].</param>
+    /// <param name="writable"><see langword="true"/> to permit field mutations on each struct element.</param>
+    /// <param name="bodyFactory">Callback receiving the scoped element window variable and returning the loop body expression.</param>
+    /// <param name="breakLabel">Optional break label target exiting the loop early (may carry a return value).</param>
+    /// <param name="continueLabel">Optional void continue label target advancing to the next element.</param>
+    /// <param name="fuelPerIteration">Fuel units deducted per iteration (<c>1</c> by default; <c>0</c> disables automatic fuel checks).</param>
+    /// <returns>A <see cref="JitForEachArrayExpression"/>.</returns>
+    public static JitForEachArrayExpression ForEachArray<TStruct>(
+        JitExpression array,
+        bool writable,
+        Func<JitParameterExpression, JitExpression> bodyFactory,
+        JitLabelTarget? breakLabel = null,
+        JitLabelTarget? continueLabel = null,
+        int fuelPerIteration = 1)
+        where TStruct : unmanaged
+    {
+        ArgumentNullException.ThrowIfNull(bodyFactory);
+        return CreateForEachStructArray<TStruct>(
+            array,
+            writable,
+            withIndex: false,
+            elemOnlyFactory: bodyFactory,
+            indexAndElemFactory: null,
+            breakLabel,
+            continueLabel,
+            fuelPerIteration);
+    }
+
+    /// <summary>
+    /// Iterates over every unmanaged struct element in a managed <typeparamref name="TStruct"/>[] array, supplying both
+    /// the zero-based <see cref="JitType.Int32"/> index and the scoped <see cref="JitType.BufferWindow"/> element variable.
+    /// </summary>
+    /// <typeparam name="TStruct">The unmanaged struct element type.</typeparam>
+    /// <param name="array">A <see cref="JitType.Object"/> expression referring to a <typeparamref name="TStruct"/>[].</param>
+    /// <param name="writable"><see langword="true"/> to permit field mutations on each struct element.</param>
+    /// <param name="bodyFactory">Callback receiving <c>(index, element)</c> and returning the loop body expression.</param>
+    /// <param name="breakLabel">Optional break label target exiting the loop early (may carry a return value).</param>
+    /// <param name="continueLabel">Optional void continue label target advancing to the next element.</param>
+    /// <param name="fuelPerIteration">Fuel units deducted per iteration (<c>1</c> by default; <c>0</c> disables automatic fuel checks).</param>
+    /// <returns>A <see cref="JitForEachArrayExpression"/>.</returns>
+    public static JitForEachArrayExpression ForEachArray<TStruct>(
+        JitExpression array,
+        bool writable,
+        Func<JitParameterExpression, JitParameterExpression, JitExpression> bodyFactory,
+        JitLabelTarget? breakLabel = null,
+        JitLabelTarget? continueLabel = null,
+        int fuelPerIteration = 1)
+        where TStruct : unmanaged
+    {
+        ArgumentNullException.ThrowIfNull(bodyFactory);
+        return CreateForEachStructArray<TStruct>(
+            array,
+            writable,
+            withIndex: true,
+            elemOnlyFactory: null,
+            indexAndElemFactory: bodyFactory,
+            breakLabel,
+            continueLabel,
+            fuelPerIteration);
+    }
+
+    private static JitForEachArrayExpression CreateForEachArray<T>(
+        JitExpression array,
+        bool writable,
+        bool withIndex,
+        Func<JitParameterExpression, JitExpression>? elemOnlyFactory,
+        Func<JitParameterExpression, JitParameterExpression, JitExpression>? indexAndElemFactory,
+        JitLabelTarget? breakLabel,
+        JitLabelTarget? continueLabel,
+        int fuelPerIteration)
+    {
+        RequireObjectClrType(array, typeof(T[]), nameof(array));
+        if (continueLabel is not null && continueLabel.Type != JitType.Void)
+            throw new ArgumentException("Continue label must have Void type.", nameof(continueLabel));
+        if (fuelPerIteration < 0)
+            throw new ArgumentOutOfRangeException(nameof(fuelPerIteration), "Fuel per iteration cannot be negative.");
+
+        JitFieldStorageKind? storageKind;
+        JitParameterExpression elemVar;
+        if (!typeof(T).IsValueType)
+        {
+            storageKind = JitFieldStorageKind.ObjectRef;
+            elemVar = new JitParameterExpression(JitType.Object, $"elem_{typeof(T).Name}", typeof(T));
+        }
+        else if (JitField.TryClassifyScalarFieldType(typeof(T), out var scalarKind, out var jitType, out _))
+        {
+            storageKind = scalarKind;
+            elemVar = new JitParameterExpression(jitType, $"elem_{typeof(T).Name}", typeof(T));
+        }
+        else
+        {
+#if NET8_0_OR_GREATER
+            if (RuntimeHelpers.IsReferenceOrContainsReferences<T>())
+                throw new NotSupportedException(
+                    $"Array element value type '{typeof(T).Name}' contains managed references and is not supported by ForEachArray.");
+            storageKind = null;
+            elemVar = new JitParameterExpression(JitType.BufferWindow, $"elem_{typeof(T).Name}", typeof(T));
+#else
+            throw new NotSupportedException(
+                $"Struct array element type '{typeof(T).Name}' requires the ForEachArray<TStruct>(array, writable, ...) overload on netstandard2.0.");
+#endif
+        }
+
+        var layout = ClrObjectLayout.GetArrayLayout<T>();
+        var idxVar = withIndex ? new JitParameterExpression(JitType.Int32, "index", typeof(int)) : null;
+        var body = withIndex ? indexAndElemFactory!(idxVar!, elemVar) : elemOnlyFactory!(elemVar);
+        ArgumentNullException.ThrowIfNull(body);
+        if (body.Type.IsNonEscapingType())
+            throw new ArgumentException($"ForEachArray body cannot return a {body.Type} value.");
+
+        return new JitForEachArrayExpression(
+            array, typeof(T), storageKind, writable, layout, elemVar, idxVar,
+            body, breakLabel, continueLabel, fuelPerIteration);
+    }
+
+    private static JitForEachArrayExpression CreateForEachStructArray<TStruct>(
+        JitExpression array,
+        bool writable,
+        bool withIndex,
+        Func<JitParameterExpression, JitExpression>? elemOnlyFactory,
+        Func<JitParameterExpression, JitParameterExpression, JitExpression>? indexAndElemFactory,
+        JitLabelTarget? breakLabel,
+        JitLabelTarget? continueLabel,
+        int fuelPerIteration)
+        where TStruct : unmanaged
+    {
+        RequireObjectClrType(array, typeof(TStruct[]), nameof(array));
+        if (continueLabel is not null && continueLabel.Type != JitType.Void)
+            throw new ArgumentException("Continue label must have Void type.", nameof(continueLabel));
+        if (fuelPerIteration < 0)
+            throw new ArgumentOutOfRangeException(nameof(fuelPerIteration), "Fuel per iteration cannot be negative.");
+
+        var layout = ClrObjectLayout.GetArrayLayout<TStruct>();
+        var elemVar = new JitParameterExpression(JitType.BufferWindow, $"elem_{typeof(TStruct).Name}", typeof(TStruct));
+        var idxVar = withIndex ? new JitParameterExpression(JitType.Int32, "index", typeof(int)) : null;
+        var body = withIndex ? indexAndElemFactory!(idxVar!, elemVar) : elemOnlyFactory!(elemVar);
+        ArgumentNullException.ThrowIfNull(body);
+        if (body.Type.IsNonEscapingType())
+            throw new ArgumentException($"ForEachArray body cannot return a {body.Type} value.");
+
+        return new JitForEachArrayExpression(
+            array, typeof(TStruct), elementStorageKind: null, writable, layout, elemVar, idxVar,
+            body, breakLabel, continueLabel, fuelPerIteration);
+    }
+
+    private static void RequireObjectClrType(JitExpression expr, Type expectedClrType, string paramName)
+    {
+        RequireType(expr, JitType.Object, paramName);
+        Type? actual = GetExpressionClrType(expr);
+        if (actual is not null && !expectedClrType.IsAssignableFrom(actual) && actual != typeof(object))
+            throw new ArgumentException(
+                $"Expected an object expression compatible with '{expectedClrType.Name}', but got CLR type '{actual.Name}'.",
+                paramName);
+    }
+
+    private static (JitFieldStorageKind StorageKind, JitType JitType, int ByteSize) ClassifyArrayElementType<T>(bool forWrite)
+    {
+        if (!typeof(T).IsValueType)
+        {
+            if (forWrite)
+                throw new NotSupportedException(
+                    $"Writing managed reference elements into '{typeof(T).Name}[]' requires GC write barriers, which are scheduled for Phase 4.");
+            return (JitFieldStorageKind.ObjectRef, JitType.Object, ClrObjectLayout.ReferenceSize);
+        }
+
+        if (JitField.TryClassifyScalarFieldType(typeof(T), out var storageKind, out var jitType, out int byteSize))
+            return (storageKind, jitType, byteSize);
+
+        throw new NotSupportedException(
+            $"Array element type '{typeof(T).Name}' is not a scalar or reference type; " +
+            "for unmanaged struct arrays, use UsingArrayElement<TStruct> or ForEachArray<TStruct>(array, writable, ...).");
+    }
+}
