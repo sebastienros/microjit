@@ -54,6 +54,8 @@ concurrency:
 env:
   DOTNET_NOLOGO: true
   DOTNET_CLI_TELEMETRY_OPTOUT: 1
+  # Disable .NET 10 Server GC DATAS so GC.GetTotalAllocatedBytes stays deterministic on both base and head (dotnet/runtime #131069).
+  DOTNET_GCDynamicAdaptationMode: '0'
   NUGET_PACKAGES: /mnt/nuget/packages
   NUGET_HTTP_CACHE_PATH: ${{ github.workspace }}/.nuget/http-cache
   NUGET_SCRATCH: ${{ github.workspace }}/.nuget/scratch
@@ -296,7 +298,11 @@ jobs:
           CMP_ARGS+=("--base-skip-reason" "$SKIP_REASON")
         fi
         if [[ "$FAIL_ON_REG" == "true" ]]; then
-          CMP_ARGS+=("--fail-on-regression")
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            CMP_ARGS+=("--fail-on-deterministic-regression")
+          else
+            CMP_ARGS+=("--fail-on-regression")
+          fi
         fi
 
         set +e
