@@ -98,8 +98,8 @@ internal static class Arm64DirectF64Compiler
         }
     }
 
-    public static void CompileFunction(Arm64Assembler asm, IrFunction fn, bool hasLibmCalls)
-        => CompileFunction(asm, fn, DirectAbiKind.F64, hasLibmCalls);
+    public static void CompileFunction(Arm64Assembler asm, IrFunction fn, bool hasLibmCalls, bool isWindows = false)
+        => CompileFunction(asm, fn, DirectAbiKind.F64, hasLibmCalls, isWindows: isWindows);
 
     public static void CompileFunction(
         Arm64Assembler asm,
@@ -107,7 +107,8 @@ internal static class Arm64DirectF64Compiler
         DirectAbiKind directKind,
         bool hasLibmCalls,
         OptimizationOptions optimization = default,
-        nint tierCounterAddress = 0)
+        nint tierCounterAddress = 0,
+        bool isWindows = false)
     {
         bool enableMagicDiv = optimization.EnableMagicConstantDivision;
         var instrs = fn.Instructions;
@@ -250,7 +251,6 @@ internal static class Arm64DirectF64Compiler
 
         var cacheFps = !hasLibmCalls ? PureLeafCacheFps : LibmCacheFps;
 
-        bool anyMustHome = false;
         for (int v = 0; v < valCount; v++)
         {
             int defIdx = defIndex[v];
@@ -265,7 +265,6 @@ internal static class Arm64DirectF64Compiler
                     vals[v].MustHome = true;
                     vals[v].SpOffset = nextSpOff;
                     nextSpOff += 8;
-                    anyMustHome = true;
                 }
             }
         }
@@ -304,10 +303,10 @@ internal static class Arm64DirectF64Compiler
                 ReleaseTracking(ins.Src2, i, valCount, valTypes, isTrackedLive, lastUseIndex, ref curLiveGprs, ref curLiveFps);
         }
 
-        bool canElideFrame = !hasLibmCalls && nextSpOff == 0 && !anyMustHome
-            && maxLiveGprs <= cacheGprs.Length && maxLiveFps <= cacheFps.Length;
+        bool needsGprSpillSlots = maxLiveGprs > cacheGprs.Length;
+        bool needsFpSpillSlots = maxLiveFps > cacheFps.Length;
 
-        if (!canElideFrame)
+        if (needsGprSpillSlots || needsFpSpillSlots)
         {
             for (int v = 0; v < valCount; v++)
             {
@@ -315,8 +314,12 @@ internal static class Arm64DirectF64Compiler
                 if (!vals[v].MustHome && vals[v].RemainingUses > 0
                     && (defIdx < 0 || instrs[defIdx].Op is not (IrOp.Arg or IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64)))
                 {
-                    vals[v].SpOffset = nextSpOff;
-                    nextSpOff += 8;
+                    bool isFp = valTypes[v] is IrType.F64 or IrType.F32;
+                    if (isFp ? needsFpSpillSlots : needsGprSpillSlots)
+                    {
+                        vals[v].SpOffset = nextSpOff;
+                        nextSpOff += 8;
+                    }
                 }
             }
         }
@@ -349,15 +352,7 @@ internal static class Arm64DirectF64Compiler
         }
 
         if (localAreaSize > 0)
-        {
-            if (localAreaSize <= 4095)
-                asm.SubImm64(Arm64Reg.Sp, Arm64Reg.Sp, localAreaSize);
-            else
-            {
-                asm.MovImm64(Tmp0, localAreaSize);
-                asm.SubSp(Arm64Reg.Sp, Arm64Reg.Sp, Tmp0);
-            }
-        }
+            asm.SubSp(localAreaSize, isWindows, Tmp0);
 
         if (!keepArgsInIncomingFps && !keepArgsInIncomingGprs)
         {

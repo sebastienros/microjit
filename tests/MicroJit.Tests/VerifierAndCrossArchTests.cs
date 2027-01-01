@@ -465,27 +465,59 @@ public sealed class VerifierAndCrossArchTests
         fn.StoreLocal(locs[^1], fn.WindowLoadI64(win, 0));
         fn.Return(fn.LoadLocal(locs[^1]));
 
-        byte[] arm64 = JitCompiler.EmitArm64MachineCode(mb.Build());
-        Assert.Equal(0, arm64.Length % 4);
+        IrModule ir = mb.Build();
+
+        // Non-Windows ARM64 emits single extended-register SUB SP, SP, X9, UXTX #0 for >4095 byte frames.
+        byte[] arm64Posix = MicroJit.Backends.Arm64.Arm64BaselineCompiler.CompileModule(ir, forceWindowsAbi: false).MachineCode;
+        Assert.Equal(0, arm64Posix.Length % 4);
 
         bool hasSubSpExt = false;  // SUB SP, SP, X9, UXTX #0  = 0xCB29_63FF
         bool hasAddSpExt = false;  // ADD X14, SP, X14, UXTX #0 = 0x8B2E_63EE
         bool hasBogusSubXzr = false;
         bool hasBogusAddXzr = false;
 
-        for (int off = 0; off < arm64.Length; off += 4)
+        for (int off = 0; off < arm64Posix.Length; off += 4)
         {
-            uint insn = BinaryPrimitives.ReadUInt32LittleEndian(arm64.AsSpan(off, 4));
+            uint insn = BinaryPrimitives.ReadUInt32LittleEndian(arm64Posix.AsSpan(off, 4));
             if (insn == 0xCB29_63FFu) hasSubSpExt = true;
             if (insn == 0x8B2E_63EEu) hasAddSpExt = true;
             if (insn == 0xCB09_03FFu) hasBogusSubXzr = true;
             if (insn == 0x8B0E_03EEu) hasBogusAddXzr = true;
         }
 
-        Assert.True(hasSubSpExt, "Expected extended-register SUB SP, SP, X9 for >4095 byte frame.");
+        Assert.True(hasSubSpExt, "Expected extended-register SUB SP, SP, X9 for >4095 byte non-Windows frame.");
         Assert.True(hasAddSpExt, "Expected extended-register ADD X14, SP, X14 for >32KB stack slot addressing.");
         Assert.False(hasBogusSubXzr, "Must never emit shifted-register SUB XZR, XZR, X9 for SP adjustment.");
         Assert.False(hasBogusAddXzr, "Must never emit shifted-register ADD X14, XZR, X14 for SP slot addressing.");
+
+        // Windows ARM64 emits 4 KB stack guard-page probes (SUB SP, SP, #1, LSL #12 + LDR XZR, [SP]) and extended SP slot addressing.
+        byte[] arm64Win = MicroJit.Backends.Arm64.Arm64BaselineCompiler.CompileModule(ir, forceWindowsAbi: true).MachineCode;
+        Assert.Equal(0, arm64Win.Length % 4);
+
+        bool winHasSubSp4096 = false; // SUB SP, SP, #1, LSL #12 = 0xD140_07FF
+        bool winHasStackProbe = false; // LDR XZR, [SP]          = 0xF940_03FF
+        bool winHasAddSpExt = false;
+        bool winHasBogusSubXzr = false;
+        bool winHasBogusAddXzr = false;
+
+        for (int off = 0; off < arm64Win.Length; off += 4)
+        {
+            uint insn = BinaryPrimitives.ReadUInt32LittleEndian(arm64Win.AsSpan(off, 4));
+            if (insn == 0xD140_07FFu) winHasSubSp4096 = true;
+            if (insn == 0xF940_03FFu) winHasStackProbe = true;
+            if (insn == 0x8B2E_63EEu) winHasAddSpExt = true;
+            if (insn == 0xCB09_03FFu) winHasBogusSubXzr = true;
+            if (insn == 0x8B0E_03EEu) winHasBogusAddXzr = true;
+        }
+
+        Assert.True(winHasSubSp4096, "Expected SUB SP, SP, #4096 in Windows ARM64 stack probe loop.");
+        Assert.True(winHasStackProbe, "Expected LDR XZR, [SP] in Windows ARM64 stack probe loop.");
+        Assert.True(winHasAddSpExt, "Expected extended-register ADD X14, SP, X14 for >32KB stack slot addressing.");
+        Assert.False(winHasBogusSubXzr, "Must never emit shifted-register SUB XZR, XZR, X9 for SP adjustment.");
+        Assert.False(winHasBogusAddXzr, "Must never emit shifted-register ADD X14, XZR, X14 for SP slot addressing.");
+
+        byte[] arm64Host = JitCompiler.EmitArm64MachineCode(ir);
+        Assert.Equal(0, arm64Host.Length % 4);
     }
 
     [Fact]

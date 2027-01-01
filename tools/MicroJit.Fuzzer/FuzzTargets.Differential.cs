@@ -1150,7 +1150,8 @@ internal static class DifferentialFuzzTargets
                 $"Win64 ABI probe failed: {ex.GetType().Name}: {ex.Message}"));
         }
 
-        // 3) ARM64 large-frame SP arithmetic probe (> 4095 byte stack frame must emit extended-register SUB SP, SP, X9 = 0xCB2963FF, NOT shifted-register SUB XZR, XZR, X9 = 0xCB0903FF!)
+        // 3) ARM64 large-frame SP arithmetic probe (> 4095 byte stack frame must emit Windows 4 KB stack probes on Windows
+        //    or extended-register SUB SP, SP, X9 = 0xCB2963FF on non-Windows, and NEVER shifted-register SUB XZR, XZR, X9 = 0xCB0903FF!)
         try
         {
             var mb = new IrModuleBuilder();
@@ -1163,19 +1164,26 @@ internal static class DifferentialFuzzTargets
 
             byte[] arm64 = JitCompiler.EmitArm64MachineCode(mb.Build());
             bool foundSubSpExt = false;
+            bool foundSubSp4096 = false;
+            bool foundStackProbe = false;
             bool foundBogusSubXzr = false;
-            int words = Math.Min(20, arm64.Length / 4);
+            int words = Math.Min(32, arm64.Length / 4);
             for (int w = 0; w < words; w++)
             {
                 uint insn = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(arm64.AsSpan(w * 4, 4));
                 if (insn == 0xCB29_63FFu) foundSubSpExt = true;
+                if (insn == 0xD140_07FFu) foundSubSp4096 = true;
+                if (insn == 0xF940_03FFu) foundStackProbe = true;
                 if (insn == 0xCB09_03FFu) foundBogusSubXzr = true;
             }
             checks++;
-            if (!foundSubSpExt || foundBogusSubXzr)
+            bool validSpAdjust = OperatingSystem.IsWindows()
+                ? (foundSubSp4096 && foundStackProbe)
+                : foundSubSpExt;
+            if (!validSpAdjust || foundBogusSubXzr)
             {
                 findings.Add(new FuzzFinding("CrossArchEmitter", iterations + 2, baseSeed,
-                    $"ARM64 large-frame SP probe failed: foundSubSpExt={foundSubSpExt}, foundBogusSubXzr={foundBogusSubXzr}"));
+                    $"ARM64 large-frame SP probe failed: isWindows={OperatingSystem.IsWindows()}, foundSubSpExt={foundSubSpExt}, foundSubSp4096={foundSubSp4096}, foundStackProbe={foundStackProbe}, foundBogusSubXzr={foundBogusSubXzr}"));
             }
         }
         catch (Exception ex)
