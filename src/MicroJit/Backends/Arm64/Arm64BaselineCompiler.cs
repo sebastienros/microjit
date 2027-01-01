@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.InteropServices;
 using MicroJit.Backends.X64;
 using MicroJit.Ir;
 using MicroJit.Runtime;
@@ -182,11 +183,22 @@ internal static class Arm64BaselineCompiler
         }
     }
 
+    private static bool ResolveIsWindows(bool? forceWindowsAbi)
+    {
+#if NET8_0_OR_GREATER
+        return forceWindowsAbi ?? OperatingSystem.IsWindows();
+#else
+        return forceWindowsAbi ?? RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+#endif
+    }
+
     public static CompiledNativeImage CompileModule(
         IrModule module,
         nint[]? unmanagedHelpers = null,
-        NativeCodegenConfig config = default)
+        NativeCodegenConfig config = default,
+        bool? forceWindowsAbi = null)
     {
+        bool isWindows = ResolveIsWindows(forceWindowsAbi);
         int fnCount = module.Functions.Length;
         int totalInstrs = 0;
         for (int i = 0; i < fnCount; i++)
@@ -238,14 +250,14 @@ internal static class Arm64BaselineCompiler
                     asm.BindLabel(funcEntryLabels[i]);
                     CompileFunction(
                         asm, module, fn, funcEntryLabels, unmanagedHelpers, isCallLocalTarget: true,
-                        fnOpt, config.IndirectCrossFunctionCalls, tierCounter,
+                        fnOpt, config.IndirectCrossFunctionCalls, tierCounter, isWindows,
                         config.TypeProfilesAddress, config.GetDeoptCounterAddress(i));
                 }
 
                 asm.Align(fnAlign);
                 directF64Offsets[i] = asm.Position;
                 directAbiKinds![i] = directKind;
-                Arm64DirectF64Compiler.CompileFunction(asm, fn, directKind, hasLibmCalls, fnOpt, tierCounter);
+                Arm64DirectF64Compiler.CompileFunction(asm, fn, directKind, hasLibmCalls, fnOpt, tierCounter, isWindows);
             }
             else
             {
@@ -254,7 +266,7 @@ internal static class Arm64BaselineCompiler
                 asm.BindLabel(funcEntryLabels[i]);
                 CompileFunction(
                     asm, module, fn, funcEntryLabels, unmanagedHelpers, isCallLocalTarget,
-                    fnOpt, config.IndirectCrossFunctionCalls, tierCounter,
+                    fnOpt, config.IndirectCrossFunctionCalls, tierCounter, isWindows,
                     config.TypeProfilesAddress, config.GetDeoptCounterAddress(i));
             }
 
@@ -268,7 +280,7 @@ internal static class Arm64BaselineCompiler
                 }
                 asm.Align(fnAlign);
                 batchSimdOffsets[i] = asm.Position;
-                Arm64BatchSimdCompiler.CompileFunction(asm, fn, batchElemType);
+                Arm64BatchSimdCompiler.CompileFunction(asm, fn, batchElemType, isWindows);
             }
         }
 
@@ -285,8 +297,10 @@ internal static class Arm64BaselineCompiler
         bool indirectCrossFunctionCalls = true,
         nint tierCounterAddress = 0,
         nint typeProfilesAddress = 0,
-        nint deoptCounterAddress = 0)
+        nint deoptCounterAddress = 0,
+        bool? forceWindowsAbi = null)
     {
+        bool isWindows = ResolveIsWindows(forceWindowsAbi);
         var fn = module.Functions[funcIndex];
         var asm = new Arm64Assembler(Math.Max(256, fn.Instructions.Length * 8));
 
@@ -313,13 +327,13 @@ internal static class Arm64BaselineCompiler
                 asm.BindLabel(funcEntryLabels[funcIndex]);
                 CompileFunction(
                     asm, module, fn, funcEntryLabels, unmanagedHelpers, isCallLocalTarget: true,
-                    opt, indirectCrossFunctionCalls, tierCounterAddress,
+                    opt, indirectCrossFunctionCalls, tierCounterAddress, isWindows,
                     typeProfilesAddress, deoptCounterAddress);
             }
 
             if (asm.Position > 0) asm.Align(fnAlign);
             directOffset = asm.Position;
-            Arm64DirectF64Compiler.CompileFunction(asm, fn, directKind, hasLibmCalls, opt, tierCounterAddress);
+            Arm64DirectF64Compiler.CompileFunction(asm, fn, directKind, hasLibmCalls, opt, tierCounterAddress, isWindows);
         }
         else
         {
@@ -327,7 +341,7 @@ internal static class Arm64BaselineCompiler
             asm.BindLabel(funcEntryLabels[funcIndex]);
             CompileFunction(
                 asm, module, fn, funcEntryLabels, unmanagedHelpers, isCallLocalTarget,
-                opt, indirectCrossFunctionCalls, tierCounterAddress,
+                opt, indirectCrossFunctionCalls, tierCounterAddress, isWindows,
                 typeProfilesAddress, deoptCounterAddress);
         }
 
@@ -336,17 +350,18 @@ internal static class Arm64BaselineCompiler
         {
             if (asm.Position > 0) asm.Align(fnAlign);
             batchSimdOffset = asm.Position;
-            Arm64BatchSimdCompiler.CompileFunction(asm, fn, batchElemType);
+            Arm64BatchSimdCompiler.CompileFunction(asm, fn, batchElemType, isWindows);
         }
 
         asm.PatchAllLabels();
         return new CompiledSingleFunctionImage(asm.Buffer, asm.Position, stdOffset, directOffset, directKind, batchSimdOffset, true, true);
     }
 
-    public static (byte[] Buffer, int Length) CompileBatchSimdOnly(IrFunction fn, IrType elemType)
+    public static (byte[] Buffer, int Length) CompileBatchSimdOnly(IrFunction fn, IrType elemType, bool? forceWindowsAbi = null)
     {
+        bool isWindows = ResolveIsWindows(forceWindowsAbi);
         var asm = new Arm64Assembler(Math.Max(256, fn.Instructions.Length * 12));
-        Arm64BatchSimdCompiler.CompileFunction(asm, fn, elemType);
+        Arm64BatchSimdCompiler.CompileFunction(asm, fn, elemType, isWindows);
         asm.PatchAllLabels();
         return (asm.Buffer, asm.Position);
     }
@@ -474,6 +489,7 @@ internal static class Arm64BaselineCompiler
         OptimizationOptions opt,
         bool indirectCrossFunctionCalls,
         nint tierCounterAddress,
+        bool isWindows,
         nint typeProfilesAddress = 0,
         nint deoptCounterAddress = 0)
     {
@@ -1432,15 +1448,7 @@ internal static class Arm64BaselineCompiler
         if (saveFp14_15)   { offFp14_15 = pairDisp; asm.StpFp(Arm64FpReg.D14, Arm64FpReg.D15, Arm64Reg.Sp, pairDisp); }
 
         if (localAreaSize > 0)
-        {
-            if (localAreaSize <= 4095)
-                asm.SubImm64(Arm64Reg.Sp, Arm64Reg.Sp, localAreaSize);
-            else
-            {
-                asm.MovImm64(Tmp0, localAreaSize);
-                asm.SubSp(Arm64Reg.Sp, Arm64Reg.Sp, Tmp0);
-            }
-        }
+            asm.SubSp(localAreaSize, isWindows, Tmp0);
 
         // Save ctx & used incoming args X1..X4 + ExtraArgs[4..7]
         asm.Mov64(RegCtx, Arm64Reg.X0);

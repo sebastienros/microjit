@@ -451,6 +451,9 @@ internal sealed class Arm64Assembler
     public void SubImm64(Arm64Reg dst, Arm64Reg src, int imm12)
         => EmitU32(0xD100_0000u | (EncodeImm12(imm12) << 10) | ((uint)src << 5) | (uint)dst);
 
+    public void SubImm64Shifted12(Arm64Reg dst, Arm64Reg src, int imm12)
+        => EmitU32(0xD140_0000u | (EncodeImm12(imm12) << 10) | ((uint)src << 5) | (uint)dst);
+
     public void AddImm32(Arm64Reg dst, Arm64Reg src, int imm12)
         => EmitU32(0x1100_0000u | (EncodeImm12(imm12) << 10) | ((uint)src << 5) | (uint)dst);
 
@@ -466,6 +469,72 @@ internal sealed class Arm64Assembler
 
     public void SubSp(Arm64Reg d, Arm64Reg spOrBase, Arm64Reg m)
         => EmitU32(0xCB20_6000u | ((uint)m << 16) | ((uint)spOrBase << 5) | (uint)d);
+
+    /// <summary>
+    /// Subtracts <paramref name="bytes"/> from <see cref="Arm64Reg.Sp"/>, emitting inline Windows 4 KB
+    /// stack guard-page probes (<c>__chkstk</c> equivalent using <c>LDR XZR, [SP]</c>) whenever
+    /// <paramref name="isWindows"/> is true and <paramref name="bytes"/> approaches or exceeds a 4 KB page
+    /// so large stack frames never skip a Windows guard page.
+    /// Clobbers <paramref name="scratch"/> (default <see cref="Arm64Reg.X9"/>) only for multi-page or &gt;4095-byte frames.
+    /// </summary>
+    public void SubSp(int bytes, bool isWindows, Arm64Reg scratch = Arm64Reg.X9)
+    {
+        if (bytes <= 0)
+            return;
+
+        const int pageSize = 4096;
+        if (!isWindows)
+        {
+            if (bytes <= 4095)
+            {
+                SubImm64(Arm64Reg.Sp, Arm64Reg.Sp, bytes);
+            }
+            else
+            {
+                MovImm64(scratch, bytes);
+                SubSp(Arm64Reg.Sp, Arm64Reg.Sp, scratch);
+            }
+            return;
+        }
+
+        if (bytes < pageSize)
+        {
+            SubImm64(Arm64Reg.Sp, Arm64Reg.Sp, bytes);
+            // If the frame leaves SP near the next guard page, touch [SP] so a callee's
+            // pre-indexed prologue (`stp fp, lr, [sp, #-savedRegsSize]!`) cannot skip over the guard page.
+            if (bytes >= pageSize - 512)
+                Ldr64(Arm64Reg.Xzr, Arm64Reg.Sp, 0);
+            return;
+        }
+
+        int pages = bytes / pageSize;
+        int rem = bytes % pageSize;
+
+        if (pages <= 3)
+        {
+            for (int p = 0; p < pages; p++)
+            {
+                SubImm64Shifted12(Arm64Reg.Sp, Arm64Reg.Sp, 1);
+                Ldr64(Arm64Reg.Xzr, Arm64Reg.Sp, 0);
+            }
+        }
+        else
+        {
+            MovImm32(scratch, pages);
+            int lblProbe = CreateLabel();
+            BindLabel(lblProbe);
+            SubImm64Shifted12(Arm64Reg.Sp, Arm64Reg.Sp, 1);
+            Ldr64(Arm64Reg.Xzr, Arm64Reg.Sp, 0);
+            SubImm32(scratch, scratch, 1);
+            Cbnz(false, scratch, lblProbe);
+        }
+
+        if (rem > 0)
+        {
+            SubImm64(Arm64Reg.Sp, Arm64Reg.Sp, rem);
+            Ldr64(Arm64Reg.Xzr, Arm64Reg.Sp, 0);
+        }
+    }
 
     // 64-bit ADD with 32-bit unsigned zero-extended shifted index: ADD Xd, Xn, Wm, UXTW #shift (shift 0..4)
     public void Add64Uxtw(Arm64Reg d, Arm64Reg baseReg, Arm64Reg idxReg, int shift = 0)

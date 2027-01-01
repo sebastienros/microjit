@@ -1159,6 +1159,102 @@ public sealed class CraneliftParityEnhancementsTests
     }
 
     [Fact]
+    public void Arm64Windows_LargeStackFrames_EmitStackGuardProbes_AndExecuteCorrectly()
+    {
+        static bool ContainsArm64StackProbe(byte[] code, int start, int window)
+        {
+            int end = Math.Min(code.Length, start + window);
+            for (int i = start; i + 3 < end; i += 4)
+            {
+                // LDR XZR, [SP] => 0xF940_03FF (little-endian: FF 03 40 F9)
+                if (code[i] == 0xFF && code[i + 1] == 0x03 && code[i + 2] == 0x40 && code[i + 3] == 0xF9)
+                    return true;
+            }
+            return false;
+        }
+
+        static IrModule BuildWideLiveModule(int liveCount)
+        {
+            var mb = new IrModuleBuilder();
+            var fn = mb.DefineFunction("wide_arm64", IrType.I32, IrType.I32);
+            var arg = fn.ArgI32(0);
+            var values = new ValI32[liveCount];
+            for (int i = 0; i < liveCount; i++)
+                values[i] = fn.Add(arg, fn.ConstI32(i + 1));
+            var sum = fn.ConstI32(0);
+            for (int i = 0; i < liveCount; i++)
+                sum = fn.Add(sum, values[i]);
+            fn.Return(sum);
+            return mb.Build();
+        }
+
+        // 600 live values -> >4 KB frame (unrolled probe path: 1..3 pages);
+        // 1600 live values -> >12 KB frame (loop probe path: >=4 pages).
+        foreach (int liveCount in new[] { 600, 1600 })
+        {
+            IrModule ir = BuildWideLiveModule(liveCount);
+
+            var winO2 = Arm64BaselineCompiler.CompileModule(
+                ir,
+                config: new NativeCodegenConfig { Optimization = OptimizationOptions.O2 },
+                forceWindowsAbi: true);
+            Assert.NotNull(winO2.DirectF64Offsets);
+            Assert.True(winO2.DirectF64Offsets![0] >= 0);
+            Assert.True(ContainsArm64StackProbe(winO2.MachineCode, winO2.DirectF64Offsets[0], 64));
+
+            var winO0 = Arm64BaselineCompiler.CompileModule(
+                ir,
+                config: new NativeCodegenConfig { Optimization = OptimizationOptions.O0 },
+                forceWindowsAbi: true);
+            Assert.True(winO0.FunctionOffsets[0] >= 0);
+            Assert.True(ContainsArm64StackProbe(winO0.MachineCode, winO0.FunctionOffsets[0], 96));
+
+            if (JitCompiler.IsNativeJitSupported)
+            {
+                int expected = checked((int)((long)liveCount * 5 + (long)liveCount * (liveCount + 1) / 2));
+                foreach (var opt in new[] { OptimizationOptions.O0, OptimizationOptions.O2 })
+                {
+                    using var mod = JitCompiler.Compile(ir, new CompilationOptions { Backend = JitBackendKind.NativeJit, Optimization = opt });
+                    Assert.Equal(expected, mod.GetFunction("wide_arm64").InvokeI32(5));
+                }
+            }
+        }
+
+        // Low-pressure 12,000-op chain should elide Direct ABI spill slots (zero frame / no probes),
+        // while O0 Baseline (which homes every value) must emit ARM64 Windows guard-page probes.
+        var chainMb = new IrModuleBuilder();
+        var chainFn = chainMb.DefineFunction("chain_arm64", IrType.I32, IrType.I32);
+        var acc = chainFn.ArgI32(0);
+        var one = chainFn.ConstI32(1);
+        for (int i = 0; i < 12_000; i++)
+            acc = chainFn.Add(acc, one);
+        chainFn.Return(acc);
+        IrModule chainIr = chainMb.Build();
+
+        var chainWinO2 = Arm64BaselineCompiler.CompileModule(
+            chainIr,
+            config: new NativeCodegenConfig { Optimization = OptimizationOptions.O2 },
+            forceWindowsAbi: true);
+        Assert.NotNull(chainWinO2.DirectF64Offsets);
+        Assert.False(ContainsArm64StackProbe(chainWinO2.MachineCode, chainWinO2.DirectF64Offsets![0], 32));
+
+        var chainWinO0 = Arm64BaselineCompiler.CompileModule(
+            chainIr,
+            config: new NativeCodegenConfig { Optimization = OptimizationOptions.O0 },
+            forceWindowsAbi: true);
+        Assert.True(ContainsArm64StackProbe(chainWinO0.MachineCode, chainWinO0.FunctionOffsets[0], 96));
+
+        if (JitCompiler.IsNativeJitSupported)
+        {
+            foreach (var opt in new[] { OptimizationOptions.O0, OptimizationOptions.O2 })
+            {
+                using var mod = JitCompiler.Compile(chainIr, new CompilationOptions { Backend = JitBackendKind.NativeJit, Optimization = opt });
+                Assert.Equal(12_005, mod.GetFunction("chain_arm64").InvokeI32(5));
+            }
+        }
+    }
+
+    [Fact]
     public void SelectFp_WithSpilledConditionAndNonZeroConstOperands_MatchesInterpreterAcrossLevels()
     {
         // Regression test for ARM64 SelectF32/SelectF64 clobbering Tmp0 (X9) when loading non-zero
